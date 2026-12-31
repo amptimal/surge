@@ -12,10 +12,11 @@ points are:
 Example::
 
     from pathlib import Path
-    from markets.go_c3 import GoC3Policy, solve
+    from markets.go_c3 import GoC3Policy, GoC3Problem, solve
 
+    problem = GoC3Problem.load(Path("scenario.json"))
     report = solve(
-        problem_path=Path("scenario.json"),
+        problem,
         workdir=Path("out/run-1"),
         policy=GoC3Policy(lp_solver="highs", ac_reconcile_mode="ac_dispatch"),
     )

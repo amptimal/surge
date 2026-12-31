@@ -47,37 +47,27 @@ fn parse_request_json(py: Python<'_>, request: Option<&Bound<'_, PyAny>>) -> PyR
     })
 }
 
-fn parse_dispatch_request(
+pub(crate) fn parse_dispatch_request(
     py: Python<'_>,
     request: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<surge_dispatch::DispatchRequest> {
     let json = parse_request_json(py, request)?;
-    let value: serde_json::Value = serde_json::from_str(&json)
-        .map_err(|err| PyValueError::new_err(format!("invalid dispatch request JSON: {err}")))?;
-    let runtime = value.get("runtime");
-    if runtime
-        .and_then(|runtime| runtime.get("lp_solver"))
-        .is_some()
-    {
-        return Err(PyValueError::new_err(
-            "dispatch request runtime.lp_solver is not part of the JSON contract; pass lp_solver=... to solve_dispatch() instead",
-        ));
-    }
-    if runtime
-        .and_then(|runtime| runtime.get("nlp_solver"))
-        .is_some()
-    {
-        return Err(PyValueError::new_err(
-            "dispatch request runtime.nlp_solver is not part of the JSON contract; pass nlp_solver=... to solve_dispatch() instead",
-        ));
-    }
-
     let mut ignored_paths = Vec::new();
     let mut deserializer = serde_json::Deserializer::from_str(&json);
     let request = serde_ignored::deserialize(&mut deserializer, |path| {
         ignored_paths.push(path.to_string());
     })
     .map_err(|err| PyValueError::new_err(format!("invalid dispatch request: {err}")))?;
+    if ignored_paths.iter().any(|p| p == "runtime.lp_solver") {
+        return Err(PyValueError::new_err(
+            "dispatch request runtime.lp_solver is not part of the JSON contract; pass lp_solver=... to solve_dispatch() instead",
+        ));
+    }
+    if ignored_paths.iter().any(|p| p == "runtime.nlp_solver") {
+        return Err(PyValueError::new_err(
+            "dispatch request runtime.nlp_solver is not part of the JSON contract; pass nlp_solver=... to solve_dispatch() instead",
+        ));
+    }
     if !ignored_paths.is_empty() {
         return Err(PyValueError::new_err(format!(
             "invalid dispatch request: unexpected field(s): {}",
@@ -236,13 +226,56 @@ impl ActivsgTimeSeries {
 #[pyclass(name = "DispatchResult")]
 pub struct DispatchResult {
     pub(crate) inner: surge_dispatch::DispatchSolution,
+    /// Memoized Python views keyed by getter name so repeated property reads
+    /// (`result.periods`, `result.summary`, etc.) do not re-serialize multi-MB
+    /// JSON payloads across the Rust↔Python boundary on every access.
+    view_cache: std::sync::Mutex<std::collections::HashMap<&'static str, Py<PyAny>>>,
 }
 
 impl DispatchResult {
+    pub(crate) fn new(inner: surge_dispatch::DispatchSolution) -> Self {
+        Self {
+            inner,
+            view_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
     /// Access the underlying Rust `DispatchSolution`. Used by the GO C3
     /// solution exporter (surge-py's `go_c3` module).
     pub(crate) fn inner(&self) -> &surge_dispatch::DispatchSolution {
         &self.inner
+    }
+
+    /// Return a cached Python view for `key`, building it on first access.
+    ///
+    /// Top-level `dict` and `list` views are returned as shallow copies so
+    /// caller mutations (e.g. `res.summary["tag"] = ...` or `res.periods.pop()`)
+    /// cannot corrupt the cached object while avoiding repeated JSON
+    /// round-trips. Nested structures are shared read-only views.
+    fn cached_view<'py, T: serde::Serialize + ?Sized>(
+        &self,
+        py: Python<'py>,
+        key: &'static str,
+        value: &T,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cached = if let Ok(guard) = self.view_cache.lock()
+            && let Some(existing) = guard.get(key)
+        {
+            existing.clone_ref(py).into_bound(py)
+        } else {
+            let built = serialize_to_py(py, &value)?;
+            if let Ok(mut guard) = self.view_cache.lock() {
+                guard.insert(key, built.clone().unbind());
+            }
+            built
+        };
+        if let Ok(dict) = cached.cast::<pyo3::types::PyDict>() {
+            return Ok(dict.copy()?.into_any());
+        }
+        if let Ok(list) = cached.cast::<pyo3::types::PyList>() {
+            return list.call_method0("copy");
+        }
+        Ok(cached)
     }
 }
 
@@ -251,31 +284,31 @@ impl DispatchResult {
     /// Canonical study metadata.
     #[getter]
     fn study<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        serialize_to_py(py, self.inner.study())
+        self.cached_view(py, "study", self.inner.study())
     }
 
     /// Explicit public resource catalog.
     #[getter]
     fn resources<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        serialize_to_py(py, self.inner.resources())
+        self.cached_view(py, "resources", self.inner.resources())
     }
 
     /// Explicit public bus catalog.
     #[getter]
     fn buses<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        serialize_to_py(py, self.inner.buses())
+        self.cached_view(py, "buses", self.inner.buses())
     }
 
     /// Summary totals over the solved horizon.
     #[getter]
     fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        serialize_to_py(py, self.inner.summary())
+        self.cached_view(py, "summary", self.inner.summary())
     }
 
     /// Solver/process diagnostics.
     #[getter]
     fn diagnostics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        serialize_to_py(py, self.inner.diagnostics())
+        self.cached_view(py, "diagnostics", self.inner.diagnostics())
     }
 
     /// Aggregated penalty/slack cost summary across all solved periods.
@@ -287,31 +320,35 @@ impl DispatchResult {
     /// period's `constraint_results` list.
     #[getter]
     fn penalty_summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        serialize_to_py(py, self.inner.penalty_summary())
+        self.cached_view(py, "penalty_summary", self.inner.penalty_summary())
     }
 
     /// Persisted exact-audit block for the keyed dispatch result.
     #[getter]
     fn audit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        serialize_to_py(py, self.inner.audit())
+        self.cached_view(py, "audit", self.inner.audit())
     }
 
     /// Per-period dispatch outcomes.
     #[getter]
     fn periods<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        serialize_to_py(py, self.inner.periods())
+        self.cached_view(py, "periods", self.inner.periods())
     }
 
     /// Per-resource horizon summaries keyed by stable resource ids.
     #[getter]
     fn resource_summaries<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        serialize_to_py(py, self.inner.resource_summaries())
+        self.cached_view(py, "resource_summaries", self.inner.resource_summaries())
     }
 
     /// Combined-cycle plant summaries keyed by stable plant ids.
     #[getter]
     fn combined_cycle_results<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        serialize_to_py(py, self.inner.combined_cycle_results())
+        self.cached_view(
+            py,
+            "combined_cycle_results",
+            self.inner.combined_cycle_results(),
+        )
     }
 
     /// Model diagnostic snapshots (one per solve stage).
@@ -319,7 +356,7 @@ impl DispatchResult {
     /// Empty unless ``request["runtime"]["capture_model_diagnostics"] = True``.
     #[getter]
     fn model_diagnostics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        serialize_to_py(py, self.inner.model_diagnostics())
+        self.cached_view(py, "model_diagnostics", self.inner.model_diagnostics())
     }
 
     /// Return a JSON string for the full dispatch result.
@@ -340,7 +377,7 @@ impl DispatchResult {
     fn from_json(s: &str) -> PyResult<Self> {
         let inner = serde_json::from_str::<surge_dispatch::DispatchSolution>(s)
             .map_err(|err| PyValueError::new_err(format!("invalid DispatchResult JSON: {err}")))?;
-        Ok(Self { inner })
+        Ok(Self::new(inner))
     }
 
     /// Return the dispatch result as built-in Python dict/list/scalar objects.
@@ -400,7 +437,7 @@ pub fn solve_dispatch(
         })
         .map_err(|err| to_dispatch_pyerr(&err))?;
 
-    Ok(DispatchResult { inner: result })
+    Ok(DispatchResult::new(result))
 }
 
 /// Assess AC pi-model violations for a solved dispatch result.
@@ -426,8 +463,21 @@ pub fn assess_dispatch_violations<'py>(
     };
     let n_periods = result.inner.periods().len();
     let hours = interval_hours.unwrap_or_else(|| vec![1.0; n_periods]);
-    let assessment =
-        surge_dispatch::assess_dispatch_violations(&network.inner, &result.inner, &costs, &hours);
+    let net = Arc::clone(&network.inner);
+    let inner_sol = &result.inner;
+    let assessment = py
+        .detach(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                surge_dispatch::assess_dispatch_violations(&net, inner_sol, &costs, &hours)
+            }))
+            .map_err(|panic| {
+                format!(
+                    "assess_dispatch_violations panicked: {}",
+                    extract_panic_msg(panic)
+                )
+            })
+        })
+        .map_err(SurgeError::new_err)?;
     serialize_to_py(py, &assessment)
 }
 

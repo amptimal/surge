@@ -84,9 +84,21 @@ impl GoC3Handle {
 /// Load a GO C3 `problem.json` and return an opaque handle.
 #[pyfunction]
 #[pyo3(signature = (path))]
-pub fn go_c3_load_problem(path: PathBuf) -> PyResult<GoC3Handle> {
-    let problem = io_go_c3::load_problem(&path)
-        .map_err(|err| SurgeError::new_err(format!("load GO C3 problem failed: {err}")))?;
+pub fn go_c3_load_problem(py: Python<'_>, path: PathBuf) -> PyResult<GoC3Handle> {
+    let problem = py
+        .detach(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                io_go_c3::load_problem(&path)
+            }))
+            .map_err(|panic| {
+                format!(
+                    "load GO C3 problem panicked: {}",
+                    crate::exceptions::extract_panic_msg(panic)
+                )
+            })
+            .and_then(|res| res.map_err(|err| format!("load GO C3 problem failed: {err}")))
+        })
+        .map_err(SurgeError::new_err)?;
     Ok(GoC3Handle {
         problem,
         context: std::sync::Mutex::new(GoC3Context::new()),
@@ -105,18 +117,41 @@ pub fn go_c3_build_network<'py>(
 ) -> PyResult<(Network, Bound<'py, PyAny>)> {
     let policy = parse_policy(policy)?;
 
-    let (mut network, mut ctx) = io_go_c3::to_network_with_policy(&handle.problem, &policy)
-        .map_err(|err| SurgeError::new_err(format!("to_network failed: {err}")))?;
-    io_go_c3::enrich_network(&mut network, &mut ctx, &handle.problem, &policy)
-        .map_err(|err| SurgeError::new_err(format!("enrich_network failed: {err}")))?;
-    io_go_c3::apply_reserves(&mut network, &mut ctx, &handle.problem)
-        .map_err(|err| SurgeError::new_err(format!("apply_reserves failed: {err}")))?;
-    io_go_c3::apply_hvdc_reactive_terminals(&mut network, &mut ctx, &handle.problem, &policy)
-        .map_err(|err| {
-            SurgeError::new_err(format!("apply_hvdc_reactive_terminals failed: {err}"))
-        })?;
-    io_go_c3::apply_voltage_regulation(&mut network, &mut ctx, &handle.problem, &policy)
-        .map_err(|err| SurgeError::new_err(format!("apply_voltage_regulation failed: {err}")))?;
+    let (network, ctx) = py
+        .detach(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
+                let (mut network, mut ctx) =
+                    io_go_c3::to_network_with_policy(&handle.problem, &policy)
+                        .map_err(|err| format!("to_network failed: {err}"))?;
+                io_go_c3::enrich_network(&mut network, &mut ctx, &handle.problem, &policy)
+                    .map_err(|err| format!("enrich_network failed: {err}"))?;
+                io_go_c3::apply_reserves(&mut network, &mut ctx, &handle.problem)
+                    .map_err(|err| format!("apply_reserves failed: {err}"))?;
+                io_go_c3::apply_hvdc_reactive_terminals(
+                    &mut network,
+                    &mut ctx,
+                    &handle.problem,
+                    &policy,
+                )
+                .map_err(|err| format!("apply_hvdc_reactive_terminals failed: {err}"))?;
+                io_go_c3::apply_voltage_regulation(
+                    &mut network,
+                    &mut ctx,
+                    &handle.problem,
+                    &policy,
+                )
+                .map_err(|err| format!("apply_voltage_regulation failed: {err}"))?;
+                Ok((network, ctx))
+            }))
+            .map_err(|panic| {
+                format!(
+                    "go_c3_build_network panicked: {}",
+                    crate::exceptions::extract_panic_msg(panic)
+                )
+            })
+            .and_then(|res| res)
+        })
+        .map_err(SurgeError::new_err)?;
 
     // Persist the finished context on the handle so `go_c3_build_request`
     // and `go_c3_export_solution` can reuse it without rerunning the pipeline.
@@ -142,10 +177,25 @@ pub fn go_c3_build_request<'py>(
     // build_dispatch_request mutates the context in place (populates
     // consumer dispatchable block IDs etc.) so the export path can
     // find them later.
-    let request = handle
-        .with_context(|ctx| market_go_c3::build_dispatch_request(&handle.problem, ctx, &policy))?;
-    let request = request
-        .map_err(|err| SurgeError::new_err(format!("build_dispatch_request failed: {err}")))?;
+    let request = py
+        .detach(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
+                let mut ctx = handle
+                    .context
+                    .lock()
+                    .map_err(|_| "GO C3 context lock poisoned".to_string())?;
+                market_go_c3::build_dispatch_request(&handle.problem, &mut ctx, &policy)
+                    .map_err(|err| format!("build_dispatch_request failed: {err}"))
+            }))
+            .map_err(|panic| {
+                format!(
+                    "go_c3_build_request panicked: {}",
+                    crate::exceptions::extract_panic_msg(panic)
+                )
+            })
+            .and_then(|res| res)
+        })
+        .map_err(SurgeError::new_err)?;
     serialize_to_py(py, &request)
 }
 
@@ -185,17 +235,31 @@ pub fn go_c3_export_solution<'py>(
     let options = market_go_c3::ExportOptions {
         allow_consumer_reserve_shedding,
     };
-    let solution = handle.with_context(|ctx| {
-        market_go_c3::export_go_c3_solution_with_options(
-            &handle.problem,
-            ctx,
-            &solution_inner,
-            dc_inner.as_ref(),
-            &options,
-        )
-    })?;
-    let solution = solution
-        .map_err(|err| SurgeError::new_err(format!("export_go_c3_solution failed: {err}")))?;
+    let solution = py
+        .detach(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
+                let ctx = handle
+                    .context
+                    .lock()
+                    .map_err(|_| "GO C3 context lock poisoned".to_string())?;
+                market_go_c3::export_go_c3_solution_with_options(
+                    &handle.problem,
+                    &ctx,
+                    &solution_inner,
+                    dc_inner.as_ref(),
+                    &options,
+                )
+                .map_err(|err| format!("export_go_c3_solution failed: {err}"))
+            }))
+            .map_err(|panic| {
+                format!(
+                    "go_c3_export_solution panicked: {}",
+                    crate::exceptions::extract_panic_msg(panic)
+                )
+            })
+            .and_then(|res| res)
+        })
+        .map_err(SurgeError::new_err)?;
     serialize_to_py(py, &solution)
 }
 
@@ -220,28 +284,64 @@ fn extract_dispatch_solution(
 /// Build the canonical two-stage market workflow (DC SCUC → AC SCED)
 /// for a GO C3 scenario. Returns a Python-facing `MarketWorkflow`.
 #[pyfunction]
-#[pyo3(signature = (handle, network, policy = None))]
+#[pyo3(signature = (handle, network, policy = None, *, ac_feedback_json = None, initial_ac = false))]
 pub fn go_c3_build_workflow(
+    py: Python<'_>,
     handle: &GoC3Handle,
     network: &Network,
     policy: Option<&Bound<'_, PyDict>>,
+    ac_feedback_json: Option<String>,
+    initial_ac: bool,
 ) -> PyResult<crate::market::PyMarketWorkflow> {
     let policy = parse_policy(policy)?;
-    // The canonical workflow mutates the network (promotes Q-capable
-    // generators to PV for the AC SCED stage). Clone and own it for
-    // the DispatchModel that drives both stages.
-    let mut owned_network: surge_network::Network = (*network.inner).clone();
-    let workflow = handle.with_context(|ctx| {
-        market_go_c3::build_canonical_workflow(
-            &handle.problem,
-            ctx,
-            &policy,
-            &mut owned_network,
-            surge_market::canonical_workflow::CanonicalWorkflowOptions::default(),
-        )
-    })?;
-    let workflow = workflow
-        .map_err(|err| SurgeError::new_err(format!("build_canonical_workflow failed: {err}")))?;
+    let net_arc = std::sync::Arc::clone(&network.inner);
+    let workflow = py
+        .detach(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
+                // The canonical workflow mutates the network (promotes Q-capable
+                // generators to PV for the AC SCED stage). Clone and own it for
+                // the DispatchModel that drives both stages.
+                let mut owned_network: surge_network::Network = (*net_arc).clone();
+                let mut ctx = handle
+                    .context
+                    .lock()
+                    .map_err(|_| "GO C3 context lock poisoned".to_string())?;
+                let mut workflow = market_go_c3::build_canonical_workflow(
+                    &handle.problem,
+                    &mut ctx,
+                    &policy,
+                    &mut owned_network,
+                    surge_market::canonical_workflow::CanonicalWorkflowOptions::default(),
+                )
+                .map_err(|err| format!("build_canonical_workflow failed: {err}"))?;
+                if initial_ac && ac_feedback_json.is_some() {
+                    return Err("choose initial AC or a previous AC solution".to_string());
+                }
+                if initial_ac {
+                    market_go_c3::apply_initial_ac(&mut workflow, &handle.problem, &ctx)
+                        .map_err(|e| e.to_string())?;
+                } else if let Some(json) = ac_feedback_json {
+                    let solution = serde_json::from_str(&json)
+                        .map_err(|e| format!("invalid AC feedback: {e}"))?;
+                    market_go_c3::apply_ac_feedback(
+                        &mut workflow,
+                        &handle.problem,
+                        &ctx,
+                        &solution,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                Ok(workflow)
+            }))
+            .map_err(|panic| {
+                format!(
+                    "go_c3_build_workflow panicked: {}",
+                    crate::exceptions::extract_panic_msg(panic)
+                )
+            })
+            .and_then(|res| res)
+        })
+        .map_err(SurgeError::new_err)?;
     Ok(crate::market::PyMarketWorkflow { inner: workflow })
 }
 
@@ -274,7 +374,7 @@ pub fn go_c3_save_solution<'py>(
 /// Recognised keys (all optional, all string-valued unless noted):
 ///
 /// * `formulation`: `"dc"` | `"ac"` (default `"dc"`)
-/// * `ac_reconcile_mode`: `"ac_dispatch"` | `"none"` (default `"ac_dispatch"`)
+/// * `ac_reconcile_mode`: `"ac_dispatch"` | `"dc_dispatch"` | `"none"` (default `"ac_dispatch"`)
 /// * `consumer_mode`: `"dispatchable"` | `"fixed"` (default `"dispatchable"`)
 /// * `commitment_mode`: `"optimize"` | `"fixed_initial"` | `"all_committed"` (default `"optimize"`)
 /// * `slack_mode`: `"explicit"` | `"reactive_capability"` (default `"reactive_capability"`)
@@ -300,6 +400,7 @@ fn parse_policy(policy: Option<&Bound<'_, PyDict>>) -> PyResult<GoC3Policy> {
     if let Some(value) = policy.get_item("ac_reconcile_mode")? {
         out.ac_reconcile_mode = match value.extract::<String>()?.as_str() {
             "ac_dispatch" => GoC3AcReconcileMode::AcDispatch,
+            "dc_dispatch" => GoC3AcReconcileMode::DcDispatch,
             "none" => GoC3AcReconcileMode::None,
             other => {
                 return Err(PyValueError::new_err(format!(
@@ -345,227 +446,287 @@ fn parse_policy(policy: Option<&Bound<'_, PyDict>>) -> PyResult<GoC3Policy> {
     if let Some(value) = policy.get_item("allow_branch_switching")? {
         out.allow_branch_switching = value.extract::<bool>()?;
     }
-    if let Some(value) = policy.get_item("switchable_branch_uids")? {
-        if !value.is_none() {
-            let uids: Vec<String> = value.extract()?;
-            out.switchable_branch_uids = Some(uids.into_iter().collect());
-        }
+    if let Some(value) = policy.get_item("switchable_branch_uids")?
+        && !value.is_none()
+    {
+        let uids: Vec<String> = value.extract()?;
+        out.switchable_branch_uids = Some(uids.into_iter().collect());
     }
-    if let Some(value) = policy.get_item("scuc_thermal_penalty_multiplier")? {
-        if !value.is_none() {
-            out.scuc_thermal_penalty_multiplier = value.extract::<f64>()?;
-        }
+    if let Some(value) = policy.get_item("scuc_thermal_penalty_multiplier")?
+        && !value.is_none()
+    {
+        out.scuc_thermal_penalty_multiplier = value.extract::<f64>()?;
     }
-    if let Some(value) = policy.get_item("sced_thermal_penalty_multiplier")? {
-        if !value.is_none() {
-            out.sced_thermal_penalty_multiplier = value.extract::<f64>()?;
-        }
+    if let Some(value) = policy.get_item("sced_thermal_penalty_multiplier")?
+        && !value.is_none()
+    {
+        out.sced_thermal_penalty_multiplier = value.extract::<f64>()?;
     }
-    if let Some(value) = policy.get_item("scuc_reserve_penalty_multiplier")? {
-        if !value.is_none() {
-            out.scuc_reserve_penalty_multiplier = value.extract::<f64>()?;
-        }
+    if let Some(value) = policy.get_item("scuc_reserve_penalty_multiplier")?
+        && !value.is_none()
+    {
+        out.scuc_reserve_penalty_multiplier = value.extract::<f64>()?;
     }
-    if let Some(value) = policy.get_item("ac_sced_period_concurrency")? {
-        if !value.is_none() {
-            out.ac_sced_period_concurrency = Some(value.extract::<usize>()?);
-        }
+    if let Some(value) = policy.get_item("charging_support_hops")? {
+        out.charging_support_hops = value.extract::<Option<usize>>()?;
     }
-    if let Some(value) = policy.get_item("scuc_security_preseed_count_per_period")? {
-        if !value.is_none() {
-            out.scuc_security_preseed_count_per_period = value.extract::<usize>()?;
-        }
+    if let Some(value) = policy.get_item("parallel_charging_relief")? {
+        out.parallel_charging_relief = value.extract::<bool>()?;
     }
-    if let Some(value) = policy.get_item("scuc_security_max_iterations")? {
-        if !value.is_none() {
-            out.scuc_security_max_iterations = value.extract::<usize>()?;
-        }
+    if let Some(value) = policy.get_item("ac_sced_price_q_imbalance")? {
+        out.ac_sced_price_q_imbalance = value.extract::<bool>()?;
     }
-    if let Some(value) = policy.get_item("scuc_security_max_cuts_per_iteration")? {
-        if !value.is_none() {
-            out.scuc_security_max_cuts_per_iteration = value.extract::<usize>()?;
-        }
+    if let Some(value) = policy.get_item("ac_sced_time_coupled")? {
+        out.ac_sced_time_coupled = value.extract::<bool>()?;
     }
-    if let Some(value) = policy.get_item("scuc_security_cut_strategy")? {
-        if !value.is_none() {
-            out.scuc_security_cut_strategy = match value.extract::<String>()?.as_str() {
-                "fixed" => GoC3SecurityCutStrategy::Fixed,
-                "adaptive" => GoC3SecurityCutStrategy::Adaptive,
-                other => {
-                    return Err(PyValueError::new_err(format!(
-                        "unknown GoC3Policy.scuc_security_cut_strategy: {other}"
-                    )));
-                }
-            };
-        }
+    if let Some(value) = policy.get_item("ac_sced_period_concurrency")?
+        && !value.is_none()
+    {
+        out.ac_sced_period_concurrency = Some(value.extract::<usize>()?);
     }
-    if let Some(value) = policy.get_item("scuc_security_max_active_cuts")? {
-        if !value.is_none() {
-            out.scuc_security_max_active_cuts = Some(value.extract::<usize>()?);
-        }
+    if let Some(value) = policy.get_item("scuc_security_preseed_count_per_period")?
+        && !value.is_none()
+    {
+        out.scuc_security_preseed_count_per_period = value.extract::<usize>()?;
     }
-    if let Some(value) = policy.get_item("scuc_security_cut_retire_after_rounds")? {
-        if !value.is_none() {
-            out.scuc_security_cut_retire_after_rounds = Some(value.extract::<usize>()?);
-        }
+    if let Some(value) = policy.get_item("scuc_security_base_preseed_count_per_period")?
+        && !value.is_none()
+    {
+        out.scuc_security_base_preseed_count_per_period = value.extract::<usize>()?;
     }
-    if let Some(value) = policy.get_item("scuc_security_targeted_cut_threshold")? {
-        if !value.is_none() {
-            out.scuc_security_targeted_cut_threshold = value.extract::<usize>()?;
-        }
+    if let Some(value) = policy.get_item("scuc_security_max_iterations")?
+        && !value.is_none()
+    {
+        out.scuc_security_max_iterations = value.extract::<usize>()?;
     }
-    if let Some(value) = policy.get_item("scuc_security_targeted_cut_cap")? {
-        if !value.is_none() {
-            out.scuc_security_targeted_cut_cap = value.extract::<usize>()?;
-        }
+    if let Some(value) = policy.get_item("scuc_security_max_cuts_per_iteration")?
+        && !value.is_none()
+    {
+        out.scuc_security_max_cuts_per_iteration = value.extract::<usize>()?;
     }
-    if let Some(value) = policy.get_item("scuc_security_near_binding_report")? {
-        if !value.is_none() {
-            out.scuc_security_near_binding_report = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("scuc_security_cut_strategy")?
+        && !value.is_none()
+    {
+        out.scuc_security_cut_strategy = match value.extract::<String>()?.as_str() {
+            "fixed" => GoC3SecurityCutStrategy::Fixed,
+            "adaptive" => GoC3SecurityCutStrategy::Adaptive,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown GoC3Policy.scuc_security_cut_strategy: {other}"
+                )));
+            }
+        };
+    }
+    if let Some(value) = policy.get_item("scuc_security_max_active_cuts")?
+        && !value.is_none()
+    {
+        out.scuc_security_max_active_cuts = Some(value.extract::<usize>()?);
+    }
+    if let Some(value) = policy.get_item("scuc_security_cut_retire_after_rounds")?
+        && !value.is_none()
+    {
+        out.scuc_security_cut_retire_after_rounds = Some(value.extract::<usize>()?);
+    }
+    if let Some(value) = policy.get_item("scuc_security_targeted_cut_threshold")?
+        && !value.is_none()
+    {
+        out.scuc_security_targeted_cut_threshold = value.extract::<usize>()?;
+    }
+    if let Some(value) = policy.get_item("scuc_security_targeted_cut_cap")?
+        && !value.is_none()
+    {
+        out.scuc_security_targeted_cut_cap = value.extract::<usize>()?;
+    }
+    if let Some(value) = policy.get_item("scuc_security_near_binding_report")?
+        && !value.is_none()
+    {
+        out.scuc_security_near_binding_report = value.extract::<bool>()?;
     }
     // scuc_loss_factor_warm_start: accepts either None or a 2-tuple
     // `(mode_str, rate)`. Mode is one of "uniform", "load_pattern",
     // "dc_pf"; rate is an f64 (ignored for "dc_pf"). See
     // [`surge_io::go_c3::policy::GoC3Policy::scuc_loss_factor_warm_start`].
-    if let Some(value) = policy.get_item("scuc_loss_factor_warm_start")? {
-        if !value.is_none() {
-            let tuple: (String, f64) = value.extract().map_err(|err| {
-                PyValueError::new_err(format!(
-                    "scuc_loss_factor_warm_start must be None or a (mode, rate) tuple: {err}"
-                ))
-            })?;
-            out.scuc_loss_factor_warm_start = Some(tuple);
-        }
+    if let Some(value) = policy.get_item("scuc_loss_factor_warm_start")?
+        && !value.is_none()
+    {
+        let tuple: (String, f64) = value.extract().map_err(|err| {
+            PyValueError::new_err(format!(
+                "scuc_loss_factor_warm_start must be None or a (mode, rate) tuple: {err}"
+            ))
+        })?;
+        out.scuc_loss_factor_warm_start = Some(tuple);
     }
-    if let Some(value) = policy.get_item("scuc_loss_factor_max_iterations")? {
-        if !value.is_none() {
-            out.scuc_loss_factor_max_iterations = Some(value.extract::<usize>()?);
-        }
+    if let Some(value) = policy.get_item("scuc_loss_factor_max_iterations")?
+        && !value.is_none()
+    {
+        out.scuc_loss_factor_max_iterations = Some(value.extract::<usize>()?);
     }
-    if let Some(value) = policy.get_item("relax_sced_branch_limits_to_dc_slack")? {
-        if !value.is_none() {
-            out.relax_sced_branch_limits_to_dc_slack = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("relax_sced_branch_limits_to_dc_slack")?
+        && !value.is_none()
+    {
+        out.relax_sced_branch_limits_to_dc_slack = value.extract::<bool>()?;
     }
-    if let Some(value) = policy.get_item("sced_branch_relax_margin_mva")? {
-        if !value.is_none() {
-            out.sced_branch_relax_margin_mva = value.extract::<f64>()?;
-        }
+    if let Some(value) = policy.get_item("sced_branch_relax_margin_mva")?
+        && !value.is_none()
+    {
+        out.sced_branch_relax_margin_mva = value.extract::<f64>()?;
     }
-    if let Some(value) = policy.get_item("disable_sced_thermal_limits")? {
-        if !value.is_none() {
-            out.disable_sced_thermal_limits = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("disable_sced_thermal_limits")?
+        && !value.is_none()
+    {
+        out.disable_sced_thermal_limits = value.extract::<bool>()?;
     }
-    if let Some(value) = policy.get_item("sced_bus_balance_safety_multiplier")? {
-        if !value.is_none() {
-            out.sced_bus_balance_safety_multiplier = value.extract::<f64>()?;
-        }
+    if let Some(value) = policy.get_item("sced_bus_balance_safety_multiplier")?
+        && !value.is_none()
+    {
+        out.sced_bus_balance_safety_multiplier = value.extract::<f64>()?;
     }
-    if let Some(value) = policy.get_item("ac_relax_committed_pmin_to_zero")? {
-        if !value.is_none() {
-            out.ac_relax_committed_pmin_to_zero = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("ac_relax_committed_pmin_to_zero")?
+        && !value.is_none()
+    {
+        out.ac_relax_committed_pmin_to_zero = value.extract::<bool>()?;
     }
-    if let Some(value) = policy.get_item("sced_ac_opf_tolerance")? {
-        if !value.is_none() {
-            out.sced_ac_opf_tolerance = Some(value.extract::<f64>()?);
-        }
+    if let Some(value) = policy.get_item("sced_ac_opf_tolerance")?
+        && !value.is_none()
+    {
+        out.sced_ac_opf_tolerance = Some(value.extract::<f64>()?);
     }
-    if let Some(value) = policy.get_item("sced_ac_opf_max_iterations")? {
-        if !value.is_none() {
-            out.sced_ac_opf_max_iterations = Some(value.extract::<u32>()?);
-        }
+    if let Some(value) = policy.get_item("sced_ac_opf_max_iterations")?
+        && !value.is_none()
+    {
+        out.sced_ac_opf_max_iterations = Some(value.extract::<u32>()?);
     }
-    if let Some(value) = policy.get_item("sced_enforce_regulated_bus_vm_targets")? {
-        if !value.is_none() {
-            out.sced_enforce_regulated_bus_vm_targets = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("sced_ac_opf_time_limit_secs")?
+        && !value.is_none()
+    {
+        out.sced_ac_opf_time_limit_secs = Some(value.extract::<f64>()?);
     }
-    if let Some(value) = policy.get_item("reactive_support_pin_factor")? {
-        if !value.is_none() {
-            out.reactive_support_pin_factor = value.extract::<f64>()?;
-        }
+    if let Some(value) = policy.get_item("sced_enforce_regulated_bus_vm_targets")?
+        && !value.is_none()
+    {
+        out.sced_enforce_regulated_bus_vm_targets = value.extract::<bool>()?;
     }
-    if let Some(value) = policy.get_item("run_pricing")? {
-        if !value.is_none() {
-            out.run_pricing = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("reactive_support_pin_factor")?
+        && !value.is_none()
+    {
+        out.reactive_support_pin_factor = value.extract::<f64>()?;
     }
-    if let Some(value) = policy.get_item("commitment_mip_rel_gap")? {
-        if !value.is_none() {
-            out.commitment_mip_rel_gap = Some(value.extract::<f64>()?);
-        }
+    if let Some(value) = policy.get_item("reactive_support_pin_periods")?
+        && !value.is_none()
+    {
+        out.reactive_support_pin_periods = Some(value.extract::<Vec<usize>>()?);
     }
-    if let Some(value) = policy.get_item("commitment_time_limit_secs")? {
-        if !value.is_none() {
-            out.commitment_time_limit_secs = Some(value.extract::<f64>()?);
-        }
+    if let Some(value) = policy.get_item("reactive_support_floor_factor")?
+        && !value.is_none()
+    {
+        out.reactive_support_floor_factor = value.extract::<f64>()?;
     }
-    if let Some(value) = policy.get_item("commitment_mip_gap_schedule")? {
-        if !value.is_none() {
-            let breakpoints: Vec<(f64, f64)> = value.extract().map_err(|err| {
-                PyValueError::new_err(format!(
-                    "commitment_mip_gap_schedule must be a list of (time_secs, gap) pairs: {err}"
-                ))
-            })?;
-            out.commitment_mip_gap_schedule = Some(breakpoints);
-        }
+    if let Some(value) = policy.get_item("reactive_support_floor_periods")?
+        && !value.is_none()
+    {
+        out.reactive_support_floor_periods = Some(value.extract::<Vec<usize>>()?);
     }
-    if let Some(value) = policy.get_item("disable_flowgates")? {
-        if !value.is_none() {
-            out.disable_flowgates = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("run_pricing")?
+        && !value.is_none()
+    {
+        out.run_pricing = value.extract::<bool>()?;
     }
-    if let Some(value) = policy.get_item("disable_scuc_warm_start")? {
-        if !value.is_none() {
-            out.disable_scuc_warm_start = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("scuc_commitment_warm_start")?
+        && !value.is_none()
+    {
+        let entries: Vec<(String, Vec<bool>)> = value.extract().map_err(|err| {
+            PyValueError::new_err(format!(
+                "scuc_commitment_warm_start must be a list of (resource_id, periods) pairs: {err}"
+            ))
+        })?;
+        out.scuc_commitment_warm_start = entries
+            .into_iter()
+            .map(
+                |(resource_id, periods)| surge_io::go_c3::GoC3ResourcePeriodCommitment {
+                    resource_id,
+                    periods,
+                },
+            )
+            .collect();
     }
-    if let Some(value) = policy.get_item("scuc_firm_bus_balance_slacks")? {
-        if !value.is_none() {
-            out.scuc_firm_bus_balance_slacks = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("capture_model_diagnostics")?
+        && !value.is_none()
+    {
+        out.capture_model_diagnostics = value.extract::<bool>()?;
     }
-    if let Some(value) = policy.get_item("scuc_firm_branch_thermal_slacks")? {
-        if !value.is_none() {
-            out.scuc_firm_branch_thermal_slacks = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("commitment_mip_rel_gap")?
+        && !value.is_none()
+    {
+        out.commitment_mip_rel_gap = Some(value.extract::<f64>()?);
     }
-    if let Some(value) = policy.get_item("disable_scuc_thermal_limits")? {
-        if !value.is_none() {
-            out.disable_scuc_thermal_limits = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("commitment_time_limit_secs")?
+        && !value.is_none()
+    {
+        out.commitment_time_limit_secs = Some(value.extract::<f64>()?);
     }
-    if let Some(value) = policy.get_item("scuc_copperplate")? {
-        if !value.is_none() {
-            out.scuc_copperplate = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("commitment_mip_gap_schedule")?
+        && !value.is_none()
+    {
+        let breakpoints: Vec<(f64, f64)> = value.extract().map_err(|err| {
+            PyValueError::new_err(format!(
+                "commitment_mip_gap_schedule must be a list of (time_secs, gap) pairs: {err}"
+            ))
+        })?;
+        out.commitment_mip_gap_schedule = Some(breakpoints);
     }
-    if let Some(value) = policy.get_item("scuc_power_balance_penalty_multiplier")? {
-        if !value.is_none() {
-            out.scuc_power_balance_penalty_multiplier = value.extract::<f64>()?;
-        }
+    if let Some(value) = policy.get_item("disable_flowgates")?
+        && !value.is_none()
+    {
+        out.disable_flowgates = value.extract::<bool>()?;
     }
-    if let Some(value) = policy.get_item("scuc_disable_bus_power_balance")? {
-        if !value.is_none() {
-            out.scuc_disable_bus_power_balance = value.extract::<bool>()?;
-        }
+    if let Some(value) = policy.get_item("disable_scuc_warm_start")?
+        && !value.is_none()
+    {
+        out.disable_scuc_warm_start = value.extract::<bool>()?;
     }
-    if let Some(value) = policy.get_item("scuc_loss_treatment")? {
-        if !value.is_none() {
-            out.scuc_loss_treatment = match value.extract::<String>()?.as_str() {
-                "static" => GoC3ScucLossTreatment::Static,
-                "scalar_feedback" => GoC3ScucLossTreatment::ScalarFeedback,
-                "penalty_factors" => GoC3ScucLossTreatment::PenaltyFactors,
-                other => {
-                    return Err(PyValueError::new_err(format!(
-                        "unknown GoC3Policy.scuc_loss_treatment: {other}"
-                    )));
-                }
-            };
-        }
+    if let Some(value) = policy.get_item("scuc_firm_bus_balance_slacks")?
+        && !value.is_none()
+    {
+        out.scuc_firm_bus_balance_slacks = value.extract::<bool>()?;
+    }
+    if let Some(value) = policy.get_item("scuc_firm_branch_thermal_slacks")?
+        && !value.is_none()
+    {
+        out.scuc_firm_branch_thermal_slacks = value.extract::<bool>()?;
+    }
+    if let Some(value) = policy.get_item("disable_scuc_thermal_limits")?
+        && !value.is_none()
+    {
+        out.disable_scuc_thermal_limits = value.extract::<bool>()?;
+    }
+    if let Some(value) = policy.get_item("scuc_copperplate")?
+        && !value.is_none()
+    {
+        out.scuc_copperplate = value.extract::<bool>()?;
+    }
+    if let Some(value) = policy.get_item("scuc_power_balance_penalty_multiplier")?
+        && !value.is_none()
+    {
+        out.scuc_power_balance_penalty_multiplier = value.extract::<f64>()?;
+    }
+    if let Some(value) = policy.get_item("scuc_disable_bus_power_balance")?
+        && !value.is_none()
+    {
+        out.scuc_disable_bus_power_balance = value.extract::<bool>()?;
+    }
+    if let Some(value) = policy.get_item("scuc_loss_treatment")?
+        && !value.is_none()
+    {
+        out.scuc_loss_treatment = match value.extract::<String>()?.as_str() {
+            "static" => GoC3ScucLossTreatment::Static,
+            "scalar_feedback" => GoC3ScucLossTreatment::ScalarFeedback,
+            "penalty_factors" => GoC3ScucLossTreatment::PenaltyFactors,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown GoC3Policy.scuc_loss_treatment: {other}"
+                )));
+            }
+        };
     }
     Ok(out)
 }

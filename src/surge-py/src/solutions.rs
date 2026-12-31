@@ -858,7 +858,7 @@ impl OpfSolution {
         self.inner.solver_name.as_deref()
     }
 
-    /// Version string of the solver (e.g. ``"1.13.1"`` for HiGHS).
+    /// Version string of the solver (e.g. ``"1.14.0"`` for HiGHS).
     /// Returns ``None`` when the version was not recorded.
     #[getter]
     fn solver_version(&self) -> Option<&str> {

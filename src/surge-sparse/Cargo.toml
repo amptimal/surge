@@ -13,7 +13,7 @@ keywords = ["sparse", "linear-algebra", "power-systems"]
 categories = ["algorithms", "mathematics", "science"]
 
 [features]
-default = ["faer"]
+default = []
 faer = ["dep:faer"]
 
 [dependencies]

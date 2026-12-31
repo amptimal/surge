@@ -57,6 +57,12 @@ pub enum SecurityPreseedMethod {
     /// structural severity score. Cheapest option; computed from the
     /// already-cached PTDF.
     MaxLodfTopology,
+    /// Rank pairs by actual post-contingency overloads from generic
+    /// load-pattern and economic-merit DC dispatch proxies. More expensive
+    /// than pure topology but still far cheaper than an extra SCUC solve,
+    /// and it anticipates cuts from the physical operating state rather
+    /// than a dispatch-free structural score.
+    EconomicDispatchProxy,
 }
 
 /// Strategy for selecting iterative security cuts after each screening pass.
@@ -97,6 +103,10 @@ pub struct SecurityPolicy {
     pub preseed_count_per_period: usize,
     /// Ranking method used to pick the top-N pairs when pre-seeding.
     pub preseed_method: SecurityPreseedMethod,
+    /// Pre-seed iter 0 with this many top-ranked N-0 monitored branch
+    /// cuts per period, using a generic load-pattern DC PF proxy. `0`
+    /// disables base-case pre-seeding.
+    pub base_preseed_count_per_period: usize,
     /// Cut-selection strategy used by the iterative screener.
     pub cut_strategy: SecurityCutStrategy,
     /// Optional cap on active iterative cuts retained in the model. When
@@ -132,6 +142,7 @@ impl Default for SecurityPolicy {
             hvdc_contingencies: Vec::new(),
             preseed_count_per_period: 0,
             preseed_method: SecurityPreseedMethod::None,
+            base_preseed_count_per_period: 0,
             cut_strategy: SecurityCutStrategy::Fixed,
             max_active_cuts: None,
             cut_retire_after_rounds: None,
@@ -226,37 +237,30 @@ impl Default for LossFactorPolicy {
 /// The three modes form a complexity/accuracy ladder:
 ///
 /// * [`Static`](ScucLossTreatment::Static) — single scalar
-///   `rate × total_load` per period, baked into the system-row RHS.
-///   Same value every security iteration. Cheapest; ignores the realized
-///   dispatch.
+///   `rate × total_load` per period. The RHS covers fixed demand and
+///   dispatchable load coefficients cover actual withdrawals. The
+///   rate stays constant across security iterations.
 /// * [`ScalarFeedback`](ScucLossTreatment::ScalarFeedback) — after each
 ///   security iteration's repaired DC PF, compute realized total losses
 ///   per period and feed that back as next iteration's RHS. Damped with
 ///   asymmetric bias toward higher (under-commitment costs more than
 ///   over-commitment because AC SCED can't commit new units).
-/// * [`PenaltyFactors`](ScucLossTreatment::PenaltyFactors) — full
-///   marginal-loss-factor formulation: `Σ (1 − LF_g) · pg = Σ Pd + L_0`
-///   with the linearization-point correction. LFs are computed from
-///   realized DC flows + the loss PTDF, gauge-fixed against
-///   distributed-load slack, damped, and magnitude-capped. Most accurate;
-///   captures *where* gen is preferable (a renewable at a high-loss bus
-///   contributes effective MW < raw MW, so SCUC commits more thermal
-///   nearby up-front).
+/// * [`PenaltyFactors`](ScucLossTreatment::PenaltyFactors) — allocate the
+///   prior loss estimate over generation and served demand using capped
+///   marginal loss factors. The allocation is exact at the reference
+///   dispatch and nonnegative for every redispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScucLossTreatment {
     /// Static `rate × total_load` per period; never updated across
-    /// security iterations. Preserves prior behavior.
+    /// security iterations.
     #[default]
     Static,
     /// Per-period realized total losses fed forward across security
     /// iterations with damping + asymmetric upward bias. RHS-only —
     /// LHS coefficients stay at face value.
     ScalarFeedback,
-    /// Full per-bus penalty factors applied to system-row LHS
-    /// coefficients (`(1 − LF_g)` on every injection), with RHS
-    /// linearization correction. Reference gauge: distributed-load
-    /// slack.
+    /// Calibrated system loss allocation in distributed-load slack gauge.
     PenaltyFactors,
 }
 
@@ -502,6 +506,10 @@ pub enum TopologyControlMode {
 #[serde(default)]
 #[serde(deny_unknown_fields)]
 pub struct TopologyControlPolicy {
+    /// Fixed branch statuses cleared by the commitment stage, in network
+    /// order per period. Empty uses the original network topology.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleared_branch_states: Vec<Vec<bool>>,
     pub mode: TopologyControlMode,
     #[serde(default = "default_branch_switching_big_m_factor")]
     pub branch_switching_big_m_factor: f64,
@@ -511,6 +519,7 @@ impl Default for TopologyControlPolicy {
     fn default() -> Self {
         Self {
             mode: TopologyControlMode::Fixed,
+            cleared_branch_states: Vec::new(),
             branch_switching_big_m_factor: default_branch_switching_big_m_factor(),
         }
     }

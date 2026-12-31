@@ -82,6 +82,7 @@ pub(super) fn compute_realized_loss_factors(
     hourly_networks: &[Network],
     bus_maps: &[HashMap<u32, usize>],
     theta_by_hour: &[Vec<f64>],
+    dispatch: Option<&crate::dispatch::RawDispatchSolution>,
 ) -> LossFactorWarmStart {
     let n_hours = hourly_networks.len();
     debug_assert_eq!(bus_maps.len(), n_hours);
@@ -119,8 +120,17 @@ pub(super) fn compute_realized_loss_factors(
         // Convert to distributed-load slack: subtract load-weighted
         // mean so Σ load_share · LF = 0. This makes the LFs gauge-
         // invariant against the network's implicit slack choice.
-        let bus_load_mw = net.bus_load_p_mw_with_map(bus_map);
-        let total_load_mw: f64 = bus_load_mw.iter().copied().sum();
+        let mut bus_load_mw = net.bus_load_p_mw_with_map(bus_map);
+        // Flexible demand is not in network.loads. Weight by the MW
+        // actually cleared rather than the full offered capacity.
+        if let Some(period) = dispatch.and_then(|d| d.periods.get(t)) {
+            for load in &period.dr_results.loads {
+                if let Some(&i) = bus_map.get(&load.bus) {
+                    bus_load_mw[i] += load.p_served_pu * net.base_mva;
+                }
+            }
+        }
+        let total_load_mw: f64 = bus_load_mw.iter().map(|v| v.max(0.)).sum();
         let lf_mean = if total_load_mw > 1e-6 {
             let mut acc = 0.0_f64;
             for i in 0..n_bus {
@@ -129,10 +139,7 @@ pub(super) fn compute_realized_loss_factors(
             }
             acc
         } else {
-            // No load → fall back to uniform mean. (Edge case: a period
-            // with all-DR loads where `network.loads` is empty is
-            // already covered upstream because `bus_load_p_mw_with_map`
-            // is called consistently with the dispatch builder.)
+            // A genuinely unloaded island has no load-weighted gauge.
             let n = n_bus as f64;
             lf_raw.iter().sum::<f64>() / n
         };
@@ -145,6 +152,7 @@ pub(super) fn compute_realized_loss_factors(
     }
 
     LossFactorWarmStart {
+        reference: Vec::new(),
         dloss_dp,
         total_losses_mw,
     }
@@ -231,6 +239,7 @@ pub(super) fn blend_with_prior(
     }
 
     LossFactorWarmStart {
+        reference: Vec::new(),
         dloss_dp,
         total_losses_mw,
     }
@@ -351,6 +360,7 @@ mod tests {
 
     fn ws_from(dloss: Vec<Vec<f64>>, losses_mw: Vec<f64>) -> LossFactorWarmStart {
         LossFactorWarmStart {
+            reference: Vec::new(),
             dloss_dp: dloss,
             total_losses_mw: losses_mw,
         }
@@ -420,6 +430,7 @@ mod tests {
             std::slice::from_ref(&net),
             std::slice::from_ref(&bus_map),
             std::slice::from_ref(&theta),
+            None,
         );
 
         assert_eq!(realized.dloss_dp.len(), 1);

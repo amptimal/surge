@@ -1,0 +1,85 @@
+name: Publish surge-dashboard image
+
+# Manual trigger only — pushing a fresh image takes ~10-15 min and uses
+# CI minutes. Operator dispatches a build when they want a new image
+# rolled out to the dashboards.amptimal.com App Runner service.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag suffix (default: short commit SHA)"
+        required: false
+        default: ""
+      also_tag_latest:
+        description: "Also tag as :latest (App Runner auto-deploy follows :latest)"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    name: Build and push surge-dashboard to ECR
+    runs-on: ubuntu-latest
+    permissions:
+      # OIDC token for assuming the AWS deploy role; no static AWS keys.
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve image tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            if ! printf '%s' "$INPUT_TAG" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$'; then
+              echo "Invalid Docker tag: $INPUT_TAG" >&2
+              exit 1
+            fi
+            echo "value=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push surge-dashboard image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: true
+          provenance: false
+          tags: |
+            ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ steps.tag.outputs.value }}
+            ${{ inputs.also_tag_latest && format('{0}/{1}:latest', vars.ECR_REGISTRY, vars.ECR_REPOSITORY) || '' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: |
+          echo "### Image pushed" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ steps.tag.outputs.value }}\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ inputs.also_tag_latest }}" = "true" ]; then
+            echo "- \`${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:latest\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "App Runner will auto-deploy if tracking \`:latest\`." >> "$GITHUB_STEP_SUMMARY"
+          fi

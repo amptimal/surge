@@ -6737,6 +6737,7 @@ mod dl_per_period_tests {
                     pq_linear_lower: None,
                     cost_model: LoadCostModel::LinearCurtailment { cost_per_mw: 30.0 },
                 })],
+                ..Default::default()
             },
         );
 
@@ -6799,6 +6800,7 @@ mod dl_per_period_tests {
                     pq_linear_lower: None,
                     cost_model: LoadCostModel::LinearCurtailment { cost_per_mw: 200.0 },
                 })],
+                ..Default::default()
             },
         );
 
@@ -6934,6 +6936,64 @@ mod dl_per_period_tests {
         assert!(
             pg0_on <= 120.0 + 0.1,
             "With de-loading, Gen0 should be ≤ 120 MW (SD capacity), got {pg0_on:.1}"
+        );
+    }
+
+    #[test]
+    fn test_sced_fixed_later_startup_preserves_online_floor() {
+        use crate::dispatch::CommitmentMode;
+        use surge_network::Network;
+        use surge_network::market::CostCurve;
+        use surge_network::network::{Bus, BusType, Generator};
+
+        let mut net = Network::new("sced_fixed_later_startup");
+        net.base_mva = 100.0;
+        net.buses.push(Bus::new(1, BusType::Slack, 138.0));
+        net.loads.push(Load::new(1, 80.0, 0.0));
+
+        let mut g0 = Generator::new(1, 0.0, 1.0);
+        g0.pmin = 80.0;
+        // Emulates a period-local startup transition cap below online
+        // minimum after an upstream SCUC has fixed the later-period
+        // startup binary. The SCED box must not become empty.
+        g0.pmax = 50.0;
+        g0.cost = Some(CostCurve::Polynomial {
+            startup: 0.0,
+            shutdown: 0.0,
+            coeffs: vec![10.0, 0.0],
+        });
+        net.generators.push(g0);
+
+        let opts = DispatchOptions {
+            n_periods: 2,
+            commitment: CommitmentMode::Fixed {
+                commitment: vec![false],
+                per_period: Some(vec![vec![false], vec![true]]),
+            },
+            enforce_shutdown_deloading: true,
+            enforce_thermal_limits: false,
+            ..DispatchOptions::default()
+        };
+        let sol = super::solve::solve_sced_with_problem_spec(
+            &net,
+            crate::common::spec::DispatchProblemSpec::from_options(&opts),
+            crate::common::runtime::DispatchPeriodContext {
+                period: 1,
+                prev_dispatch_mw: Some(&[0.0]),
+                prev_dispatch_mask: None,
+                prev_hvdc_dispatch_mw: None,
+                prev_hvdc_dispatch_mask: None,
+                storage_soc_override: None,
+                next_period_commitment: None,
+            },
+        )
+        .expect("later fixed startup with transition cap below pmin should solve");
+
+        assert_eq!(sol.periods.len(), 1);
+        assert!(
+            (sol.periods[0].pg_mw[0] - 80.0).abs() <= 1e-6,
+            "startup period should preserve online pmin, got {:.6}",
+            sol.periods[0].pg_mw[0]
         );
     }
 

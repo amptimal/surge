@@ -33,12 +33,19 @@ pub(crate) fn solve_scuc_with_problem_spec(
 /// loss-factor warm start. Used by the security loop to thread the
 /// prior iteration's final `dloss_dp` + `total_losses_mw` back into
 /// the next SCUC solve so the lossless-MIP pass can be skipped.
-pub(crate) fn solve_scuc_with_problem_spec_warm_started(
+pub(super) fn solve_scuc_with_problem_spec_warm_started(
     network: &Network,
     problem_spec: DispatchProblemSpec<'_>,
     initial_loss_warm_start: Option<crate::scuc::losses::LossFactorWarmStart>,
+    needs_prices: impl FnOnce(&super::problem::ScucProblemState<'_>) -> bool,
 ) -> Result<RawDispatchSolution, ScedError> {
-    solve_scuc_with_owned_network(network.clone(), problem_spec, None, initial_loss_warm_start)
+    solve_with_pricing_decision(
+        network.clone(),
+        problem_spec,
+        None,
+        initial_loss_warm_start,
+        needs_prices,
+    )
 }
 
 /// Canonical SCUC entry that takes the network by value (no internal
@@ -47,10 +54,29 @@ pub(crate) fn solve_scuc_with_problem_spec_warm_started(
 /// network carries millions of security flowgates and an extra
 /// internal clone costs gigabytes.
 pub(crate) fn solve_scuc_with_owned_network(
+    network: Network,
+    problem_spec: DispatchProblemSpec<'_>,
+    prebuilt_hourly_networks: Option<Vec<Network>>,
+    initial_loss_warm_start: Option<crate::scuc::losses::LossFactorWarmStart>,
+) -> Result<RawDispatchSolution, ScedError> {
+    solve_with_pricing_decision(
+        network,
+        problem_spec,
+        prebuilt_hourly_networks,
+        initial_loss_warm_start,
+        |_| true,
+    )
+}
+
+// Price the exact solve that passed screening. The caller can inspect
+// borrowed primal state without cloning the MIP, solving a second MIP or
+// extending the lifetime of any plan past this invocation.
+fn solve_with_pricing_decision(
     mut network: Network,
     problem_spec: DispatchProblemSpec<'_>,
     prebuilt_hourly_networks: Option<Vec<Network>>,
     mut initial_loss_warm_start: Option<crate::scuc::losses::LossFactorWarmStart>,
+    needs_prices: impl FnOnce(&super::problem::ScucProblemState<'_>) -> bool,
 ) -> Result<RawDispatchSolution, ScedError> {
     let fn_start = Instant::now();
     let mut timings = DispatchPhaseTimings::default();
@@ -107,8 +133,9 @@ pub(crate) fn solve_scuc_with_owned_network(
     })?;
     timings.solve_problem_secs = t.elapsed().as_secs_f64();
 
+    let price = solve_session.spec.run_pricing && needs_prices(&problem_state);
     let t = Instant::now();
-    let pricing = if solve_session.spec.run_pricing {
+    let pricing = if price {
         run_pricing(PricingRunInput {
             network: &network,
             solve: &solve_session,

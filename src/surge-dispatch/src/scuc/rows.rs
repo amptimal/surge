@@ -16,7 +16,8 @@ use crate::common::costs::resolve_dl_for_period_from_spec;
 use crate::common::layout::LpBlock;
 use crate::common::network::study_area_for_bus_index;
 use crate::common::reserves::{
-    ReserveLpLayout, dispatchable_load_reserve_offer_for_period, generator_reserve_offer_for_period,
+    ReserveLpLayout, ZonalColumns, dispatchable_load_reserve_offer_for_period,
+    generator_reserve_offer_for_period,
 };
 use crate::common::setup::DispatchSetup;
 use crate::common::spec::DispatchProblemSpec;
@@ -42,6 +43,24 @@ fn has_offline_reserve_products(layout: &ReserveLpLayout) -> bool {
     })
 }
 
+/// v - w = u - u_prev, v <= u, w <= 1-u describes the convex
+/// hull of the four possible transitions. At integral commitments
+/// both event indicators are uniquely determined even when continuous.
+pub(super) fn transition_hull() -> bool {
+    matches!(
+        std::env::var("SURGE_SCUC_TRANSITIONS").as_deref(),
+        Ok("hull" | "hull-binary")
+    )
+}
+
+fn event_facet(u: usize, v: usize, w: usize, hull: bool) -> (usize, usize, f64, f64) {
+    if hull {
+        (v, u, -1.0, 0.0)
+    } else {
+        (v, w, 1.0, 1.0)
+    }
+}
+
 pub(super) fn capacity_logic_reserve_rows_per_hour(
     n_gen: usize,
     reserve_layout: &ReserveLpLayout,
@@ -53,7 +72,9 @@ pub(super) fn capacity_logic_reserve_rows_per_hour(
     } else {
         0
     };
-    4 * n_gen + reserve_layout.n_reserve_rows + n_offline_headroom
+    (4 + usize::from(transition_hull())) * n_gen
+        + reserve_layout.n_reserve_rows
+        + n_offline_headroom
 }
 
 pub(super) struct ScucCapacityLogicReserveRowsInput<'a> {
@@ -364,7 +385,13 @@ pub(super) fn build_capacity_logic_reserve_rows(
                     startup_col: input.layout.startup_col(input.hour, j),
                     shutdown_next_col: (input.hour + 1 < input.n_hours)
                         .then(|| input.layout.shutdown_col(input.hour + 1, j)),
-                    headroom_slack_col: Some(input.layout.headroom_slack_col(input.hour, j)),
+                    // With explicit offline trajectories the energy row is
+                    // physical: Pg <= Pmax * on + eligible trajectory MW.
+                    // Capacity slack on this row would let a fixed-off unit
+                    // inject unexportable MW. Keep the reserve rows separate.
+                    headroom_slack_col: (!input.spec.offline_commitment_trajectories
+                        || generator.is_storage())
+                    .then(|| input.layout.headroom_slack_col(input.hour, j)),
                     footroom_slack_col: None,
                 },
                 layout: input.layout,
@@ -475,22 +502,19 @@ pub(super) fn build_capacity_logic_reserve_rows(
     }
     local_row += n_gen;
 
+    let hull = transition_hull();
     for j in 0..n_gen {
         let row = input.row_base + local_row + j;
-        push_triplet(
-            &mut block.triplets,
-            row,
+        let (first, second, coefficient, rhs) = event_facet(
+            input.layout.commitment_col(input.hour, j),
             input.layout.startup_col(input.hour, j),
-            1.0,
-        );
-        push_triplet(
-            &mut block.triplets,
-            row,
             input.layout.shutdown_col(input.hour, j),
-            1.0,
+            hull,
         );
+        push_triplet(&mut block.triplets, row, first, 1.0);
+        push_triplet(&mut block.triplets, row, second, coefficient);
         block.row_lower[local_row + j] = -BIG_M;
-        block.row_upper[local_row + j] = 1.0;
+        block.row_upper[local_row + j] = rhs;
     }
     local_row += n_gen;
 
@@ -551,15 +575,15 @@ pub(super) fn build_capacity_logic_reserve_rows(
                 },
             );
             for ap in &input.reserve_layout.products {
-                if ap.product.energy_coupling == surge_network::market::EnergyCoupling::Headroom {
-                    if let Some(intra) = ap.gen_reserve_col(j) {
-                        push_triplet(
-                            &mut block.triplets,
-                            row,
-                            input.layout.col(input.hour, intra),
-                            1.0,
-                        );
-                    }
+                if ap.product.energy_coupling == surge_network::market::EnergyCoupling::Headroom
+                    && let Some(intra) = ap.gen_reserve_col(j)
+                {
+                    push_triplet(
+                        &mut block.triplets,
+                        row,
+                        input.layout.col(input.hour, intra),
+                        1.0,
+                    );
                 }
             }
             block.row_lower[local_row + emitted] = -BIG_M;
@@ -621,15 +645,15 @@ pub(super) fn build_capacity_logic_reserve_rows(
                 },
             );
             for ap in &input.reserve_layout.products {
-                if ap.product.energy_coupling == surge_network::market::EnergyCoupling::Footroom {
-                    if let Some(intra) = ap.gen_reserve_col(j) {
-                        push_triplet(
-                            &mut block.triplets,
-                            row,
-                            input.layout.col(input.hour, intra),
-                            1.0,
-                        );
-                    }
+                if ap.product.energy_coupling == surge_network::market::EnergyCoupling::Footroom
+                    && let Some(intra) = ap.gen_reserve_col(j)
+                {
+                    push_triplet(
+                        &mut block.triplets,
+                        row,
+                        input.layout.col(input.hour, intra),
+                        1.0,
+                    );
                 }
             }
             block.row_lower[local_row + emitted] = -BIG_M;
@@ -667,15 +691,14 @@ pub(super) fn build_capacity_logic_reserve_rows(
             for ap in &input.reserve_layout.products {
                 if dl_energy_coupling(&ap.product)
                     == surge_network::market::EnergyCoupling::Headroom
+                    && let Some(intra) = ap.dl_group_reserve_col(gi)
                 {
-                    if let Some(intra) = ap.dl_group_reserve_col(gi) {
-                        push_triplet(
-                            &mut block.triplets,
-                            row,
-                            input.layout.col(input.hour, intra),
-                            1.0,
-                        );
-                    }
+                    push_triplet(
+                        &mut block.triplets,
+                        row,
+                        input.layout.col(input.hour, intra),
+                        1.0,
+                    );
                 }
             }
             block.row_lower[local_row + emitted] = -BIG_M;
@@ -712,15 +735,14 @@ pub(super) fn build_capacity_logic_reserve_rows(
             for ap in &input.reserve_layout.products {
                 if dl_energy_coupling(&ap.product)
                     == surge_network::market::EnergyCoupling::Footroom
+                    && let Some(intra) = ap.dl_group_reserve_col(gi)
                 {
-                    if let Some(intra) = ap.dl_group_reserve_col(gi) {
-                        push_triplet(
-                            &mut block.triplets,
-                            row,
-                            input.layout.col(input.hour, intra),
-                            1.0,
-                        );
-                    }
+                    push_triplet(
+                        &mut block.triplets,
+                        row,
+                        input.layout.col(input.hour, intra),
+                        1.0,
+                    );
                 }
             }
             block.row_lower[local_row + emitted] = -BIG_M;
@@ -1209,79 +1231,32 @@ pub(super) fn build_capacity_logic_reserve_rows(
             // MW"); they couple directly to per-unit decision variables and
             // must stay unscaled. Dividing by base collapses the enforced
             // requirement to 1/base of its intended value.
-            let largest_coeff = req
-                .balance_largest_generator_dispatch_coefficient
-                .unwrap_or(0.0);
-            let served_dl_coeff = req
-                .balance_served_dispatchable_load_coefficient
-                .unwrap_or(0.0);
-            let has_peak_rows = largest_coeff > 0.0 && !zone_gen_indices.is_empty();
-
-            let mut emit_row = |peak_gen_local: Option<usize>, local_row_idx: usize| {
-                let row = input.row_base + local_row_idx;
-                for balance_idx in &ap.balance_product_indices {
-                    let Some(balance_product) = input.reserve_layout.products.get(*balance_idx)
-                    else {
-                        continue;
-                    };
-                    for &j in &zone_gen_indices {
-                        if let Some(intra) = balance_product.gen_reserve_col(j) {
-                            push_triplet(
-                                &mut block.triplets,
-                                row,
-                                input.layout.col(input.hour, intra),
-                                1.0,
-                            );
-                        }
-                    }
-                    for &gi in &zone_group_indices {
-                        if let Some(intra) = balance_product.dl_group_reserve_col(gi) {
-                            push_triplet(
-                                &mut block.triplets,
-                                row,
-                                input.layout.col(input.hour, intra),
-                                1.0,
-                            );
-                        }
-                    }
-                }
-                for &k in &zone_dl_indices {
-                    if served_dl_coeff > 0.0 {
-                        push_triplet(
-                            &mut block.triplets,
-                            row,
-                            input.layout.col(input.hour, input.layout.dispatch.dl + k),
-                            -served_dl_coeff,
-                        );
-                    }
-                }
-                if let Some(j) = peak_gen_local {
-                    push_triplet(
-                        &mut block.triplets,
-                        row,
-                        input.layout.pg_col(input.hour, j),
-                        -largest_coeff,
-                    );
-                }
+            let columns = ZonalColumns {
+                layout: input.reserve_layout,
+                product: ap,
+                generators: &zone_gen_indices,
+                loads: &zone_dl_indices,
+                groups: &zone_group_indices,
+                slack: ap.zonal_slack_offset + zi,
+                pg: input.layout.dispatch.pg,
+                dl: input.layout.dispatch.dl,
+            };
+            req.emit_balance(columns, |offset, col, val| {
                 push_triplet(
                     &mut block.triplets,
-                    row,
-                    input.layout.col(input.hour, ap.zonal_slack_offset + zi),
-                    1.0,
+                    input.row_base + local_row + offset,
+                    input.layout.col(input.hour, col),
+                    val,
                 );
-                block.row_lower[local_row_idx] = req_mw / input.base;
-                block.row_upper[local_row_idx] = BIG_M;
-            };
-
-            if has_peak_rows {
-                for &peak_gen_local in &zone_gen_indices {
-                    emit_row(Some(peak_gen_local), local_row);
-                    local_row += 1;
-                }
-            } else {
-                emit_row(None, local_row);
-                local_row += 1;
+            });
+            let end = local_row + req.priced_rows();
+            block.row_lower[local_row..end].fill(req_mw / input.base);
+            block.row_upper[local_row..end].fill(BIG_M);
+            if req.balance_col.is_some() {
+                block.row_lower[end] = 0.0;
+                block.row_upper[end] = 0.0;
             }
+            local_row += req.row_count();
         }
     }
 
@@ -1340,15 +1315,14 @@ pub(super) fn build_capacity_logic_reserve_rows(
                 if matches!(
                     ap.product.qualification,
                     surge_network::market::QualificationRule::OfflineQuickStart
-                ) {
-                    if let Some(intra) = ap.gen_reserve_col(j) {
-                        push_triplet(
-                            &mut block.triplets,
-                            row,
-                            input.layout.col(input.hour, intra),
-                            1.0,
-                        );
-                    }
+                ) && let Some(intra) = ap.gen_reserve_col(j)
+                {
+                    push_triplet(
+                        &mut block.triplets,
+                        row,
+                        input.layout.col(input.hour, intra),
+                        1.0,
+                    );
                 }
             }
 
@@ -1366,6 +1340,27 @@ pub(super) fn build_capacity_logic_reserve_rows(
         local_row += n_gen;
     }
 
+    // Append after the reserve products to keep their pricing offsets unchanged.
+    if hull {
+        for j in 0..n_gen {
+            let row = input.row_base + local_row + j;
+            push_triplet(
+                &mut block.triplets,
+                row,
+                input.layout.shutdown_col(input.hour, j),
+                1.0,
+            );
+            push_triplet(
+                &mut block.triplets,
+                row,
+                input.layout.commitment_col(input.hour, j),
+                1.0,
+            );
+            block.row_lower[local_row + j] = -BIG_M;
+            block.row_upper[local_row + j] = 1.0;
+        }
+        local_row += n_gen;
+    }
     t_per_product = _t_pp_t0.elapsed().as_secs_f64();
     if trace_timings {
         tracing::info!(
@@ -1492,15 +1487,15 @@ pub(super) fn build_storage_rows(input: ScucStorageRowsInput<'_>) -> LpBlock {
             for ap in &input.reserve_layout.products {
                 if let Some(factors) = products.get(&ap.product.id) {
                     let impact = factors.get(input.hour).copied().unwrap_or(0.0);
-                    if impact > 0.0 {
-                        if let Some(intra) = ap.gen_reserve_col(j) {
-                            push_triplet(
-                                &mut block.triplets,
-                                row,
-                                input.layout.col(input.hour, intra),
-                                -impact * period_hours * input.base,
-                            );
-                        }
+                    if impact > 0.0
+                        && let Some(intra) = ap.gen_reserve_col(j)
+                    {
+                        push_triplet(
+                            &mut block.triplets,
+                            row,
+                            input.layout.col(input.hour, intra),
+                            -impact * period_hours * input.base,
+                        );
                     }
                 }
             }
@@ -1527,15 +1522,15 @@ pub(super) fn build_storage_rows(input: ScucStorageRowsInput<'_>) -> LpBlock {
             for ap in &input.reserve_layout.products {
                 if let Some(factors) = products.get(&ap.product.id) {
                     let impact = factors.get(input.hour).copied().unwrap_or(0.0);
-                    if impact < 0.0 {
-                        if let Some(intra) = ap.gen_reserve_col(j) {
-                            push_triplet(
-                                &mut block.triplets,
-                                row,
-                                input.layout.col(input.hour, intra),
-                                -impact * period_hours * input.base,
-                            );
-                        }
+                    if impact < 0.0
+                        && let Some(intra) = ap.gen_reserve_col(j)
+                    {
+                        push_triplet(
+                            &mut block.triplets,
+                            row,
+                            input.layout.col(input.hour, intra),
+                            -impact * period_hours * input.base,
+                        );
                     }
                 }
             }
@@ -4610,6 +4605,7 @@ pub(super) fn dl_ramp_group_rows(groups: &[ScucDlRampGroup], n_hours: usize) -> 
 
 pub(super) struct ScucDlRampGroupRowsInput<'a> {
     pub groups: &'a [ScucDlRampGroup],
+    pub original_indices: &'a [usize],
     pub layout: &'a ScucLayout,
     pub spec: &'a DispatchProblemSpec<'a>,
     pub n_hours: usize,
@@ -4634,8 +4630,25 @@ pub(super) fn build_dl_ramp_group_rows(input: ScucDlRampGroupRowsInput<'_>) -> L
             continue;
         }
 
-        // Initial-period anchor: Σ p_served[0] within [initial_p ± ramp * dt[0]].
+        // Only flexible power has LP columns. Move the change in fixed
+        // bus demand to the RHS, including the initial total-power anchor.
+        let fixed = |t: usize| -> f64 {
+            group
+                .member_load_indices
+                .iter()
+                .filter_map(|&j| {
+                    input
+                        .spec
+                        .dl_offer_schedules
+                        .get(&input.original_indices[j])?
+                        .ramp_fixed_p_pu
+                        .get(t)
+                })
+                .sum()
+        };
+        let mut previous_floor = fixed(0);
         if let Some(initial_p_pu) = group.initial_p_pu {
+            let initial_p_pu = initial_p_pu - previous_floor;
             let dt0 = input.spec.period_hours(0);
             let up_limit = group.ramp_up_pu_per_hr * dt0;
             let down_limit = group.ramp_down_pu_per_hr * dt0;
@@ -4671,11 +4684,14 @@ pub(super) fn build_dl_ramp_group_rows(input: ScucDlRampGroupRowsInput<'_>) -> L
 
         // Period-to-period transitions: for t in 1..n_hours.
         for hour in 1..input.n_hours {
+            let floor = fixed(hour);
+            let delta = floor - previous_floor;
+            previous_floor = floor;
             let dt_t = input.spec.period_hours(hour);
-            let up_limit = group.ramp_up_pu_per_hr * dt_t;
-            let down_limit = group.ramp_down_pu_per_hr * dt_t;
+            let up_limit = group.ramp_up_pu_per_hr * dt_t - delta;
+            let down_limit = group.ramp_down_pu_per_hr * dt_t + delta;
 
-            // Ramp up:  Σ p_served[t] − Σ p_served[t−1] ≤ ramp_up * dt[t]
+            // Ramp up:  total[t] − total[t−1] ≤ ramp_up * dt[t]
             let row_up = input.row_base + local_row;
             for &load_idx in &group.member_load_indices {
                 push_triplet(
@@ -4697,7 +4713,7 @@ pub(super) fn build_dl_ramp_group_rows(input: ScucDlRampGroupRowsInput<'_>) -> L
             block.row_upper[local_row] = up_limit;
             local_row += 1;
 
-            // Ramp down:  Σ p_served[t−1] − Σ p_served[t] ≤ ramp_down * dt[t]
+            // Ramp down:  total[t−1] − total[t] ≤ ramp_down * dt[t]
             let row_down = input.row_base + local_row;
             for &load_idx in &group.member_load_indices {
                 push_triplet(
@@ -4888,4 +4904,29 @@ pub(super) fn build_peak_demand_charge_rows(input: ScucPeakDemandChargeRowsInput
     }
     debug_assert_eq!(local_row, n_rows);
     block
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::event_facet;
+
+    #[test]
+    fn hull_implies_integral_events_for_each_integer_transition() {
+        let (a, b, coefficient, rhs) = event_facet(0, 1, 2, true);
+        for prev in [0., 1.] {
+            for now in [0., 1.] {
+                let mut accepted = Vec::new();
+                for i in 0..=16 {
+                    let v = i as f64 / 16.;
+                    let w = v + prev - now;
+                    let x = [now, v, w];
+                    if w >= 0. && w + now <= 1. && x[a] + coefficient * x[b] <= rhs {
+                        accepted.push((v, w));
+                    }
+                }
+                assert_eq!(accepted, vec![((now - prev).max(0.), (prev - now).max(0.))]);
+            }
+        }
+        assert_eq!(event_facet(0, 1, 2, false), (1, 2, 1., 1.));
+    }
 }

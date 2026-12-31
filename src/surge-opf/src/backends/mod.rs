@@ -23,9 +23,9 @@
 //! All backends are always compiled; availability is detected at runtime via libloading.
 //! Pass `None` in options structs to use the default; pass `Some(Arc<dyn ...>)` to override.
 //!
-//! # Solver priority (runtime detection order)
+//! # Solver priority (default resolution order)
 //!
-//! LP/QP/MIP: Gurobi → COPT → CPLEX → HiGHS
+//! LP/QP/MIP: Xepa (built-in pure Rust) → Gurobi → COPT → CPLEX → HiGHS
 //!
 //! NLP (generic): COPT (if shim built) → Ipopt
 //! NLP (AC-OPF):  COPT (if shim built) → Ipopt → Gurobi
@@ -36,9 +36,11 @@
 //! `ac_opf_nlp_solver_from_str` when the caller is specifically selecting an
 //! AC-OPF runtime backend.
 //!
-//! All solvers (including HiGHS) are discovered at runtime via libloading.
-//! If no LP solver is found, an error with install instructions is returned.
+//! Xepa is compiled in by default (`default = ["xepa"]`) and requires no
+//! external shared libraries. External backends (Gurobi, COPT, CPLEX, HiGHS,
+//! Ipopt) are discovered at runtime via libloading.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -60,6 +62,8 @@ pub mod highs;
 /// Ipopt open-source NLP backend (default for AC-OPF).
 pub mod ipopt;
 pub mod reduce;
+/// Optional native Xepa LP and MILP backend.
+pub mod xepa;
 
 // ---------------------------------------------------------------------------
 // LP/QP/MIP types
@@ -156,11 +160,11 @@ pub struct LpResult {
     pub status: LpSolveStatus,
     /// Number of solver iterations.
     pub iterations: u32,
-    /// MIP progress trace. Populated when the solve was a MIP, the caller
-    /// passed `LpOptions::mip_gap_schedule = Some(..)`, and the backend
-    /// supports progress callbacks. `None` otherwise — including for LP
-    /// solves, backends without callback support, and MIP solves where no
-    /// schedule was supplied.
+    /// MIP progress trace and post-solve telemetry. MIP-capable backends
+    /// should populate this when they can report model-size / node / gap
+    /// data. Per-event progress samples are only present when the caller
+    /// supplied `LpOptions::mip_gap_schedule = Some(..)` and the backend
+    /// supports progress callbacks.
     pub mip_trace: Option<MipTrace>,
 }
 
@@ -175,8 +179,7 @@ pub struct LpResult {
 /// callback machinery (see [`MipProgressMonitor`]) terminates the solve.
 ///
 /// The schedule is solver-agnostic: each backend that supports MIP progress
-/// callbacks (Gurobi first, HiGHS to follow) hooks its callback into the
-/// shared [`MipProgressMonitor`].
+/// callbacks hooks its native callback into the shared [`MipProgressMonitor`].
 ///
 /// Typical use: front-load a tight gap for the first few seconds, loosen
 /// it as time runs out. Example:
@@ -250,17 +253,16 @@ impl MipGapSchedule {
     /// floor for the solver's static `MIPGap` parameter.
     ///
     /// Rationale: the progress callback enforces the schedule (tight
-    /// early, looser later) by calling `GRBterminate` when the current
-    /// gap is within the target at wall time `t`. The solver's own
-    /// `MIPGap` check runs on every node / incumbent update and races
-    /// the callback. Setting `MIPGap = max_gap` would let the solver
-    /// auto-exit at the loosest target the schedule will ever accept
-    /// (e.g., 10 %) well before the callback's tight early target
-    /// (e.g., 1e-5 at t=0) can fire. Setting `MIPGap = min_gap`
-    /// restricts the solver's auto-termination to gaps the callback
-    /// would also approve at the very start of the schedule — a true
-    /// fallback rather than a short-circuit. `TimeLimit` remains the
-    /// absolute wall.
+    /// early, looser later) by requesting native solver termination when
+    /// the current gap is within the target at wall time `t`. The
+    /// solver's own static relative-gap check can run before the
+    /// callback. Setting that native gap to `max_gap` would let the
+    /// solver auto-exit at the loosest target the schedule will ever
+    /// accept (e.g., 10 %) well before the callback's tight early target
+    /// (e.g., 1e-5 at t=0) can fire. Setting it to `min_gap` restricts
+    /// solver auto-termination to gaps the callback would also approve
+    /// at the very start of the schedule — a true fallback rather than a
+    /// short-circuit. `TimeLimit` remains the absolute wall.
     pub fn min_gap(&self) -> f64 {
         self.breakpoints
             .iter()
@@ -315,8 +317,8 @@ pub struct MipEvent {
 pub enum MipTerminationReason {
     /// Solver proved optimality (or equivalent native-status optimal).
     Optimal,
-    /// Our callback tripped `GRBterminate` / equivalent because the
-    /// current gap met the scheduled target.
+    /// Our callback requested native solver termination because the current
+    /// gap met the scheduled target.
     ScheduleGap,
     /// Solver hit its own wall-clock time limit.
     TimeLimit,
@@ -332,7 +334,7 @@ pub enum MipTerminationReason {
 /// Populated by MIP-capable backends on every MIP solve. The progress-
 /// event stream (`events`) and the echoed `schedule` are only filled in
 /// when the caller supplied a [`MipGapSchedule`] and the backend supports
-/// progress callbacks (Gurobi today). Size/node/gap stats are filled in
+/// progress callbacks (HiGHS today). Size/node/gap stats are filled in
 /// unconditionally when the backend has them available; LP-only solves
 /// and backends that can't report stats leave `LpResult::mip_trace =
 /// None`.
@@ -444,7 +446,7 @@ impl MipProgressMonitor {
     /// `t_secs` is the solver's reported wall-clock time since solve
     /// start. `incumbent_obj` and `best_bound` are the solver's current
     /// best primal and best dual. Returns `true` when the caller should
-    /// request solver termination (e.g., `GRBterminate`).
+    /// request solver termination.
     ///
     /// Records an event when any of the following changed since last
     /// tick: incumbent improved, bound tightened, schedule breakpoint
@@ -577,11 +579,11 @@ pub struct LpOptions {
     /// Optional relative MIP optimality gap (e.g. 0.01 = 1%).
     pub mip_rel_gap: Option<f64>,
     /// Optional time-varying MIP gap schedule. When `Some` and the backend
-    /// supports progress callbacks, the backend tightens `mip_rel_gap`
-    /// over the wall-clock horizon, terminating early once the current
-    /// incumbent is within the scheduled target. Backends without callback
-    /// support silently ignore this field and fall back to the static
-    /// `mip_rel_gap` / `time_limit_secs` safety net.
+    /// supports progress callbacks, the backend terminates early once the
+    /// current incumbent is within the scheduled target while keeping the
+    /// native static gap no looser than the schedule. Backends without
+    /// callback support silently ignore this field and fall back to the
+    /// static `mip_rel_gap` / `time_limit_secs` safety net.
     pub mip_gap_schedule: Option<MipGapSchedule>,
     /// Optional primal start for LP/QP/MIP backends.
     ///
@@ -591,6 +593,37 @@ pub struct LpOptions {
     pub algorithm: LpAlgorithm,
     /// Print level: 0 = silent, 1+ = verbose.
     pub print_level: u8,
+    /// Optional chronological structure hints (e.g., commitment state/start/stop
+    /// columns) for backends that support domain plugins. Never changes the
+    /// feasible set.
+    pub structure_hints: Option<StructureHints>,
+}
+
+/// Role of a decision variable in a temporal commitment/dispatch model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CommitmentRole {
+    State,
+    Start,
+    Stop,
+    Dispatch,
+    Reserve,
+}
+
+/// Chronological identity for a variable in a multi-period commitment model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitmentHint {
+    pub unit: u32,
+    pub period: u32,
+    pub role: CommitmentRole,
+    pub bus: u32,
+    pub zone: u32,
+    pub initial_on: Option<bool>,
+}
+
+/// Optional structural metadata passed alongside a `SparseProblem`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StructureHints {
+    pub temporal: BTreeMap<usize, CommitmentHint>,
 }
 
 /// Optional primal start representation for LP/QP/MIP backends.
@@ -623,6 +656,7 @@ impl Default for LpOptions {
             primal_start: None,
             algorithm: LpAlgorithm::Auto,
             print_level: 0,
+            structure_hints: None,
         }
     }
 }
@@ -644,12 +678,12 @@ static SERIALIZED_NLP_SOLVE_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Pluggable LP/QP/MIP backend.
 ///
-/// Implementors: `HiGHSLpSolver` (default, open-source),
-/// `CoptLpSolver`, `CplexLpSolver`, `GurobiLpSolver`.
+/// Implementors: `XepaLpSolver` (built-in default, pure Rust),
+/// `HiGHSLpSolver`, `CoptLpSolver`, `CplexLpSolver`, `GurobiLpSolver`.
 pub trait LpSolver: Send + Sync + std::fmt::Debug {
     /// Solve the given LP/QP/MIP problem with the specified options.
     fn solve(&self, prob: &SparseProblem, opts: &LpOptions) -> Result<LpResult, String>;
-    /// Human-readable solver name (e.g. `"HiGHS"`, `"Gurobi"`).
+    /// Human-readable solver name (e.g. `"Xepa"`, `"HiGHS"`, `"Gurobi"`).
     fn name(&self) -> &'static str;
     /// Solver version string.
     fn version(&self) -> &'static str {
@@ -710,9 +744,8 @@ pub fn run_nlp_solver_with_policy<T, E>(
 /// Return the default LP solver, detecting availability at runtime.
 ///
 /// Controlled by the `SURGE_LP_SOLVER` environment variable:
-/// - **unset / `"auto"`** — probe Gurobi → COPT → CPLEX → HiGHS at runtime
-///   (commercial solvers first because they are typically 2–10× faster and
-///   more robust on ill-conditioned QP/QCQP problems than HiGHS).
+/// - **unset / `"auto"`** — Xepa (built-in default) → Gurobi → COPT → CPLEX → HiGHS
+/// - **`"xepa"`** — Xepa (built-in pure-Rust LP/QP/MIP solver, or `XEPA_LIBRARY`)
 /// - **`"highs"`** — HiGHS (loaded at runtime via libhighs.{so,dylib})
 /// - **`"gurobi"` / `"copt"` / `"cplex"`** — use that solver directly
 ///
@@ -733,18 +766,29 @@ pub fn try_default_lp_solver() -> Result<Arc<dyn LpSolver>, String> {
     }
 }
 
-/// Probe solvers at runtime.
+/// Probe solvers in priority order.
 ///
-/// Priority (first whose shared library is found at runtime wins):
-/// 1. **Gurobi** — `GUROBI_HOME` env or `/opt/gurobi*/linux64/lib/libgurobi130.so`
-/// 2. **COPT** — `COPT_HOME` env or `/opt/copt80/lib/libcopt.so`
-/// 3. **CPLEX** — `CPLEX_STUDIO_HOME` env or system `libcplex.so`
-/// 4. **HiGHS** — `HIGHS_LIB_DIR` env or system `libhighs.{so,dylib}`
+/// Priority (first available wins):
+/// 1. **Xepa** — built-in pure-Rust LP/QP/MIP solver (default), or `XEPA_LIBRARY`
+/// 2. **Gurobi** — `GUROBI_HOME` env or `/opt/gurobi*/linux64/lib/libgurobi130.so`
+/// 3. **COPT** — `COPT_HOME` env or `/opt/copt80/lib/libcopt.so`
+/// 4. **CPLEX** — `CPLEX_STUDIO_HOME` env or system `libcplex.so`
+/// 5. **HiGHS** — `HIGHS_LIB_DIR` env or system `libhighs.{so,dylib}`
 ///
 /// **Warning**: `dlopen` of a commercial library compiled for a different CPU
 /// micro-architecture can trigger SIGILL (uncatchable).  Use only when you
 /// know the installed libraries are compatible with the current CPU.
 fn probe_lp_solvers() -> Result<Arc<dyn LpSolver>, String> {
+    if cfg!(feature = "xepa") || std::env::var_os("XEPA_LIBRARY").is_some() {
+        match self::xepa::XepaLpSolver::new() {
+            Ok(s) => {
+                tracing::info!("LP solver: Xepa (native default)");
+                return Ok(Arc::new(s));
+            }
+            Err(e) => tracing::debug!("Xepa not available ({}); trying next", e),
+        }
+    }
+
     match self::gurobi::GurobiLpSolver::new_validated() {
         Ok(s) => {
             tracing::info!("LP solver: Gurobi (commercial)");
@@ -778,8 +822,8 @@ fn probe_lp_solvers() -> Result<Arc<dyn LpSolver>, String> {
     }
 
     Err(
-        "No LP solver found — install HiGHS (brew install highs / apt install libhighs-dev), \
-         or a commercial solver (Gurobi, COPT, CPLEX). \
+        "No LP solver found — build with the default `xepa` feature (or set XEPA_LIBRARY), \
+         or install HiGHS (HIGHS_LIB_DIR) or a commercial solver (Gurobi, COPT, CPLEX). \
          See https://github.com/amptimal/surge#solvers"
             .to_string(),
     )
@@ -965,14 +1009,16 @@ fn probe_ac_opf_nlp_solvers() -> Result<Arc<dyn NlpSolver>, String> {
 /// Instantiate a named LP solver backend.
 ///
 /// `name` is case-insensitive. Valid values:
-/// - `"default"` — same as [`try_default_lp_solver()`]
+/// - `"default"` / `"auto"` — same as [`try_default_lp_solver()`] (Xepa by default)
+/// - `"xepa"`    — Xepa (built-in pure-Rust LP/QP/MIP solver, or `XEPA_LIBRARY`)
 /// - `"highs"`   — HiGHS (loaded at runtime; requires libhighs.{so,dylib})
 /// - `"gurobi"`  — Gurobi (loaded at runtime; requires libgurobi130.so + license)
 /// - `"copt"`    — COPT (loaded at runtime; requires libcopt.so + license)
 /// - `"cplex"`   — CPLEX (loaded at runtime; requires libcplex.so + license)
 pub fn lp_solver_from_str(name: &str) -> Result<Arc<dyn LpSolver>, String> {
     match name.to_ascii_lowercase().as_str() {
-        "default" => try_default_lp_solver(),
+        "default" | "auto" => try_default_lp_solver(),
+        "xepa" => self::xepa::XepaLpSolver::new().map(|s| Arc::new(s) as Arc<dyn LpSolver>),
         "highs" => self::highs::HiGHSLpSolver::new().map(|s| Arc::new(s) as Arc<dyn LpSolver>),
         "gurobi" => {
             self::gurobi::GurobiLpSolver::new_validated().map(|s| Arc::new(s) as Arc<dyn LpSolver>)
@@ -981,7 +1027,7 @@ pub fn lp_solver_from_str(name: &str) -> Result<Arc<dyn LpSolver>, String> {
         "cplex" => self::cplex::CplexLpSolver::new().map(|s| Arc::new(s) as Arc<dyn LpSolver>),
         other => Err(format!(
             "unknown lp_solver {other:?}; valid choices: \
-             'default', 'highs', 'gurobi', 'copt', 'cplex'"
+             'default', 'xepa', 'highs', 'gurobi', 'copt', 'cplex'"
         )),
     }
 }
@@ -1020,9 +1066,29 @@ pub fn ac_opf_nlp_solver_from_str(name: &str) -> Result<Arc<dyn NlpSolver>, Stri
             .map(|s| Arc::new(s) as Arc<dyn NlpSolver>),
         "copt" => self::copt::CoptNlpSolver::new().map(|s| Arc::new(s) as Arc<dyn NlpSolver>),
         "ipopt" => self::ipopt::IpoptNlpSolver::new().map(|s| Arc::new(s) as Arc<dyn NlpSolver>),
+        "ipm" | "native" | "surge-ipm" => {
+            Ok(Arc::new(crate::ac::ipm::SurgeIpmNlpSolver::new()) as Arc<dyn NlpSolver>)
+        }
         other => Err(format!(
             "unknown ac_opf nlp_solver {other:?}; valid choices: \
-             'default', 'gurobi', 'copt', 'ipopt'"
+             'default', 'gurobi', 'copt', 'ipopt', 'ipm' (alias 'native')"
         )),
+    }
+}
+
+#[cfg(all(test, feature = "xepa"))]
+mod default_solver_tests {
+    use super::*;
+
+    #[test]
+    fn default_lp_solver_is_xepa() {
+        if std::env::var_os("SURGE_LP_SOLVER").is_some() {
+            return;
+        }
+        let solver = try_default_lp_solver().expect("built-in Xepa should be available by default");
+        assert_eq!(solver.name(), "Xepa");
+        assert_eq!(lp_solver_from_str("default").unwrap().name(), "Xepa");
+        assert_eq!(lp_solver_from_str("auto").unwrap().name(), "Xepa");
+        assert_eq!(lp_solver_from_str("xepa").unwrap().name(), "Xepa");
     }
 }

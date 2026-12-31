@@ -11,26 +11,31 @@ source "$HOME/.cargo/env"
 
 ## 2. Install Native Dependencies
 
-Surge needs pkg-config and SuiteSparse / KLU for AC workflows. HiGHS is the
-default LP solver for OPF and Ipopt is the open-source NLP solver for AC-OPF.
-Both must be installed as **system packages** — Surge loads `libhighs` and
-`libipopt` at runtime via their C shared libraries.
+Surge needs pkg-config and SuiteSparse / KLU for AC workflows. Both the default
+LP/QP/MIP backend (**Xepa**) and the default AC-OPF interior-point backend
+(**Surge-IPM**) are built in with no external solver libraries required on
+initial install.
+
+Optional external solvers (`HiGHS`, `Ipopt`, `Gurobi`, `COPT`, `CPLEX`) are
+loaded at runtime via their C shared libraries. For HiGHS benchmark parity, use
+a local source build and set `HIGHS_LIB_DIR`.
 
 > **Note:** `pip install highspy` and `pip install cyipopt` do **not** provide
-> the shared libraries Surge needs. `highspy` statically links HiGHS into a
-> Python extension, and `cyipopt` is a source-only package that wraps an
-> existing system install. You must install via your system package manager or
-> build from source.
+> the shared libraries Surge needs if you opt into external HiGHS or Ipopt
+> backends. `highspy` statically links HiGHS into a Python extension, and
+> `cyipopt` is a source-only package that wraps an existing system install.
+> Build HiGHS from source and install Ipopt from your system package manager or
+> another explicit shared-library build.
 
 ```bash
 # Ubuntu / Debian
-sudo apt install pkg-config libsuitesparse-dev libclang-dev libhighs-dev coinor-libipopt-dev
+sudo apt install pkg-config libsuitesparse-dev libclang-dev coinor-libipopt-dev
 
 # Fedora
 sudo dnf install pkgconf suitesparse-devel clang-devel
 
 # macOS (Homebrew)
-brew install pkg-config suite-sparse highs ipopt
+brew install pkg-config suite-sparse ipopt
 ```
 
 COPT 8.x is also supported as a commercial NLP backend. If `COPT_HOME` is set

@@ -14,6 +14,14 @@ fn parse_positive_finite_f64(s: &str) -> Result<f64, String> {
     Ok(v)
 }
 
+fn parse_non_negative_finite_f64(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|e| format!("invalid number: {e}"))?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!("must be a non-negative finite number, got {v}"));
+    }
+    Ok(v)
+}
+
 pub(crate) fn cli_value_name(v: &impl ValueEnum) -> String {
     v.to_possible_value()
         .map(|pv| pv.get_name().to_string())
@@ -143,11 +151,14 @@ impl ContingencyRatingArg {
 pub(crate) enum SolverBackend {
     #[value(name = "default")]
     Auto,
+    Xepa,
     Highs,
     Gurobi,
     Cplex,
     Copt,
     Ipopt,
+    #[value(name = "ipm", alias = "native")]
+    Ipm,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -328,6 +339,23 @@ pub(crate) struct Cli {
     /// Disable generator P-Q capability curve (D-curve) constraints in AC-OPF.
     #[arg(long)]
     pub no_capability_curves: bool,
+
+    /// Allow regulated (PV) bus voltages to optimize freely within [Vmin, Vmax]
+    /// instead of pinning them to generator Vg setpoints (standard MATPOWER / PGLib AC-OPF).
+    #[arg(long)]
+    pub no_regulated_vm_targets: bool,
+
+    /// Enforce branch phase-angle difference limits (angmin/angmax) in AC-OPF.
+    #[arg(long)]
+    pub enforce_angle_limits: bool,
+
+    /// Wall-clock time limit in seconds for AC-OPF NLP solve (0 disables the limit; default 300s).
+    #[arg(long, value_parser = parse_non_negative_finite_f64)]
+    pub time_limit: Option<f64>,
+
+    /// NLP solver print level for AC-OPF (e.g. Ipopt print_level: 0 = silent, 5 = per-iteration).
+    #[arg(long, default_value = "0")]
+    pub nlp_print_level: i32,
 
     /// AC-OPF discrete control mode.
     #[arg(long, value_enum, default_value_t = CliDiscreteMode::Continuous)]

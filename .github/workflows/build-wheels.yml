@@ -108,6 +108,14 @@ jobs:
           sol = surge.solve_dc_pf(net)
           print(f"DC PF: slack={sol.slack_p_mw:.4f} MW, branches={len(sol.branch_p_mw)}")
           assert abs(sol.slack_p_mw) < 1000.0
+
+          dc_opf = surge.solve_dc_opf(net)
+          print(f"DC OPF: solver={dc_opf.solver_name}, cost={dc_opf.total_cost:.2f}")
+          assert dc_opf.converged and dc_opf.feasible and dc_opf.total_cost > 0.0
+
+          ac_opf = surge.solve_ac_opf(net)
+          print(f"AC OPF: solver={ac_opf.solver_name}, cost={ac_opf.total_cost:.2f}")
+          assert ac_opf.converged and ac_opf.feasible and ac_opf.total_cost > 0.0
           print("Smoke test PASSED")
           EOF
 
@@ -245,6 +253,14 @@ jobs:
           sol = surge.solve_dc_pf(net)
           print(f"DC PF: slack={sol.slack_p_mw:.4f} MW, branches={len(sol.branch_p_mw)}")
           assert abs(sol.slack_p_mw) < 1000.0
+
+          dc_opf = surge.solve_dc_opf(net)
+          print(f"DC OPF: solver={dc_opf.solver_name}, cost={dc_opf.total_cost:.2f}")
+          assert dc_opf.converged and dc_opf.feasible and dc_opf.total_cost > 0.0
+
+          ac_opf = surge.solve_ac_opf(net)
+          print(f"AC OPF: solver={ac_opf.solver_name}, cost={ac_opf.total_cost:.2f}")
+          assert ac_opf.converged and ac_opf.feasible and ac_opf.total_cost > 0.0
           print("Smoke test PASSED")
           EOF
 
@@ -330,6 +346,14 @@ jobs:
           sol = surge.solve_dc_pf(net)
           print(f"DC PF: slack={sol.slack_p_mw:.4f} MW, branches={len(sol.branch_p_mw)}")
           assert abs(sol.slack_p_mw) < 1000.0
+
+          dc_opf = surge.solve_dc_opf(net)
+          print(f"DC OPF: solver={dc_opf.solver_name}, cost={dc_opf.total_cost:.2f}")
+          assert dc_opf.converged and dc_opf.feasible and dc_opf.total_cost > 0.0
+
+          ac_opf = surge.solve_ac_opf(net)
+          print(f"AC OPF: solver={ac_opf.solver_name}, cost={ac_opf.total_cost:.2f}")
+          assert ac_opf.converged and ac_opf.feasible and ac_opf.total_cost > 0.0
           print("Smoke test PASSED")
           EOF
 
@@ -419,6 +443,14 @@ jobs:
           sol = surge.solve_dc_pf(net)
           print(f"DC PF: slack={sol.slack_p_mw:.4f} MW, branches={len(sol.branch_p_mw)}")
           assert abs(sol.slack_p_mw) < 1000.0
+
+          dc_opf = surge.solve_dc_opf(net)
+          print(f"DC OPF: solver={dc_opf.solver_name}, cost={dc_opf.total_cost:.2f}")
+          assert dc_opf.converged and dc_opf.feasible and dc_opf.total_cost > 0.0
+
+          ac_opf = surge.solve_ac_opf(net)
+          print(f"AC OPF: solver={ac_opf.solver_name}, cost={ac_opf.total_cost:.2f}")
+          assert ac_opf.converged and ac_opf.feasible and ac_opf.total_cost > 0.0
           print("Smoke test PASSED")
           EOF
 
@@ -534,9 +566,18 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [collect-wheels]
+    needs:
+      - public-linux-x86_64
+      - public-linux-aarch64
+      - public-macos-aarch64
+      - public-windows-x86_64
+      - collect-wheels
     if: >-
       !failure() && !cancelled()
+      && needs.public-linux-x86_64.result == 'success'
+      && needs.public-linux-aarch64.result == 'success'
+      && needs.public-macos-aarch64.result == 'success'
+      && needs.public-windows-x86_64.result == 'success'
       && needs.collect-wheels.result == 'success'
       && github.event_name == 'push'
       && startsWith(github.ref, 'refs/tags/v')

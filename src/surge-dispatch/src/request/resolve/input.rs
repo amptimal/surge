@@ -24,6 +24,33 @@ pub(crate) fn build_input(
     catalog: Option<&ResolveCatalog>,
     solve_options: &DispatchSolveOptions,
 ) -> Result<DispatchInput, ScedError> {
+    let limits = &request
+        .profiles
+        .generator_dispatch_bounds
+        .scuc_injection_limits_mw;
+    if !limits.is_empty() {
+        let ids = network.map(Network::gen_index_by_id);
+        for (id, limit) in limits {
+            if !limit.is_finite()
+                || *limit < 0.
+                || id.is_empty()
+                || ids.as_ref().is_some_and(|m| !m.contains_key(id))
+            {
+                return Err(ScedError::InvalidInput(format!(
+                    "invalid SCUC injection limit for generator {id}: {limit} MW"
+                )));
+            }
+        }
+    }
+    let topology = &request.network.topology_control.cleared_branch_states;
+    if !topology.is_empty()
+        && (topology.len() != request.timeline.periods
+            || network.is_some_and(|net| topology.iter().any(|s| s.len() != net.branches.len())))
+    {
+        return Err(ScedError::InvalidInput(
+            "invalid cleared branch schedule dimensions".into(),
+        ));
+    }
     let period_hours = request.timeline.resolved_interval_hours();
     let mut period_hour_prefix = Vec::with_capacity(period_hours.len() + 1);
     period_hour_prefix.push(0.0);
@@ -109,6 +136,11 @@ pub(crate) fn build_input(
         ramp_constraints_hard: request.network.ramping.enforcement.is_hard(),
         energy_window_constraints_hard: request.network.energy_windows.enforcement.is_hard(),
         energy_window_violation_per_puh: request.network.energy_windows.penalty_per_puh,
+        cleared_branch_states: request
+            .network
+            .topology_control
+            .cleared_branch_states
+            .clone(),
         allow_branch_switching: matches!(
             request.network.topology_control.mode,
             crate::request::TopologyControlMode::Switchable
@@ -765,6 +797,19 @@ pub(crate) fn build_input(
                 schedule.resource_id
             )));
         };
+        let offer = &schedule.schedule;
+        let periods = request.timeline.periods;
+        if (!offer.ramp_fixed_p_pu.is_empty() && offer.ramp_fixed_p_pu.len() != periods)
+            || offer
+                .ramp_fixed_p_pu
+                .iter()
+                .any(|x| !x.is_finite() || *x < 0.0)
+        {
+            return Err(ScedError::InvalidInput(format!(
+                "invalid ramp profile for dispatchable load {}",
+                schedule.resource_id
+            )));
+        }
         if input
             .dl_offer_schedules
             .insert(dl_idx, schedule.schedule.clone())

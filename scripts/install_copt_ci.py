@@ -27,10 +27,15 @@ def extract(archive: pathlib.Path, dest_root: pathlib.Path) -> None:
 
     if archive.name.endswith(".tar.gz"):
         with tarfile.open(archive, "r:gz") as tf:
-            tf.extractall(extract_root)
+            tf.extractall(extract_root, filter="data")
         return
     if archive.suffix == ".zip":
+        resolved_root = extract_root.resolve()
         with zipfile.ZipFile(archive) as zf:
+            for member in zf.infolist():
+                target = (extract_root / member.filename).resolve()
+                if not target.is_relative_to(resolved_root):
+                    raise ValueError(f"unsafe zip member path: {member.filename}")
             zf.extractall(extract_root)
         return
     raise ValueError(f"unsupported archive type: {archive.name}")

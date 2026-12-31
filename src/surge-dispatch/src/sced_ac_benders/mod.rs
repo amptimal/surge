@@ -261,6 +261,7 @@ pub(crate) fn solve_sced_sequence_benders(
     // of the master's proposed Pg alone and the envelope-theorem
     // marginals are meaningful cut coefficients.
     let sub_runtime = AcOpfRuntime {
+        lp_solver: ac_opf_runtime.lp_solver.clone(),
         nlp_solver: ac_opf_runtime.nlp_solver.clone(),
         warm_start: None,
         use_dc_opf_warm_start: None,
@@ -403,9 +404,13 @@ fn solve_single_period_benders(
         // master. We clone the period-applied network so mutations
         // don't leak into the next iteration.
         let mut iter_network = period_network.clone();
-        if let (Some(trust), Some(prev_pg)) = (trust_region_mw, previous_pg_by_id.as_ref()) {
-            apply_trust_region_to_network(&mut iter_network, prev_pg, trust, original_bounds);
-        }
+        let trust_region_applied =
+            if let (Some(trust), Some(prev_pg)) = (trust_region_mw, previous_pg_by_id.as_ref()) {
+                apply_trust_region_to_network(&mut iter_network, prev_pg, trust, original_bounds);
+                true
+            } else {
+                false
+            };
 
         let working_spec = problem_spec.with_sced_ac_benders(&working_spec_benders);
 
@@ -433,18 +438,22 @@ fn solve_single_period_benders(
         let dc_cost = master_total - master_eta;
         dc_cost_history.push(dc_cost);
 
-        // The master LP objective is a valid lower bound on the true
-        // SCED-AC optimum (the cut pool under-bounds the AC slack).
-        if master_total > lower_bound {
-            lower_bound = master_total;
-        }
-
         // Extract the master's dispatch as a resource_id → Pg map.
         // We pass the *unmutated* period_network rather than iter_network
         // so the generator ordering is consistent across iterations
         // (trust-region mutation doesn't affect ordering, but there's
         // no reason to take the chance).
         let pg_by_id = resource_pg_by_id(&master_period, period_network);
+
+        // Only a master solve whose trust-region bounds are non-binding is a
+        // valid global lower bound on the unrestricted SCED-AC optimum. When
+        // the trust region is inactive or strictly non-binding at `pg_by_id`,
+        // `master_total` is globally optimal for the unrestricted master LP.
+        let tr_binding = trust_region_applied
+            && trust_region_is_binding(&iter_network, &pg_by_id, original_bounds);
+        if !tr_binding && master_total > lower_bound {
+            lower_bound = master_total;
+        }
 
         // --- Subproblem solve ---
         // Use the *pre-trust-region* period network so the subproblem
@@ -678,10 +687,10 @@ fn resource_pg_by_id(period: &RawDispatchPeriodResult, network: &Network) -> Has
         .map(|g| g.id.as_str())
         .collect();
     for (j, &p_mw) in period.pg_mw.iter().enumerate() {
-        if let Some(&id) = in_service_ids.get(j) {
-            if !id.is_empty() {
-                out.insert(id.to_string(), p_mw);
-            }
+        if let Some(&id) = in_service_ids.get(j)
+            && !id.is_empty()
+        {
+            out.insert(id.to_string(), p_mw);
         }
     }
     out
@@ -727,6 +736,33 @@ fn apply_trust_region_to_network(
         generator.pmin = lower;
         generator.pmax = upper;
     }
+}
+
+/// Returns `true` if any generator in `iter_network` hit a trust-region-tightened
+/// bound (i.e. a bound strictly tighter than its original `[pmin, pmax]` envelope).
+/// When `false`, the trust-region LP solution is also optimal for the unrestricted
+/// master LP, so its objective is a valid global lower bound.
+fn trust_region_is_binding(
+    iter_network: &Network,
+    pg_by_id: &HashMap<String, f64>,
+    original_bounds: &HashMap<String, (f64, f64)>,
+) -> bool {
+    const BOUND_TOL_MW: f64 = 1e-4;
+    for generator in &iter_network.generators {
+        let Some(&pg) = pg_by_id.get(&generator.id) else {
+            continue;
+        };
+        let Some(&(orig_pmin, orig_pmax)) = original_bounds.get(&generator.id) else {
+            continue;
+        };
+        if generator.pmin > orig_pmin + BOUND_TOL_MW && pg <= generator.pmin + BOUND_TOL_MW {
+            return true;
+        }
+        if generator.pmax < orig_pmax - BOUND_TOL_MW && pg >= generator.pmax - BOUND_TOL_MW {
+            return true;
+        }
+    }
+    false
 }
 
 fn build_cut_from_subproblem(
@@ -965,9 +1001,11 @@ mod tests {
         net.buses.push(Bus::new(1, BusType::Slack, 138.0));
         net.buses.push(Bus::new(2, BusType::PV, 138.0));
         net.buses.push(Bus::new(3, BusType::PQ, 138.0));
-        net.branches.push(Branch::new_line(1, 3, 0.01, 0.05, 0.0));
-        net.branches.push(Branch::new_line(2, 3, 0.01, 0.05, 0.0));
-        net.branches.push(Branch::new_line(1, 2, 0.02, 0.10, 0.0));
+        // Lossless lines (r = 0) so a lossless DC master dispatch (sum Pg == 100 MW)
+        // is genuinely AC-feasible when all generators are fixed in the AC subproblem.
+        net.branches.push(Branch::new_line(1, 3, 0.0, 0.05, 0.0));
+        net.branches.push(Branch::new_line(2, 3, 0.0, 0.05, 0.0));
+        net.branches.push(Branch::new_line(1, 2, 0.0, 0.10, 0.0));
         net.loads.push(Load::new(3, 100.0, 30.0));
 
         let mut g1 = Generator::new(1, 60.0, 1.0);

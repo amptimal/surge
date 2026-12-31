@@ -172,8 +172,8 @@ fn parse_header(line: &str) -> f64 {
 fn extract_item_count(header: &str) -> Option<usize> {
     let upper = header.to_uppercase();
     if let Some(idx) = upper.find("ITEMS") {
-        // Look backwards from "ITEMS" for the number
-        let before = &header[..idx].trim_end();
+        // Slice `upper` (not `header`) so Unicode case-expansion cannot split a UTF-8 char.
+        let before = upper[..idx].trim_end();
         before
             .rsplit(|c: char| !c.is_ascii_digit())
             .next()
@@ -479,27 +479,30 @@ fn parse_branch_data(lines: &[&str], start: usize) -> Result<(Vec<Branch>, usize
 // Fixed-column extraction helpers
 // ---------------------------------------------------------------------------
 
+/// Safely slice a fixed-column substring by character index (never panics on UTF-8).
+fn slice_columns(line: &str, start: usize, end: usize) -> Option<&str> {
+    let mut indices = line.char_indices();
+    let start_byte = indices.nth(start).map(|(b, _)| b)?;
+    let end_byte = if end <= start {
+        start_byte
+    } else {
+        line[start_byte..]
+            .char_indices()
+            .nth(end - start)
+            .map(|(b, _)| start_byte + b)
+            .unwrap_or(line.len())
+    };
+    Some(&line[start_byte..end_byte])
+}
+
 /// Extract an f64 from a fixed-column substring (0-indexed, exclusive end).
 fn extract_f64(line: &str, start: usize, end: usize) -> Option<f64> {
-    if line.len() < end {
-        // Try with what we have
-        if line.len() <= start {
-            return None;
-        }
-        return line[start..].trim().parse::<f64>().ok();
-    }
-    line[start..end].trim().parse::<f64>().ok()
+    slice_columns(line, start, end)?.trim().parse::<f64>().ok()
 }
 
 /// Extract an i32 from a fixed-column substring.
 fn extract_i32(line: &str, start: usize, end: usize) -> Option<i32> {
-    if line.len() < end {
-        if line.len() <= start {
-            return None;
-        }
-        return line[start..].trim().parse::<i32>().ok();
-    }
-    line[start..end].trim().parse::<i32>().ok()
+    slice_columns(line, start, end)?.trim().parse::<i32>().ok()
 }
 
 fn parse_required_f64(token: &str, line: usize, field: &str) -> Result<f64, Error> {

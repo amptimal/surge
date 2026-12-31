@@ -478,8 +478,45 @@ fn dl_rebound_idx(base: usize, rb_idx: usize, t: usize, n_hours: usize) -> usize
 }
 
 pub(super) fn build_variable_bounds(input: ScucBoundsInput<'_>) -> ScucBoundsState {
-    use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+    use std::ops::{Index, IndexMut, RangeFrom};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
+
+    /// Safe offset-indexed view over a single period's disjoint mutable slice.
+    struct OffsetSliceMut<'a, T> {
+        base: usize,
+        slice: &'a mut [T],
+    }
+
+    impl<T> Index<usize> for OffsetSliceMut<'_, T> {
+        type Output = T;
+        #[inline]
+        fn index(&self, idx: usize) -> &Self::Output {
+            &self.slice[idx - self.base]
+        }
+    }
+
+    impl<T> IndexMut<usize> for OffsetSliceMut<'_, T> {
+        #[inline]
+        fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
+            &mut self.slice[idx - self.base]
+        }
+    }
+
+    impl<T> Index<RangeFrom<usize>> for OffsetSliceMut<'_, T> {
+        type Output = [T];
+        #[inline]
+        fn index(&self, range: RangeFrom<usize>) -> &Self::Output {
+            &self.slice[range.start - self.base..]
+        }
+    }
+
+    impl<T> IndexMut<RangeFrom<usize>> for OffsetSliceMut<'_, T> {
+        #[inline]
+        fn index_mut(&mut self, range: RangeFrom<usize>) -> &mut Self::Output {
+            &mut self.slice[range.start - self.base..]
+        }
+    }
     let _bounds_fn_t0 = Instant::now();
     // Per-section nanosecond accumulators for bounds build sub-phase
     // timings. Written atomically from rayon tasks (one task per
@@ -511,74 +548,54 @@ pub(super) fn build_variable_bounds(input: ScucBoundsInput<'_>) -> ScucBoundsSta
     let has_ph_mode = !input.ph_mode_infos.is_empty();
     let pb_penalty = input.spec.power_balance_penalty;
 
-    // Parallelize the per-period bounds loop with rayon. Each period's
-    // body writes strictly to the disjoint chunk
-    // `[t*n_vars_per_hour, (t+1)*n_vars_per_hour)` of col_lower / col_upper
-    // / integrality via `layout.col(t, offset)`, so per-period work is
-    // independent. Pass raw pointers through AtomicPtr so each thread
-    // can reconstruct a full `&mut [...]` view without falling afoul of
-    // the borrow checker; SAFETY follows from the disjoint-write
-    // invariant above.
-    let total_n_var = input.n_var;
-    let col_lower_ptr = AtomicPtr::new(col_lower.as_mut_ptr());
-    let col_upper_ptr = AtomicPtr::new(col_upper.as_mut_ptr());
-    let integrality_ptr = AtomicPtr::new(integrality.as_mut_ptr());
-    // `col_cost` is the only &mut field on `ScucBoundsInput`; capture
-    // it as a raw pointer so the parallel closure can reconstruct a
-    // per-task &mut slice alongside the three bound arrays.
-    let col_cost_len = input.col_cost.len();
-    let col_cost_ptr = AtomicPtr::new(input.col_cost.as_mut_ptr());
-    // Borrow the rest of `input` immutably for the parallel body. The
-    // captured `&input` fields must be Sync; they are (all inner
-    // references target `Sync` data).
+    // Parallelize the per-period bounds loop with rayon using disjoint
+    // per-hour slices (`[t*vars_per_hour, (t+1)*vars_per_hour)`). Temporarily
+    // detach `input.col_cost` so the read-only fields of `input` can be
+    // shared immutably across workers while each worker exclusively mutates
+    // its own hour's slice.
+    let mut input = input;
+    let col_cost_all: &mut [f64] = std::mem::take(&mut input.col_cost);
+    let vars_per_hour = input.layout.dispatch.n_vars;
+    let per_hour_var_total = input.n_hours * vars_per_hour;
     let input_ref: &ScucBoundsInput<'_> = &input;
     let trace_commitment_unit_ref = &trace_commitment_unit;
 
-    let period_entries: Vec<_> = input
+    let period_work: Vec<_> = input_ref
         .pwl_gen_segments_by_hour
         .iter()
+        .take(input_ref.n_hours)
         .enumerate()
-        .take(input.n_hours)
+        .zip(col_lower[..per_hour_var_total].chunks_exact_mut(vars_per_hour))
+        .zip(col_upper[..per_hour_var_total].chunks_exact_mut(vars_per_hour))
+        .zip(integrality[..per_hour_var_total].chunks_exact_mut(vars_per_hour))
+        .zip(col_cost_all[..per_hour_var_total].chunks_exact_mut(vars_per_hour))
+        .map(|(((((t, pwl_segments_t), lo), hi), intg), cost)| {
+            (t, pwl_segments_t, lo, hi, intg, cost)
+        })
         .collect();
 
-    period_entries.into_par_iter().for_each(|(t, pwl_segments_t)| {
-        // Shadow the outer `input` with a per-task immutable view so
-        // the unchanged loop body still refers to `input.x` for the
-        // read-only fields. The mutable `col_cost` field is accessed
-        // through the local `col_cost` binding below; any body access
-        // to `input.col_cost[...]` is rewritten accordingly.
-        let input = input_ref;
-        let trace_commitment_unit = trace_commitment_unit_ref;
-        // SAFETY: each rayon task writes only to its own disjoint
-        // per-period slice of these arrays; the Vec (and &mut slice)
-        // backings are not reallocated while par_iter runs; total_n_var
-        // / col_cost_len are the authoritative lengths.
-        let col_lower: &mut [f64] = unsafe {
-            std::slice::from_raw_parts_mut(
-                col_lower_ptr.load(Ordering::Relaxed),
-                total_n_var,
-            )
-        };
-        let col_upper: &mut [f64] = unsafe {
-            std::slice::from_raw_parts_mut(
-                col_upper_ptr.load(Ordering::Relaxed),
-                total_n_var,
-            )
-        };
-        let integrality: &mut [VariableDomain] = unsafe {
-            std::slice::from_raw_parts_mut(
-                integrality_ptr.load(Ordering::Relaxed),
-                total_n_var,
-            )
-        };
-        let col_cost: &mut [f64] = unsafe {
-            std::slice::from_raw_parts_mut(
-                col_cost_ptr.load(Ordering::Relaxed),
-                col_cost_len,
-            )
-        };
+    period_work.into_par_iter().for_each(
+        |(t, pwl_segments_t, col_lower_chunk, col_upper_chunk, integrality_chunk, col_cost_chunk)| {
+            let input = input_ref;
+            let trace_commitment_unit = trace_commitment_unit_ref;
+            let hour_base = input.layout.hour_col_base(t);
+            let mut col_lower = OffsetSliceMut {
+                base: hour_base,
+                slice: col_lower_chunk,
+            };
+            let mut col_upper = OffsetSliceMut {
+                base: hour_base,
+                slice: col_upper_chunk,
+            };
+            let mut integrality = OffsetSliceMut {
+                base: hour_base,
+                slice: integrality_chunk,
+            };
+            let mut col_cost = OffsetSliceMut {
+                base: hour_base,
+                slice: col_cost_chunk,
+            };
     {
-        let hour_base = input.layout.hour_col_base(t);
         let dt_h = input.spec.period_hours(t);
         fix_island_theta_bounds(
             &mut col_lower[hour_base..],
@@ -598,7 +615,11 @@ pub(super) fn build_variable_bounds(input: ScucBoundsInput<'_>) -> ScucBoundsSta
             } else {
                 0.0
             };
-            col_upper[idx] = g_hourly.pmax / input.base;
+            // Restrict the scheduled injection only. Capacity, reserve
+            // headroom and ramp rows still use the physical machine rating.
+            let ceiling = input.spec.generator_dispatch_bounds.scuc_injection_limits_mw
+                .get(g_base.id.trim()).copied().unwrap_or(f64::INFINITY);
+            col_upper[idx] = g_hourly.pmax.min(ceiling) / input.base;
         }
 
         for (j, &gi) in input.gen_indices.iter().enumerate() {
@@ -867,6 +888,11 @@ pub(super) fn build_variable_bounds(input: ScucBoundsInput<'_>) -> ScucBoundsSta
                 let col = input.layout.col(t, ap.zonal_slack_offset + zi);
                 col_lower[col] = 0.0;
                 col_upper[col] = zonal_slack_upper_bound_mw(input, t, req) / input.base;
+                if let Some(total) = req.balance_col {
+                    let col = input.layout.col(t,total);
+                    col_lower[col] = f64::NEG_INFINITY;
+                    col_upper[col] = f64::INFINITY;
+                }
             }
             t_reserves_zonal.fetch_add(_t_rzonal_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -1284,7 +1310,25 @@ pub(super) fn build_variable_bounds(input: ScucBoundsInput<'_>) -> ScucBoundsSta
                 // carry non-zero transition costs (connection/disconnection).
                 // Branches without costs are pinned to their static in_service
                 // state even when the global allow_branch_switching flag is set.
-                if branch.is_switchable() && !relax_auxiliary_binaries {
+                if branch.is_switchable() && !input.spec.cleared_branch_states.is_empty() {
+                    // Honor a pre-cleared schedule in UC as well as ED. Pin
+                    // transitions explicitly, including the initial change.
+                    let states = input.spec.cleared_branch_states;
+                    let on = states[t][branch_local_idx];
+                    let prior = if t == 0 {
+                        branch.in_service
+                    } else {
+                        states[t - 1][branch_local_idx]
+                    };
+                    for (idx, value) in [
+                        (bc_idx, on),
+                        (bs_idx, on && !prior),
+                        (bd_idx, !on && prior),
+                    ] {
+                        col_lower[idx] = f64::from(value);
+                        col_upper[idx] = col_lower[idx];
+                    }
+                } else if branch.is_switchable() && !relax_auxiliary_binaries && !(branch.in_service && input.spec.required_branches.get(branch_local_idx)==Some(&true)) {
                     col_lower[bc_idx] = 0.0;
                     col_upper[bc_idx] = 1.0;
                     col_lower[bs_idx] = 0.0;
@@ -1451,6 +1495,8 @@ pub(super) fn build_variable_bounds(input: ScucBoundsInput<'_>) -> ScucBoundsSta
             }
         }
     }
+    }); // closes per-period parallel body
+    input.col_cost = col_cost_all;
 
     if !input.cc_plants.is_empty() {
         for plant in input.cc_plants {
@@ -1508,7 +1554,6 @@ pub(super) fn build_variable_bounds(input: ScucBoundsInput<'_>) -> ScucBoundsSta
             }
         }
     }
-    }); // closes per-period parallel body
     tracing::info!(
         stage = "build_bounds.main_per_period_loop",
         secs = _bounds_fn_t0.elapsed().as_secs_f64(),

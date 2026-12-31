@@ -2,10 +2,10 @@
 //! SCUC primary LP/MIP problem build and solve helpers.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicPtr, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
@@ -34,7 +34,7 @@ use super::rows::{
 use crate::common::builders;
 use crate::common::costs::{resolve_generator_economics_for_period, uses_convex_polynomial_pwl};
 use crate::common::dc::{
-    DcSolveSession, DcSparseProblemInput, build_sparse_problem, solve_sparse_problem_with_options,
+    DcSolveSession, DcSparseProblemInput, build_sparse_problem, solve_sparse_problem_with_hints,
     solve_sparse_problem_with_start, solve_sparse_problem_with_start_and_algorithm,
 };
 use crate::common::spec::DispatchProblemSpec;
@@ -55,7 +55,7 @@ pub(super) struct ScucProblemBuildInput<'a> {
     ///
     /// * `dloss_dp[t][bus]` — per-bus penalty factor in distributed-load
     ///   slack gauge for period `t`. Consumed by `PenaltyFactors` mode
-    ///   to scale system-row injection coefficients by `(1 − LF[bus])`.
+    ///   to weight generation and served demand at the reference dispatch.
     /// * `total_losses_mw[t]` — realized total system loss in MW for
     ///   period `t`. Overrides the static `rate × total_load`
     ///   estimate; consumed by both `ScalarFeedback` and
@@ -321,6 +321,52 @@ fn estimated_total_demand_target_mw(
         + estimated_dispatchable_load_target_mw(spec, hourly_networks, hour)
 }
 
+fn estimated_bus_load_pressure_mw(
+    spec: &DispatchProblemSpec<'_>,
+    profiled_network: &Network,
+    hour: usize,
+) -> HashMap<u32, f64> {
+    let base_mva = profiled_network.base_mva;
+    let mut demand_by_bus = HashMap::<u32, f64>::new();
+    for load in &profiled_network.loads {
+        if !load.in_service {
+            continue;
+        }
+        *demand_by_bus.entry(load.bus).or_default() += load.active_power_demand_mw.max(0.0);
+    }
+    for (dl_idx, dl) in spec.dispatchable_loads.iter().enumerate() {
+        if !dl.in_service {
+            continue;
+        }
+        *demand_by_bus.entry(dl.bus).or_default() +=
+            dispatchable_load_warm_start_target_pu(dl_idx, hour, dl, spec, base_mva) * base_mva;
+    }
+
+    let neighbor_weight =
+        scuc_env_nonnegative_f64("SURGE_SCUC_WARM_START_LOCAL_LOAD_NEIGHBOR_WEIGHT")
+            .unwrap_or(0.35)
+            .min(2.0);
+    if neighbor_weight <= 0.0 {
+        return demand_by_bus;
+    }
+
+    let mut pressure_by_bus = demand_by_bus.clone();
+    for branch in &profiled_network.branches {
+        if !branch.in_service {
+            continue;
+        }
+        let from_demand = demand_by_bus.get(&branch.from_bus).copied().unwrap_or(0.0);
+        let to_demand = demand_by_bus.get(&branch.to_bus).copied().unwrap_or(0.0);
+        if to_demand > 0.0 {
+            *pressure_by_bus.entry(branch.from_bus).or_default() += neighbor_weight * to_demand;
+        }
+        if from_demand > 0.0 {
+            *pressure_by_bus.entry(branch.to_bus).or_default() += neighbor_weight * from_demand;
+        }
+    }
+    pressure_by_bus
+}
+
 fn estimated_total_reserve_target_mw(
     spec: &DispatchProblemSpec<'_>,
     hourly_networks: &[Network],
@@ -333,6 +379,10 @@ fn estimated_total_reserve_target_mw(
         .expect("reserve target estimate requires at least one hourly network");
     let base_mva = profiled_network.base_mva;
 
+    // A study-area fallback needs the index for this period only. Explicit
+    // zone participants bypass it entirely, even for an empty participant list.
+    let bus_map = std::cell::LazyCell::new(|| profiled_network.bus_index_map());
+
     spec.system_reserve_requirements
         .iter()
         .map(|req| req.requirement_mw_for_period(hour))
@@ -341,6 +391,12 @@ fn estimated_total_reserve_target_mw(
             .zonal_reserve_requirements
             .iter()
             .map(|req| {
+                let membership = std::cell::LazyCell::new(|| {
+                    crate::common::network::ZoneMembership::new(
+                        req.zone_id,
+                        req.participant_bus_numbers.as_deref(),
+                    )
+                });
                 let served_dl_by_zone_mw = req
                     .served_dispatchable_load_coefficient
                     .map(|_| {
@@ -349,12 +405,14 @@ fn estimated_total_reserve_target_mw(
                             .enumerate()
                             .filter(|(_, dl)| dl.in_service)
                             .filter(|(_, dl)| {
-                                crate::common::network::zonal_requirement_matches_bus(
-                                    profiled_network,
-                                    spec,
-                                    req,
-                                    dl.bus,
-                                )
+                                membership.matches(dl.bus, || {
+                                    let idx = *bus_map.get(&dl.bus)?;
+                                    crate::common::network::study_area_for_bus_index(
+                                        profiled_network,
+                                        spec,
+                                        idx,
+                                    )
+                                })
                             })
                             .map(|(dl_idx, dl)| {
                                 dispatchable_load_warm_start_target_pu(
@@ -371,13 +429,11 @@ fn estimated_total_reserve_target_mw(
                             .iter()
                             .enumerate()
                             .filter_map(|(gen_idx, &gi)| {
-                                crate::common::network::zonal_participant_bus_matches(
-                                    req.zone_id,
-                                    req.participant_bus_numbers.as_deref(),
-                                    profiled_network.generators[gi].bus,
-                                    spec.generator_area.get(gen_idx).copied(),
-                                )
-                                .then_some(profiled_network.generators[gi].pmax.max(0.0))
+                                membership
+                                    .matches(profiled_network.generators[gi].bus, || {
+                                        spec.generator_area.get(gen_idx).copied()
+                                    })
+                                    .then_some(profiled_network.generators[gi].pmax.max(0.0))
                             })
                             .fold(0.0, f64::max)
                     })
@@ -430,6 +486,48 @@ mod tests {
         piecewise_linear_served_target_mw_at_price, zero_price_dispatchable_load_target_pu,
     };
     use surge_network::market::LoadCostModel;
+
+    #[test]
+    fn guidance_retains_only_original_commitment_domains_across_hours() {
+        use surge_opf::backends::{SparseProblem, VariableDomain::*};
+        let mut layout =
+            super::ScucLayout::build_prefix(1, 1, 1, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        layout.dispatch.n_vars = 6;
+        let mut domains = [Binary, Continuous, Binary, Integer, Binary, Binary].repeat(2);
+        domains.push(Integer);
+        domains[8] = Continuous;
+        let prob = SparseProblem {
+            n_col: 13,
+            n_row: 4,
+            col_cost: vec![0.; 13],
+            col_lower: vec![0.; 13],
+            col_upper: vec![1.; 13],
+            row_lower: vec![-1.; 4],
+            row_upper: vec![1.; 4],
+            a_start: vec![0; 14],
+            a_index: vec![],
+            a_value: vec![],
+            q_start: None,
+            q_index: None,
+            q_value: None,
+            col_names: None,
+            row_names: None,
+            integrality: Some(domains.clone()),
+        };
+        let lp = super::build_network_relaxed_lp_problem(&prob, &[0, 2], 1);
+        let core = super::build_core_commitment_guidance_problem(&prob, &[0, 2], 1, &layout, 2);
+        assert_eq!(core.row_upper, vec![1e30, 1., 1e30, 1.]);
+        assert_eq!(lp.row_lower, core.row_lower);
+        assert!(lp.integrality.is_none());
+        assert_eq!(
+            core.integrality.unwrap(),
+            vec![
+                Continuous, Continuous, Binary, Integer, Binary, Continuous, Continuous,
+                Continuous, Continuous, Integer, Binary, Continuous, Continuous
+            ]
+        );
+        assert_eq!(prob.integrality.unwrap(), domains);
+    }
 
     #[test]
     fn warm_start_linear_curtailment_targets_scheduled_service() {
@@ -596,9 +694,144 @@ fn should_short_circuit_to_verified_incumbent(
     n_col: usize,
     time_limit_secs: Option<f64>,
 ) -> bool {
+    if env_flag("SURGE_SCUC_REQUIRE_MIP_PROOF") {
+        return false;
+    }
     solver_name.eq_ignore_ascii_case("HiGHS")
         && n_col >= 100_000
         && normalize_time_limit_secs(time_limit_secs).is_some_and(|limit| limit <= 120.0)
+}
+
+fn continue_warm_start_polish_after_feasible() -> bool {
+    env_flag("SURGE_SCUC_WARM_START_FULL_POLISH")
+}
+
+fn warm_start_reserve_multiplier() -> f64 {
+    std::env::var("SURGE_SCUC_WARM_START_RESERVE_MULTIPLIER")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(0.0)
+}
+
+fn parse_warm_start_capacity_margin_multipliers(raw: &str) -> Vec<f64> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';', ' ', '\n', '\t']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some(value) = part
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+        else {
+            continue;
+        };
+        if !out
+            .iter()
+            .any(|existing: &f64| (*existing - value).abs() <= 1e-9)
+        {
+            out.push(value);
+        }
+    }
+    out
+}
+
+fn warm_start_capacity_margin_multiplier() -> f64 {
+    if let Some(value) = std::env::var("SURGE_SCUC_WARM_START_CAPACITY_MARGIN_MULTIPLIER")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+    {
+        return value;
+    }
+    std::env::var("SURGE_SCUC_WARM_START_CAPACITY_MARGIN_MULTIPLIERS")
+        .ok()
+        .and_then(|raw| {
+            parse_warm_start_capacity_margin_multipliers(&raw)
+                .first()
+                .copied()
+        })
+        .unwrap_or(1.0)
+}
+
+fn warm_start_capacity_margin_multipliers() -> Vec<f64> {
+    let Some(raw) = std::env::var("SURGE_SCUC_WARM_START_CAPACITY_MARGIN_MULTIPLIERS").ok() else {
+        return vec![warm_start_capacity_margin_multiplier()];
+    };
+    let mut out = parse_warm_start_capacity_margin_multipliers(&raw);
+    if out.is_empty() {
+        out.push(1.0);
+    }
+    out
+}
+
+fn warm_start_local_load_bias_per_mw() -> f64 {
+    std::env::var("SURGE_SCUC_WARM_START_LOCAL_LOAD_BIAS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(0.0)
+}
+
+fn scuc_env_nonnegative_f64(name: &str) -> Option<f64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+fn warm_start_final_mip_reserve_secs(total_time_limit_secs: f64, n_gen: usize) -> f64 {
+    if let Some(reserve) = scuc_env_nonnegative_f64("SURGE_SCUC_FINAL_MIP_RESERVE_SECS") {
+        return reserve.min(total_time_limit_secs);
+    }
+
+    let reserve = if n_gen >= 300 {
+        (0.45 * total_time_limit_secs).clamp(60.0, 120.0)
+    } else if n_gen >= 100 {
+        (0.40 * total_time_limit_secs).clamp(30.0, 90.0)
+    } else {
+        (0.35 * total_time_limit_secs).clamp(10.0, 45.0)
+    };
+    reserve.min(0.75 * total_time_limit_secs)
+}
+
+fn warm_start_pipeline_time_limit_secs(time_limit_secs: Option<f64>, n_gen: usize) -> Option<f64> {
+    let total_limit = normalize_time_limit_secs(time_limit_secs)?;
+    if let Some(limit) = scuc_env_nonnegative_f64("SURGE_SCUC_WARM_START_PIPELINE_TIME_LIMIT_SECS")
+    {
+        return Some(limit.min(total_limit).max(1e-3));
+    }
+
+    let final_mip_reserve = warm_start_final_mip_reserve_secs(total_limit, n_gen);
+    let fractional_cap = if n_gen >= 300 {
+        0.55 * total_limit
+    } else if n_gen >= 100 {
+        0.50 * total_limit
+    } else {
+        0.45 * total_limit
+    };
+    let reserve_cap = (total_limit - final_mip_reserve).max(1e-3);
+    Some(fractional_cap.min(reserve_cap).min(total_limit).max(1e-3))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommitmentWarmStartOverlayMode {
+    Exact,
+    OnOnly,
+}
+
+fn commitment_warm_start_overlay_mode() -> CommitmentWarmStartOverlayMode {
+    match env_value("SURGE_SCUC_WARM_START_COMMITMENT_OVERLAY")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "on_only" | "on-only" | "on" | "true_only" => CommitmentWarmStartOverlayMode::OnOnly,
+        _ => CommitmentWarmStartOverlayMode::Exact,
+    }
 }
 
 fn is_time_limit_without_incumbent_error(message: &str) -> bool {
@@ -1908,62 +2141,34 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
     let t_cc = AtomicU64::new(0);
     let t_other = AtomicU64::new(0);
 
-    // SAFETY: each rayon task writes strictly to its own disjoint row
-    // slice `[t*rows_per_hour, (t+1)*rows_per_hour)` of row_lower /
-    // row_upper / row_labels and to its own slot in
-    // `hour_reserve_row_bases[t]`. Per-task triplets land in local Vecs
-    // that are merged sequentially after par_iter. The Vec backings are
-    // not reallocated while the parallel section runs.
-    let row_lower_ptr = AtomicPtr::new(row_lower.as_mut_ptr());
-    let row_upper_ptr = AtomicPtr::new(row_upper.as_mut_ptr());
-    let row_labels_ptr = AtomicPtr::new(row_labels.as_mut_ptr());
-    let reserve_bases_ptr = AtomicPtr::new(hour_reserve_row_bases.as_mut_ptr());
-    let row_lower_len = row_lower.len();
-    let row_upper_len = row_upper.len();
-    let row_labels_len = row_labels.len();
-    let reserve_bases_len = hour_reserve_row_bases.len();
+    // Split the per-period prefixes of `row_lower`, `row_upper`, `row_labels`,
+    // and `hour_reserve_row_bases` into disjoint per-hour mutable slices so
+    // rayon tasks populate each hour in parallel with 100% safe Rust.
+    let mut rem_lower = &mut row_lower[..total_per_period];
+    let mut rem_upper = &mut row_upper[..total_per_period];
+    let mut rem_labels = &mut row_labels[..total_per_period];
+    let mut per_hour_work = Vec::with_capacity(n_hours);
+    for (hour, reserve_base_slot) in hour_reserve_row_bases.iter_mut().enumerate().take(n_hours) {
+        let count = rows_per_hour + n_pwl_rows_per_hour[hour];
+        let (lo_h, lo_rest) = rem_lower.split_at_mut(count);
+        let (hi_h, hi_rest) = rem_upper.split_at_mut(count);
+        let (lbl_h, lbl_rest) = rem_labels.split_at_mut(count);
+        rem_lower = lo_rest;
+        rem_upper = hi_rest;
+        rem_labels = lbl_rest;
+        per_hour_work.push((hour, lo_h, hi_h, lbl_h, reserve_base_slot));
+    }
 
-    let per_period_triplets: Vec<Vec<Triplet<f64>>> = (0..n_hours)
+    let per_period_triplets: Vec<Vec<Triplet<f64>>> = per_hour_work
         .into_par_iter()
-        .map(|hour| -> Vec<Triplet<f64>> {
-            // SAFETY: see comment above. Each task reconstructs
-            // mutable views whose lifetimes are bounded by this closure.
-            // `mut` bindings are required so the row emitters can
-            // reborrow them as `&mut` when they take `&mut Vec<_>` or
-            // `&mut [_]` parameters.
-            let mut row_lower: &mut [f64] = unsafe {
-                std::slice::from_raw_parts_mut(
-                    row_lower_ptr.load(AtomicOrdering::Relaxed),
-                    row_lower_len,
-                )
-            };
-            let mut row_upper: &mut [f64] = unsafe {
-                std::slice::from_raw_parts_mut(
-                    row_upper_ptr.load(AtomicOrdering::Relaxed),
-                    row_upper_len,
-                )
-            };
-            let mut row_labels: &mut [String] = unsafe {
-                std::slice::from_raw_parts_mut(
-                    row_labels_ptr.load(AtomicOrdering::Relaxed),
-                    row_labels_len,
-                )
-            };
-            let hour_reserve_row_bases: &mut [usize] = unsafe {
-                std::slice::from_raw_parts_mut(
-                    reserve_bases_ptr.load(AtomicOrdering::Relaxed),
-                    reserve_bases_len,
-                )
-            };
-            // Suppress "unused mut" warnings when some code paths don't
-            // exercise reborrow for a given array in this build.
-            let _ = (&mut row_lower, &mut row_upper, &mut row_labels);
+        .map(
+            |(hour, row_lower, row_upper, row_labels, reserve_base_slot)| -> Vec<Triplet<f64>> {
+            let hour_row_base = hour_row_bases[hour];
             let net_t = &model_plan.hourly_networks[hour];
-            let mut current_row = hour_row_bases[hour];
+            let mut current_row = hour_row_base;
             let mut triplets: Vec<Triplet<f64>> = Vec::new();
             let mut power_balance_extra_terms: Vec<builders::PowerBalanceExtraTerm> =
                 Vec::with_capacity(variable_plan.dl_rebound_infos.len() + 2 * n_bus);
-            // Original loop body lives inside this closure unchanged.
             // Begin body ─────────────────────────────────────────────
             {
         // `hour_row_bases[hour]` is pre-computed upfront since
@@ -2012,69 +2217,10 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
             }
         }
 
-        // Inject startup/shutdown trajectory power into the bus balance.
-        // When a unit starts up at period t', its startup trajectory
-        // injects p^su at period t < t' (where u^on is still 0).
-        // Symmetrically for shutdown trajectories. The trajectory MW
-        // are keyed to the startup/shutdown binary variables of the
-        // originating period, mirroring the headroom/footroom terms in
-        // `add_commitment_trajectory_terms`.
-        if spec.offline_commitment_trajectories {
-            for (j, &gi) in setup.gen_indices.iter().enumerate() {
-                let generator = &input.network.generators[gi];
-                if generator.is_storage() {
-                    continue;
-                }
-                let bus_idx = setup.gen_bus_idx[j];
-
-                // Startup trajectory: future startups at t' > hour inject
-                // power at the current hour.
-                // p^supc = pmin - startup_rate × (end(t') - end(hour))
-                let su_rate = generator.startup_ramp_mw_per_period(1.0);
-                if su_rate.is_finite() && su_rate < 1e10 {
-                    for startup_hour in hour + 1..n_hours {
-                        let traj_mw = generator.pmin
-                            - su_rate
-                                * (spec.period_end_hours(startup_hour)
-                                    - spec.period_end_hours(hour));
-                        if traj_mw > 1e-9 {
-                            power_balance_extra_terms.push(builders::PowerBalanceExtraTerm {
-                                bus_idx,
-                                col: layout.startup_col(startup_hour, j),
-                                coeff: -traj_mw / base,
-                            });
-                        }
-                    }
-                }
-
-                // Shutdown trajectory: past shutdowns at t' ≤ hour inject
-                // power at the current hour.
-                // p^sdpc = anchor - shutdown_rate × (end(hour) - start(t'))
-                let sd_rate = generator.shutdown_ramp_mw_per_period(1.0);
-                if sd_rate.is_finite() && sd_rate < 1e10 {
-                    let initial_anchor_mw = spec.prev_dispatch_mw_at(j).unwrap_or(generator.pmin);
-                    for shutdown_hour in 0..=hour {
-                        let anchor_mw = if shutdown_hour == 0 {
-                            initial_anchor_mw
-                        } else {
-                            generator.pmin
-                        };
-                        let traj_mw = anchor_mw
-                            - sd_rate
-                                * (spec.period_end_hours(hour)
-                                    - spec.period_start_hours(shutdown_hour));
-                        if traj_mw > 1e-9 {
-                            power_balance_extra_terms.push(builders::PowerBalanceExtraTerm {
-                                bus_idx,
-                                col: layout.shutdown_col(shutdown_hour, j),
-                                coeff: -traj_mw / base,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
+        // pg is total physical output. Headroom and footroom constrain
+        // pg minus the startup/shutdown trajectories to the online bounds.
+        // Adding trajectory terms here would supply the same MW twice
+        // in both nodal KCL and the aggregate balance.
         let skip_bus_pb = spec.scuc_disable_bus_power_balance;
         let _t_dc_t0 = std::time::Instant::now();
         builders::build_dc_network_rows(builders::DcNetworkRowsInput {
@@ -2137,7 +2283,7 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
             &mut triplets,
             row_lower,
             row_upper,
-            current_row,
+            current_row - hour_row_base,
         );
         t_dc_network.fetch_add(
             _t_dc_t0.elapsed().as_nanos() as u64,
@@ -2159,19 +2305,15 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
             // `spec.scuc_loss_treatment`:
             //
             // 1. `Static` (default) — `rate × total_load` from the
-            //    `loss_factor_warm_start_mode` rate. Same value every
-            //    security iteration.
+            //    warm start. The fixed part enters the RHS and served
+            //    dispatchable demand carries the same rate on the LHS.
             // 2. `ScalarFeedback` — realized total losses from prior
             //    security iter's repaired DC PF, threaded through
             //    `sys_row_loss_override.total_losses_mw[hour]`. RHS
             //    only; LHS coefficients stay at face value.
-            // 3. `PenaltyFactors` — same realized total on RHS, plus
-            //    per-bus `(1 − LF[bus])` on every injection coefficient
-            //    via the `lf_model` parameter to the row builder.
-            //
-            // Gated on `spec.use_loss_factors` so SCUC runs with
-            // `use_loss_factors = false` stay lossless by construction.
-            let static_expected_loss_pu = if spec.use_loss_factors {
+            // 3. PenaltyFactors allocates the blended loss estimate between
+            //    a fixed intercept and location-dependent variable charges.
+            let (static_expected_loss_pu, static_rate) = if spec.use_loss_factors {
                 let rate = match spec.loss_factor_warm_start_mode {
                     crate::request::network::LossFactorWarmStartMode::Uniform { rate } => rate,
                     crate::request::network::LossFactorWarmStartMode::LoadPattern { rate } => rate,
@@ -2183,9 +2325,10 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
                     .iter()
                     .copied()
                     .sum();
-                (rate.clamp(0.0, 0.5)) * total_load_mw / base
+                let rate = rate.clamp(0.0, 0.5);
+                (rate * total_load_mw / base, rate)
             } else {
-                0.0
+                (0.0, 0.0)
             };
             let override_active = spec.use_loss_factors
                 && !matches!(
@@ -2196,52 +2339,22 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
                     .sys_row_loss_override
                     .map(|w| w.is_populated())
                     .unwrap_or(false);
-            // RHS sign convention is mode-dependent:
-            //
-            // * `ScalarFeedback`: same convention as `Static` — add the
-            //   realized total loss to the RHS so `Σ pg = Σ Pd + L_0`.
-            //   LHS coefficients stay at face value, so this is a pure
-            //   RHS swap from `rate × load` to realized.
-            //
-            // * `PenaltyFactors`: the LHS already gets `(1 − LF)` on
-            //   every gen, which (under the distributed-load slack
-            //   gauge property `Σ LF · pg^0 ≈ 2 · L_0`) effectively
-            //   discounts gen by `2 · L_0`. The proper linearization
-            //   correction at the prior iter's dispatch is
-            //   `RHS_shift = L_0 − Σ LF · pg^0 ≈ L_0 − 2 · L_0 = −L_0`.
-            //   So the loss term moves to the RHS with a *minus* sign,
-            //   not a plus. Without this flip the system over-commits
-            //   by about `2 · L_0` (≈ 4 % of load on a 2 % loss rate),
-            //   and AC SCED hangs trying to dispatch the surplus down.
-            let pf_active = override_active
-                && matches!(
+            let state = input.sys_row_loss_override.filter(|_| override_active);
+            let expected_loss_pu = state
+                .and_then(|w| w.total_losses_mw.get(hour))
+                .map(|mw| mw.max(0.) / base)
+                .unwrap_or(static_expected_loss_pu);
+            let lf_model = state.and_then(|w| {
+                if !matches!(
                     spec.scuc_loss_treatment,
-                    crate::request::network::ScucLossTreatment::PenaltyFactors,
-                );
-            let expected_loss_pu = if override_active {
-                let w = input.sys_row_loss_override.expect("override_active");
-                let realized_pu = w.total_losses_mw.get(hour).copied().unwrap_or(0.0) / base;
-                if pf_active {
-                    -realized_pu
-                } else {
-                    realized_pu
+                    crate::request::network::ScucLossTreatment::PenaltyFactors
+                ) {
+                    return None;
                 }
-            } else {
-                static_expected_loss_pu
-            };
-            // PenaltyFactors mode: bind the per-bus LF slice for this
-            // period and pass it to the row builder. ScalarFeedback and
-            // Static modes pass `None` — RHS-only updates.
-            let lf_slice_storage: Option<&[f64]> = if pf_active {
-                input
-                    .sys_row_loss_override
-                    .and_then(|w| w.dloss_dp.get(hour))
-                    .map(|v| v.as_slice())
-            } else {
-                None
-            };
-            let lf_model = lf_slice_storage.map(|lf_per_bus| builders::SystemRowLossModel {
-                lf_per_bus,
+                Some(builders::SystemRowLossModel {
+                    lf_per_bus: w.dloss_dp.get(hour)?,
+                    reference: w.reference.get(hour)?,
+                })
             });
             let sys_row = current_row + n_flow;
             let sys_block = builders::build_system_power_balance_row(
@@ -2270,12 +2383,15 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
                 false,
                 base,
                 expected_loss_pu,
+                if override_active { 0.0 } else { static_rate },
                 lf_model.as_ref(),
             );
             triplets.extend(sys_block.triplets);
-            row_lower[sys_row] = sys_block.row_lower[0];
-            row_upper[sys_row] = sys_block.row_upper[0];
-            for (i, label) in row_labels[current_row..current_row + n_flow + 1]
+            let local_sys_row = sys_row - hour_row_base;
+            let local_cur = current_row - hour_row_base;
+            row_lower[local_sys_row] = sys_block.row_lower[0];
+            row_upper[local_sys_row] = sys_block.row_upper[0];
+            for (i, label) in row_labels[local_cur..local_cur + n_flow + 1]
                 .iter_mut()
                 .enumerate()
             {
@@ -2314,12 +2430,14 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
                     val: -1.0,
                 });
             }
-            row_lower[pb_agg_row] = 0.0;
-            row_upper[pb_agg_row] = 0.0;
-            row_lower[pb_agg_row + 1] = 0.0;
-            row_upper[pb_agg_row + 1] = 0.0;
+            let local_pb_agg = pb_agg_row - hour_row_base;
+            let local_cur = current_row - hour_row_base;
+            row_lower[local_pb_agg] = 0.0;
+            row_upper[local_pb_agg] = 0.0;
+            row_lower[local_pb_agg + 1] = 0.0;
+            row_upper[local_pb_agg + 1] = 0.0;
 
-            for (i, label) in row_labels[current_row..current_row + n_flow + n_bus + 2]
+            for (i, label) in row_labels[local_cur..local_cur + n_flow + n_bus + 2]
                 .iter_mut()
                 .enumerate()
             {
@@ -2333,7 +2451,7 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
             }
             current_row += n_flow + n_bus + 2;
         }
-        hour_reserve_row_bases[hour] = current_row + 4 * n_gen;
+        *reserve_base_slot = current_row + 4 * n_gen;
 
         let _t_cap_t0 = std::time::Instant::now();
         if !skip_capacity_logic {
@@ -2357,10 +2475,11 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
                 &mut triplets,
                 row_lower,
                 row_upper,
-                current_row,
+                current_row - hour_row_base,
             );
+            let local_cur = current_row - hour_row_base;
             for (i, label) in row_labels
-                [current_row..current_row + n_capacity_logic_reserve_rows_per_hour]
+                [local_cur..local_cur + n_capacity_logic_reserve_rows_per_hour]
                 .iter_mut()
                 .enumerate()
             {
@@ -2391,6 +2510,7 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
                 row_lower,
                 row_upper,
                 row_labels,
+                hour_row_base,
                 &mut current_row,
             );
         }
@@ -2410,9 +2530,10 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
             &mut triplets,
             row_lower,
             row_upper,
-            current_row,
+            current_row - hour_row_base,
         );
-        for (i, label) in row_labels[current_row..current_row + n_storage_rows_per_hour]
+        let local_cur = current_row - hour_row_base;
+        for (i, label) in row_labels[local_cur..local_cur + n_storage_rows_per_hour]
             .iter_mut()
             .enumerate()
         {
@@ -2431,10 +2552,11 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
             &mut triplets,
             row_lower,
             row_upper,
+            hour_row_base,
             &mut current_row,
         );
 
-        for (i, label) in row_labels[pwl_row_start..current_row]
+        for (i, label) in row_labels[(pwl_row_start - hour_row_base)..(current_row - hour_row_base)]
             .iter_mut()
             .enumerate()
         {
@@ -2458,9 +2580,10 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
             &mut triplets,
             row_lower,
             row_upper,
-            current_row,
+            current_row - hour_row_base,
         );
-        for (i, label) in row_labels[current_row..current_row + n_frequency_block_reg_rows_per_hour]
+        let local_cur = current_row - hour_row_base;
+        for (i, label) in row_labels[local_cur..local_cur + n_frequency_block_reg_rows_per_hour]
             .iter_mut()
             .enumerate()
         {
@@ -2479,9 +2602,10 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
             &mut triplets,
             row_lower,
             row_upper,
-            current_row,
+            current_row - hour_row_base,
         );
-        for (i, label) in row_labels[current_row..current_row + n_foz_rows_per_hour]
+        let local_cur = current_row - hour_row_base;
+        for (i, label) in row_labels[local_cur..local_cur + n_foz_rows_per_hour]
             .iter_mut()
             .enumerate()
         {
@@ -2500,9 +2624,10 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
             &mut triplets,
             row_lower,
             row_upper,
-            current_row,
+            current_row - hour_row_base,
         );
-        for (i, label) in row_labels[current_row..current_row + n_pumped_hydro_rows_per_hour]
+        let local_cur = current_row - hour_row_base;
+        for (i, label) in row_labels[local_cur..local_cur + n_pumped_hydro_rows_per_hour]
             .iter_mut()
             .enumerate()
         {
@@ -2537,8 +2662,8 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
                 col: layout.angle_diff_upper_slack_col(hour, row_idx),
                 val: -1.0,
             });
-            row_lower[upper_row] = f64::NEG_INFINITY;
-            row_upper[upper_row] = acb.angmax_rad;
+            row_lower[upper_row - hour_row_base] = f64::NEG_INFINITY;
+            row_upper[upper_row - hour_row_base] = acb.angmax_rad;
             // Lower: -θ_from + θ_to - σ_lower ≤ -angmin
             triplets.push(Triplet {
                 row: lower_row,
@@ -2555,10 +2680,10 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
                 col: layout.angle_diff_lower_slack_col(hour, row_idx),
                 val: -1.0,
             });
-            row_lower[lower_row] = f64::NEG_INFINITY;
-            row_upper[lower_row] = -acb.angmin_rad;
-            row_labels[upper_row] = format!("h{hour}:angle_diff_upper_{row_idx}");
-            row_labels[lower_row] = format!("h{hour}:angle_diff_lower_{row_idx}");
+            row_lower[lower_row - hour_row_base] = f64::NEG_INFINITY;
+            row_upper[lower_row - hour_row_base] = -acb.angmin_rad;
+            row_labels[upper_row - hour_row_base] = format!("h{hour}:angle_diff_upper_{row_idx}");
+            row_labels[lower_row - hour_row_base] = format!("h{hour}:angle_diff_lower_{row_idx}");
         }
         current_row += n_angle_diff_rows_per_hour;
         t_other.fetch_add(
@@ -2879,6 +3004,7 @@ pub(super) fn build_problem(input: ScucProblemBuildInput<'_>) -> ScucProblemBuil
     if n_dl_ramp_rows > 0 {
         super::rows::build_dl_ramp_group_rows(ScucDlRampGroupRowsInput {
             groups: &dl_ramp_groups,
+            original_indices: &active_inputs.dl_orig_idx,
             layout,
             spec,
             n_hours,
@@ -3217,6 +3343,7 @@ fn build_plc_rows(
     row_lower: &mut [f64],
     row_upper: &mut [f64],
     row_labels: &mut [String],
+    row_slice_base: usize,
     current_row: &mut usize,
 ) {
     for (gen_idx, &network_gen_idx) in gen_indices.iter().enumerate().take(n_gen) {
@@ -3229,7 +3356,8 @@ fn build_plc_rows(
             .is_some_and(uses_convex_polynomial_pwl);
         if !uses_plc_cost {
             for row in 0..(2 + n_bp) {
-                row_labels[*current_row + row] = format!("h{hour}:plc_unused:g{gen_idx}:row{row}");
+                row_labels[*current_row + row - row_slice_base] =
+                    format!("h{hour}:plc_unused:g{gen_idx}:row{row}");
             }
             *current_row += 2 + n_bp;
             continue;
@@ -3253,9 +3381,9 @@ fn build_plc_rows(
                 val: -(breakpoint_mw / base),
             });
         }
-        row_lower[p_link_row] = 0.0;
-        row_upper[p_link_row] = 0.0;
-        row_labels[p_link_row] = format!("h{hour}:plc_pg_link:g{gen_idx}");
+        row_lower[p_link_row - row_slice_base] = 0.0;
+        row_upper[p_link_row - row_slice_base] = 0.0;
+        row_labels[p_link_row - row_slice_base] = format!("h{hour}:plc_pg_link:g{gen_idx}");
         *current_row += 1;
 
         let sum_lam_row = *current_row;
@@ -3271,9 +3399,9 @@ fn build_plc_rows(
             col: layout.commitment_col(hour, gen_idx),
             val: -1.0,
         });
-        row_lower[sum_lam_row] = 0.0;
-        row_upper[sum_lam_row] = 0.0;
-        row_labels[sum_lam_row] = format!("h{hour}:plc_sum_lambda:g{gen_idx}");
+        row_lower[sum_lam_row - row_slice_base] = 0.0;
+        row_upper[sum_lam_row - row_slice_base] = 0.0;
+        row_labels[sum_lam_row - row_slice_base] = format!("h{hour}:plc_sum_lambda:g{gen_idx}");
         *current_row += 1;
 
         for bp_idx in 0..n_bp {
@@ -3299,9 +3427,9 @@ fn build_plc_rows(
                     val: -1.0,
                 });
             }
-            row_lower[row] = -1e30;
-            row_upper[row] = 0.0;
-            row_labels[row] = format!("h{hour}:plc_sos2:g{gen_idx}:bp{bp_idx}");
+            row_lower[row - row_slice_base] = -1e30;
+            row_upper[row - row_slice_base] = 0.0;
+            row_labels[row - row_slice_base] = format!("h{hour}:plc_sos2:g{gen_idx}:bp{bp_idx}");
         }
         *current_row += n_bp;
     }
@@ -3318,6 +3446,7 @@ fn build_pwl_rows(
     triplets: &mut Vec<Triplet<f64>>,
     row_lower: &mut [f64],
     row_upper: &mut [f64],
+    row_slice_base: usize,
     current_row: &mut usize,
 ) {
     for (pwl_idx, maybe_segments) in pwl_segments_for_hour.iter().enumerate() {
@@ -3356,8 +3485,8 @@ fn build_pwl_rows(
                 col: layout.commitment_col(hour, gen_idx),
                 val: -intercept,
             });
-            row_lower[row] = 0.0;
-            row_upper[row] = 1e30;
+            row_lower[row - row_slice_base] = 0.0;
+            row_upper[row - row_slice_base] = 1e30;
             *current_row += 1;
         }
     }
@@ -3532,7 +3661,8 @@ fn reconcile_fixed_commitment_startup_delta_bounds(
     }
 }
 
-fn build_mip_warm_start_commitment_schedule(
+#[allow(clippy::too_many_arguments)]
+fn build_mip_warm_start_commitment_schedule_with_margin(
     spec: &DispatchProblemSpec<'_>,
     hourly_networks: &[Network],
     gen_indices: &[usize],
@@ -3542,6 +3672,7 @@ fn build_mip_warm_start_commitment_schedule(
     is_must_run_ext: &[bool],
     da_commitment: Option<&[Vec<bool>]>,
     n_hours: usize,
+    capacity_margin_multiplier: f64,
 ) -> Vec<Vec<bool>> {
     let network = hourly_networks
         .first()
@@ -3553,6 +3684,7 @@ fn build_mip_warm_start_commitment_schedule(
     let mut static_on = vec![false; n_gen];
     let mut min_up_hours = vec![0.0; n_gen];
     let mut min_down_hours = vec![0.0; n_gen];
+    let reserve_multiplier = warm_start_reserve_multiplier();
 
     for (gen_idx, &gi) in gen_indices.iter().enumerate() {
         let generator = &network.generators[gi];
@@ -3592,6 +3724,9 @@ fn build_mip_warm_start_commitment_schedule(
             .unwrap_or(0.0);
     }
 
+    let path_initial =
+        env_flag("SURGE_SCUC_UNIT_PATHS").then(|| (prior_on.clone(), state_hours.clone()));
+
     for (hour, schedule_hour) in schedule.iter_mut().enumerate().take(n_hours) {
         let profiled_network = hourly_networks.get(hour).unwrap_or(network);
 
@@ -3602,11 +3737,19 @@ fn build_mip_warm_start_commitment_schedule(
             .iter()
             .map(|&gi| profiled_network.generators[gi].pmax.max(0.0))
             .fold(0.0, f64::max);
-        let warm_start_capacity_margin_mw = (0.10 * load_target_mw)
-            .max(0.25 * largest_generator_mw)
-            .max(10.0);
+        let warm_start_capacity_margin_mw = capacity_margin_multiplier
+            * (0.10 * load_target_mw)
+                .max(0.25 * largest_generator_mw)
+                .max(10.0);
         let required_capacity_mw =
-            load_target_mw + reserve_target_mw + warm_start_capacity_margin_mw;
+            load_target_mw + reserve_multiplier * reserve_target_mw + warm_start_capacity_margin_mw;
+        let local_load_bias_per_mw = if spec.scuc_disable_bus_power_balance {
+            0.0
+        } else {
+            warm_start_local_load_bias_per_mw()
+        };
+        let load_pressure_by_bus = (local_load_bias_per_mw > 0.0)
+            .then(|| estimated_bus_load_pressure_mw(spec, profiled_network, hour));
 
         let mut committed = vec![false; n_gen];
         let mut forced_off = vec![false; n_gen];
@@ -3653,7 +3796,12 @@ fn build_mip_warm_start_commitment_schedule(
                 gen_indices[lhs],
                 prior_on[lhs],
                 state_hours[lhs],
-            );
+            ) - local_load_bias_per_mw
+                * load_pressure_by_bus
+                    .as_ref()
+                    .and_then(|pressure| pressure.get(&lhs_gen.bus))
+                    .copied()
+                    .unwrap_or(0.0);
             let rhs_merit = generator_warm_start_merit_score(
                 spec,
                 profiled_network,
@@ -3661,7 +3809,12 @@ fn build_mip_warm_start_commitment_schedule(
                 gen_indices[rhs],
                 prior_on[rhs],
                 state_hours[rhs],
-            );
+            ) - local_load_bias_per_mw
+                * load_pressure_by_bus
+                    .as_ref()
+                    .and_then(|pressure| pressure.get(&rhs_gen.bus))
+                    .copied()
+                    .unwrap_or(0.0);
             let lhs_pmax = lhs_gen.pmax.max(0.0);
             let rhs_pmax = rhs_gen.pmax.max(0.0);
             let lhs_pmin = lhs_gen.pmin.max(0.0).min(lhs_pmax);
@@ -3669,9 +3822,10 @@ fn build_mip_warm_start_commitment_schedule(
             let lhs_headroom = (lhs_pmax - lhs_pmin).max(0.0);
             let rhs_headroom = (rhs_pmax - rhs_pmin).max(0.0);
 
-            prior_on[rhs]
-                .cmp(&prior_on[lhs])
-                .then_with(|| lhs_merit.partial_cmp(&rhs_merit).unwrap_or(Ordering::Equal))
+            lhs_merit
+                .partial_cmp(&rhs_merit)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| prior_on[rhs].cmp(&prior_on[lhs]))
                 .then_with(|| {
                     rhs_headroom
                         .partial_cmp(&lhs_headroom)
@@ -3704,6 +3858,23 @@ fn build_mip_warm_start_commitment_schedule(
             }
         }
         *schedule_hour = committed;
+    }
+
+    // Only add commitments to the capacity-cover seed. This is a primal
+    // hint. The dense dispatch check and unrestricted proof remain mandatory.
+    if let Some((initial, ages)) = path_initial {
+        apply_unit_path_projection(
+            &mut schedule,
+            spec,
+            layout,
+            col_lower,
+            col_upper,
+            &initial,
+            &ages,
+            &min_down_hours,
+            &min_up_hours,
+            None,
+        );
     }
 
     let min_committed = schedule
@@ -3831,8 +4002,18 @@ fn build_network_relaxed_lp_problem(
     hour_row_bases: &[usize],
     n_flow_rows_per_hour: usize,
 ) -> surge_opf::backends::SparseProblem {
+    let mut lp = relax_network_rows(prob, hour_row_bases, n_flow_rows_per_hour);
+    lp.integrality = None;
+    lp
+}
+
+// Network relaxation and integrality relaxation are independent operations.
+fn relax_network_rows(
+    prob: &surge_opf::backends::SparseProblem,
+    hour_row_bases: &[usize],
+    n_flow_rows_per_hour: usize,
+) -> surge_opf::backends::SparseProblem {
     let mut reduced_prob = prob.clone();
-    reduced_prob.integrality = None;
     if n_flow_rows_per_hour == 0 {
         return reduced_prob;
     }
@@ -3853,8 +4034,7 @@ fn build_core_commitment_guidance_problem(
     layout: &ScucLayout,
     n_hours: usize,
 ) -> surge_opf::backends::SparseProblem {
-    let mut reduced_prob =
-        build_network_relaxed_lp_problem(prob, hour_row_bases, n_flow_rows_per_hour);
+    let mut reduced_prob = relax_network_rows(prob, hour_row_bases, n_flow_rows_per_hour);
     let Some(integrality) = reduced_prob.integrality.as_mut() else {
         return reduced_prob;
     };
@@ -3888,6 +4068,7 @@ fn build_relaxed_guided_mip_warm_start_commitment_schedule(
     is_must_run_ext: &[bool],
     da_commitment: Option<&[Vec<bool>]>,
     relaxed_solution: &LpResult,
+    lp_prices: Option<&[f64]>,
     n_hours: usize,
 ) -> Vec<Vec<bool>> {
     let network = hourly_networks
@@ -3900,6 +4081,8 @@ fn build_relaxed_guided_mip_warm_start_commitment_schedule(
     let mut static_on = vec![false; n_gen];
     let mut min_up_hours = vec![0.0; n_gen];
     let mut min_down_hours = vec![0.0; n_gen];
+    let reserve_multiplier = warm_start_reserve_multiplier();
+    let capacity_margin_multiplier = warm_start_capacity_margin_multiplier();
 
     for (gen_idx, &gi) in gen_indices.iter().enumerate() {
         let generator = &network.generators[gi];
@@ -3939,6 +4122,9 @@ fn build_relaxed_guided_mip_warm_start_commitment_schedule(
             .unwrap_or(0.0);
     }
 
+    let path_initial = (lp_prices.is_some() || env_flag("SURGE_SCUC_UNIT_PATHS"))
+        .then(|| (prior_on.clone(), state_hours.clone()));
+
     for (hour, schedule_hour) in schedule.iter_mut().enumerate().take(n_hours) {
         let profiled_network = hourly_networks.get(hour).unwrap_or(network);
         let reserve_target_mw =
@@ -3948,11 +4134,19 @@ fn build_relaxed_guided_mip_warm_start_commitment_schedule(
             .iter()
             .map(|&gi| profiled_network.generators[gi].pmax.max(0.0))
             .fold(0.0, f64::max);
-        let warm_start_capacity_margin_mw = (0.10 * load_target_mw)
-            .max(0.25 * largest_generator_mw)
-            .max(10.0);
+        let warm_start_capacity_margin_mw = capacity_margin_multiplier
+            * (0.10 * load_target_mw)
+                .max(0.25 * largest_generator_mw)
+                .max(10.0);
         let required_capacity_mw =
-            load_target_mw + reserve_target_mw + warm_start_capacity_margin_mw;
+            load_target_mw + reserve_multiplier * reserve_target_mw + warm_start_capacity_margin_mw;
+        let local_load_bias_per_mw = if spec.scuc_disable_bus_power_balance {
+            0.0
+        } else {
+            warm_start_local_load_bias_per_mw()
+        };
+        let load_pressure_by_bus = (local_load_bias_per_mw > 0.0)
+            .then(|| estimated_bus_load_pressure_mw(spec, profiled_network, hour));
 
         let mut committed = vec![false; n_gen];
         let mut forced_off = vec![false; n_gen];
@@ -4010,7 +4204,12 @@ fn build_relaxed_guided_mip_warm_start_commitment_schedule(
                 gen_indices[lhs],
                 prior_on[lhs],
                 state_hours[lhs],
-            );
+            ) - local_load_bias_per_mw
+                * load_pressure_by_bus
+                    .as_ref()
+                    .and_then(|pressure| pressure.get(&lhs_gen.bus))
+                    .copied()
+                    .unwrap_or(0.0);
             let rhs_merit = generator_warm_start_merit_score(
                 spec,
                 profiled_network,
@@ -4018,7 +4217,12 @@ fn build_relaxed_guided_mip_warm_start_commitment_schedule(
                 gen_indices[rhs],
                 prior_on[rhs],
                 state_hours[rhs],
-            );
+            ) - local_load_bias_per_mw
+                * load_pressure_by_bus
+                    .as_ref()
+                    .and_then(|pressure| pressure.get(&rhs_gen.bus))
+                    .copied()
+                    .unwrap_or(0.0);
             let lhs_u = relaxed_solution
                 .x
                 .get(layout.commitment_col(hour, lhs))
@@ -4039,8 +4243,8 @@ fn build_relaxed_guided_mip_warm_start_commitment_schedule(
             rhs_u
                 .partial_cmp(&lhs_u)
                 .unwrap_or(Ordering::Equal)
-                .then_with(|| prior_on[rhs].cmp(&prior_on[lhs]))
                 .then_with(|| lhs_merit.partial_cmp(&rhs_merit).unwrap_or(Ordering::Equal))
+                .then_with(|| prior_on[rhs].cmp(&prior_on[lhs]))
                 .then_with(|| {
                     rhs_headroom
                         .partial_cmp(&lhs_headroom)
@@ -4075,6 +4279,23 @@ fn build_relaxed_guided_mip_warm_start_commitment_schedule(
         *schedule_hour = committed;
     }
 
+    // Only add commitments to the capacity-cover seed. This is a primal
+    // hint. The dense dispatch check and unrestricted proof remain mandatory.
+    if let Some((initial, ages)) = path_initial {
+        apply_unit_path_projection(
+            &mut schedule,
+            spec,
+            layout,
+            col_lower,
+            col_upper,
+            &initial,
+            &ages,
+            &min_down_hours,
+            &min_up_hours,
+            lp_prices,
+        );
+    }
+
     let min_committed = schedule
         .iter()
         .map(|row| row.iter().filter(|&&on| on).count())
@@ -4092,6 +4313,96 @@ fn build_relaxed_guided_mip_warm_start_commitment_schedule(
         "SCUC: built relaxed-guided warm-start commitment schedule"
     );
     schedule
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_unit_path_projection(
+    schedule: &mut [Vec<bool>],
+    spec: &DispatchProblemSpec<'_>,
+    layout: &ScucLayout,
+    col_lower: &[f64],
+    col_upper: &[f64],
+    initial: &[bool],
+    ages: &[f64],
+    min_down_hours: &[f64],
+    min_up_hours: &[f64],
+    lp_prices: Option<&[f64]>,
+) {
+    use super::unit_path::{Period, project, project_priced};
+
+    const BOUND_TOL: f64 = 1e-9;
+    let n_gen = initial.len();
+    let mut added = 0usize;
+    let mut skipped = 0usize;
+    let mut forced = 0usize;
+    let domain = |j: usize| {
+        let lo = col_lower[j];
+        let hi = col_upper[j];
+        [
+            lo <= BOUND_TOL && hi >= -BOUND_TOL,
+            lo <= 1.0 + BOUND_TOL && hi >= 1.0 - BOUND_TOL,
+        ]
+    };
+
+    for g in 0..n_gen {
+        let periods: Vec<_> = schedule
+            .iter()
+            .enumerate()
+            .map(|(t, row)| {
+                let mut allowed = domain(layout.commitment_col(t, g));
+                // Only pin a seeded-on period when `on` is actually permitted by
+                // variable bounds; otherwise let `col_upper == 0` (forced outage /
+                // policy) win rather than collapsing `allowed` to `[false, false]`.
+                if allowed[1] {
+                    allowed[0] &= !row[g];
+                }
+                Period {
+                    hours: spec.period_hours(t),
+                    allowed,
+                    start: domain(layout.startup_col(t, g)),
+                    stop: domain(layout.shutdown_col(t, g)),
+                    target: f64::from(row[g]),
+                }
+            })
+            .collect();
+        let minimum = [min_down_hours[g], min_up_hours[g]];
+        let prices = lp_prices.and_then(|v| {
+            (0..periods.len())
+                .map(|t| {
+                    Some([
+                        *v.get(layout.commitment_col(t, g))?,
+                        *v.get(layout.startup_col(t, g))?,
+                        *v.get(layout.shutdown_col(t, g))?,
+                    ])
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        let path = prices
+            .as_deref()
+            .and_then(|v| project_priced(initial[g], ages[g], minimum, &periods, Some(v)))
+            .or_else(|| project(initial[g], ages[g], minimum, &periods));
+        if let Some(path) = path {
+            for (t, row) in schedule.iter_mut().enumerate() {
+                forced += usize::from(!row[g] && !path.conditional[t][0].is_finite());
+                added += usize::from(!row[g] && path.on[t]);
+                row[g] = path.on[t];
+            }
+        } else {
+            skipped += 1;
+        }
+    }
+    info!(
+        added,
+        skipped,
+        forced,
+        priced = lp_prices.is_some(),
+        "SCUC: projected unit paths"
+    );
+    if env_flag("SURGE_DEBUG_SCUC_WARM_START") {
+        log_scuc_problem_trace(format!(
+            "scuc_unit_paths added={added} skipped={skipped} forced={forced}"
+        ));
+    }
 }
 
 struct WarmStartArtifacts {
@@ -4142,9 +4453,13 @@ fn overlay_exact_commitment_warm_start_schedule(
 ) -> Option<Vec<Vec<bool>>> {
     let mut seeded = base_schedule.to_vec();
     let mut any_seeded = false;
+    let overlay_mode = commitment_warm_start_overlay_mode();
     for (t, row) in seeded.iter_mut().enumerate().take(n_hours) {
         for (j, value) in row.iter_mut().enumerate().take(n_gen) {
             if let Some(seed) = spec.warm_start_commitment_at(t, j) {
+                if overlay_mode == CommitmentWarmStartOverlayMode::OnOnly && !seed {
+                    continue;
+                }
                 *value = seed;
                 any_seeded = true;
             }
@@ -4188,6 +4503,69 @@ fn collect_warm_start_commitment_schedule(
         out.push(row);
     }
     out
+}
+
+fn build_scuc_structure_hints(
+    spec: &DispatchProblemSpec<'_>,
+    layout: &ScucLayout,
+    gen_indices: &[usize],
+    base_network: &Network,
+    n_hours: usize,
+) -> surge_opf::backends::StructureHints {
+    use surge_opf::backends::{CommitmentHint, CommitmentRole, StructureHints};
+    let bus_zones: std::collections::HashMap<u32, u32> = base_network
+        .buses
+        .iter()
+        .map(|b| (b.number, b.zone))
+        .collect();
+    let mut temporal = std::collections::BTreeMap::new();
+    for t in 0..n_hours {
+        let period = t as u32;
+        for (j, &gen_idx) in gen_indices.iter().enumerate() {
+            let unit = j as u32;
+            let bus = base_network.generators.get(gen_idx).map_or(0, |g| g.bus);
+            let zone = bus_zones.get(&bus).copied().unwrap_or(0);
+            let initial_on = if t == 0 {
+                spec.initial_commitment_at(j)
+            } else {
+                None
+            };
+            temporal.insert(
+                layout.commitment_col(t, j),
+                CommitmentHint {
+                    unit,
+                    period,
+                    role: CommitmentRole::State,
+                    bus,
+                    zone,
+                    initial_on,
+                },
+            );
+            temporal.insert(
+                layout.startup_col(t, j),
+                CommitmentHint {
+                    unit,
+                    period,
+                    role: CommitmentRole::Start,
+                    bus,
+                    zone,
+                    initial_on: None,
+                },
+            );
+            temporal.insert(
+                layout.shutdown_col(t, j),
+                CommitmentHint {
+                    unit,
+                    period,
+                    role: CommitmentRole::Stop,
+                    bus,
+                    zone,
+                    initial_on: None,
+                },
+            );
+        }
+    }
+    StructureHints { temporal }
 }
 
 fn build_commitment_sparse_primal_start_from_schedule(
@@ -4756,26 +5134,26 @@ fn try_build_dense_primal_start_from_artifacts(
     }
 
     if prefer_cold_first {
-        if let Some((best_violation, dense_start)) = best_dense_candidate {
-            if best_violation <= MAX_APPROX_DENSE_START_PRIMAL_VIOLATION {
-                if let Some(polished_start) = polish_dense_start_candidate(
-                    solver,
-                    spec,
-                    helper_time_limit,
-                    artifacts,
-                    trace_label,
-                    dense_start.clone(),
-                ) {
-                    return Some(polished_start);
-                }
-                if env_flag("SURGE_DEBUG_SCUC_WARM_START") {
-                    log_scuc_problem_trace(format!(
-                        "scuc_warm_start_trace label={} approximate_dense_start max_primal_violation={:.6e}",
-                        trace_label, best_violation
-                    ));
-                }
-                return Some(dense_start);
+        if let Some((best_violation, dense_start)) = best_dense_candidate
+            && best_violation <= MAX_APPROX_DENSE_START_PRIMAL_VIOLATION
+        {
+            if let Some(polished_start) = polish_dense_start_candidate(
+                solver,
+                spec,
+                helper_time_limit,
+                artifacts,
+                trace_label,
+                dense_start.clone(),
+            ) {
+                return Some(polished_start);
             }
+            if env_flag("SURGE_DEBUG_SCUC_WARM_START") {
+                log_scuc_problem_trace(format!(
+                    "scuc_warm_start_trace label={} approximate_dense_start max_primal_violation={:.6e}",
+                    trace_label, best_violation
+                ));
+            }
+            return Some(dense_start);
         }
         return None;
     }
@@ -4840,26 +5218,26 @@ fn try_build_dense_primal_start_from_artifacts(
         }
     }
 
-    if let Some((best_violation, dense_start)) = best_dense_candidate {
-        if best_violation <= MAX_APPROX_DENSE_START_PRIMAL_VIOLATION {
-            if let Some(polished_start) = polish_dense_start_candidate(
-                solver,
-                spec,
-                helper_time_limit,
-                artifacts,
-                trace_label,
-                dense_start.clone(),
-            ) {
-                return Some(polished_start);
-            }
-            if env_flag("SURGE_DEBUG_SCUC_WARM_START") {
-                log_scuc_problem_trace(format!(
-                    "scuc_warm_start_trace label={} approximate_dense_start max_primal_violation={:.6e}",
-                    trace_label, best_violation
-                ));
-            }
-            return Some(dense_start);
+    if let Some((best_violation, dense_start)) = best_dense_candidate
+        && best_violation <= MAX_APPROX_DENSE_START_PRIMAL_VIOLATION
+    {
+        if let Some(polished_start) = polish_dense_start_candidate(
+            solver,
+            spec,
+            helper_time_limit,
+            artifacts,
+            trace_label,
+            dense_start.clone(),
+        ) {
+            return Some(polished_start);
         }
+        if env_flag("SURGE_DEBUG_SCUC_WARM_START") {
+            log_scuc_problem_trace(format!(
+                "scuc_warm_start_trace label={} approximate_dense_start max_primal_violation={:.6e}",
+                trace_label, best_violation
+            ));
+        }
+        return Some(dense_start);
     }
 
     None
@@ -4883,7 +5261,16 @@ fn try_build_mip_primal_start(
     n_hours: usize,
     time_limit_secs: Option<f64>,
 ) -> MipWarmStart {
-    let helper_deadline = deadline_for_time_limit(time_limit_secs);
+    let helper_pipeline_time_limit =
+        warm_start_pipeline_time_limit_secs(time_limit_secs, gen_indices.len());
+    info!(
+        total_remaining_time_limit_secs = time_limit_secs,
+        helper_pipeline_time_limit_secs = helper_pipeline_time_limit,
+        final_mip_reserve_secs = normalize_time_limit_secs(time_limit_secs)
+            .map(|limit| warm_start_final_mip_reserve_secs(limit, gen_indices.len())),
+        "SCUC: warm-start helper pipeline budget"
+    );
+    let helper_deadline = deadline_for_time_limit(helper_pipeline_time_limit);
     let helper_time_limit_for = |kind: WarmStartScheduleKind| -> Option<f64> {
         warm_start_time_limit_secs(
             remaining_time_limit_secs(helper_deadline),
@@ -4891,7 +5278,12 @@ fn try_build_mip_primal_start(
             kind,
         )
     };
-    let load_cover_schedule = build_mip_warm_start_commitment_schedule(
+    let load_cover_capacity_margins = warm_start_capacity_margin_multipliers();
+    let base_capacity_margin = load_cover_capacity_margins
+        .first()
+        .copied()
+        .unwrap_or_else(warm_start_capacity_margin_multiplier);
+    let load_cover_schedule = build_mip_warm_start_commitment_schedule_with_margin(
         spec,
         hourly_networks,
         gen_indices,
@@ -4901,6 +5293,7 @@ fn try_build_mip_primal_start(
         is_must_run_ext,
         da_commitment,
         n_hours,
+        base_capacity_margin,
     );
     let seeded_schedule = overlay_exact_commitment_warm_start_schedule(
         spec,
@@ -4967,43 +5360,105 @@ fn try_build_mip_primal_start(
     );
     let mut best_warm_start: Option<MipWarmStart> = None;
     let reduced_seed_artifacts = seeded_artifacts.as_ref().unwrap_or(&load_cover_artifacts);
-    let load_cover_helper_time_limit = helper_time_limit_for(WarmStartScheduleKind::LoadCover);
-    if let Some(dense_start) = try_build_dense_primal_start_from_artifacts(
-        solver,
-        spec,
-        load_cover_helper_time_limit,
-        &load_cover_artifacts,
-        "load_cover",
-    ) {
-        let verified_dense_incumbent =
-            build_verified_dense_mip_incumbent(prob, dense_start.clone(), spec.tolerance);
-        let use_dense_start = verified_dense_incumbent.is_some();
-        let candidate = MipWarmStart {
-            primal_start: Some(if use_dense_start {
-                LpPrimalStart::Dense(dense_start)
-            } else {
-                build_commitment_sparse_primal_start_from_schedule(
-                    spec,
-                    layout,
-                    load_cover_schedule.as_slice(),
-                    gen_indices.len(),
-                    n_hours,
-                )
-            }),
-            verified_dense_incumbent,
-        };
-        // Short-circuit: once load-cover produces a verified-feasible
-        // MIP incumbent there's no work remaining helpers can do that
-        // would beat "feasible, same commitment". Saves 4-5 additional
-        // Gurobi solves on problems where commitment is easy.
-        if candidate.verified_dense_incumbent.is_some() {
-            info!(
-                stage = "warm_start.load_cover",
-                "SCUC: load-cover produced verified dense incumbent; skipping remaining helpers"
+    info!(
+        capacity_margin_candidates = ?load_cover_capacity_margins,
+        "SCUC: evaluating load-cover warm-start capacity margins"
+    );
+    for (margin_idx, capacity_margin) in load_cover_capacity_margins.iter().copied().enumerate() {
+        let schedule_storage;
+        let schedule = if margin_idx == 0 {
+            load_cover_schedule.as_slice()
+        } else {
+            schedule_storage = build_mip_warm_start_commitment_schedule_with_margin(
+                spec,
+                hourly_networks,
+                gen_indices,
+                layout,
+                &prob.col_lower,
+                &prob.col_upper,
+                is_must_run_ext,
+                da_commitment,
+                n_hours,
+                capacity_margin,
             );
-            return candidate;
+            schedule_storage.as_slice()
+        };
+        let artifacts_storage;
+        let artifacts = if margin_idx == 0 {
+            &load_cover_artifacts
+        } else {
+            artifacts_storage = build_schedule_warm_start_artifacts(
+                prob,
+                hourly_networks,
+                spec,
+                layout,
+                gen_indices,
+                schedule,
+                use_plc,
+                n_bp,
+                n_sbp,
+                n_hours,
+            );
+            &artifacts_storage
+        };
+        let load_cover_helper_time_limit = helper_time_limit_for(WarmStartScheduleKind::LoadCover);
+        let trace_label = if load_cover_capacity_margins.len() == 1 {
+            "load_cover".to_string()
+        } else {
+            format!("load_cover_margin_{capacity_margin:.3}")
+        };
+        if let Some(dense_start) = try_build_dense_primal_start_from_artifacts(
+            solver,
+            spec,
+            load_cover_helper_time_limit,
+            artifacts,
+            &trace_label,
+        ) {
+            let verified_dense_incumbent =
+                build_verified_dense_mip_incumbent(prob, dense_start.clone(), spec.tolerance);
+            let use_dense_start = verified_dense_incumbent.is_some();
+            let candidate = MipWarmStart {
+                primal_start: Some(if use_dense_start {
+                    LpPrimalStart::Dense(dense_start)
+                } else {
+                    build_commitment_sparse_primal_start_from_schedule(
+                        spec,
+                        layout,
+                        schedule,
+                        gen_indices.len(),
+                        n_hours,
+                    )
+                }),
+                verified_dense_incumbent,
+            };
+            if candidate.verified_dense_incumbent.is_some()
+                && load_cover_capacity_margins.len() > 1
+                && !continue_warm_start_polish_after_feasible()
+            {
+                info!(
+                    stage = "warm_start.load_cover",
+                    capacity_margin,
+                    "SCUC: load-cover priority candidate produced verified dense incumbent; skipping remaining margins"
+                );
+                return candidate;
+            }
+            best_warm_start = choose_better_mip_warm_start(best_warm_start, candidate);
         }
-        best_warm_start = choose_better_mip_warm_start(best_warm_start, candidate);
+    }
+
+    // Short-circuit: once the load-cover sweep produces a verified-feasible
+    // MIP incumbent, skip the slower guidance helpers unless explicitly asked
+    // to continue polishing.
+    if best_warm_start
+        .as_ref()
+        .is_some_and(|ws| ws.verified_dense_incumbent.is_some())
+        && !continue_warm_start_polish_after_feasible()
+    {
+        info!(
+            stage = "warm_start.load_cover",
+            "SCUC: load-cover sweep produced verified dense incumbent; skipping remaining helpers"
+        );
+        return best_warm_start.expect("verified load-cover incumbent implies Some");
     }
 
     let reduced_relaxed_helper_time_limit =
@@ -5060,6 +5515,9 @@ fn try_build_mip_primal_start(
                         is_must_run_ext,
                         da_commitment,
                         &relaxed_solution,
+                        (env_flag("SURGE_SCUC_PATH_PRICES")
+                            && relaxed_solution.status == LpSolveStatus::Optimal)
+                            .then_some(relaxed_solution.col_dual.as_slice()),
                         n_hours,
                     );
                 let relaxed_guided_artifacts = build_schedule_warm_start_artifacts(
@@ -5130,6 +5588,7 @@ fn try_build_mip_primal_start(
     if best_warm_start
         .as_ref()
         .is_some_and(|ws| ws.verified_dense_incumbent.is_some())
+        && !continue_warm_start_polish_after_feasible()
     {
         info!(
             stage = "warm_start.reduced_relaxed",
@@ -5140,14 +5599,25 @@ fn try_build_mip_primal_start(
 
     let reduced_core_mip_helper_time_limit =
         helper_time_limit_for(WarmStartScheduleKind::ReducedCoreMip);
-    if n_flow_rows_per_hour > 0 {
-        let reduced_core_mip_prob = build_core_commitment_guidance_problem(
+    // Allow paired benchmark runs against the old second LP and no second helper.
+    let core_mode = std::env::var("SURGE_SCUC_CORE_HELPER").unwrap_or_default();
+    if n_flow_rows_per_hour > 0 && core_mode != "skip" {
+        let mut reduced_core_mip_prob = build_core_commitment_guidance_problem(
             prob,
             hour_row_bases,
             n_flow_rows_per_hour,
             layout,
             n_hours,
         );
+        if core_mode == "legacy-lp" {
+            reduced_core_mip_prob.integrality = None;
+        }
+        let core_integers = reduced_core_mip_prob
+            .integrality
+            .iter()
+            .flatten()
+            .filter(|d| **d != VariableDomain::Continuous)
+            .count();
         let _scuc_helper_t0 = Instant::now();
         let _scuc_helper_result = solve_sparse_problem_with_start(
             solver,
@@ -5159,6 +5629,7 @@ fn try_build_mip_primal_start(
         );
         info!(
             stage = "warm_start.reduced_core_mip",
+            core_integers,
             secs = _scuc_helper_t0.elapsed().as_secs_f64(),
             "SCUC helper solve timing"
         );
@@ -5194,6 +5665,7 @@ fn try_build_mip_primal_start(
                     is_must_run_ext,
                     da_commitment,
                     &core_solution,
+                    None,
                     n_hours,
                 );
                 let core_guided_artifacts = build_schedule_warm_start_artifacts(
@@ -5264,6 +5736,7 @@ fn try_build_mip_primal_start(
     if best_warm_start
         .as_ref()
         .is_some_and(|ws| ws.verified_dense_incumbent.is_some())
+        && !continue_warm_start_polish_after_feasible()
     {
         info!(
             stage = "warm_start.reduced_core_mip",
@@ -5635,6 +6108,37 @@ pub(super) fn solve_problem(
         row_names,
         integrality,
     });
+    // Apply only to the integer solve. The fixed-commitment pricing LP
+    // and the stored column domains keep their normal semantics.
+    let mode = std::env::var("SURGE_SCUC_TRANSITIONS").unwrap_or_default();
+    if matches!(mode.as_str(), "hull" | "single")
+        && !env_flag("SURGE_DEBUG_SKIP_SCUC_CAPACITY_LOGIC")
+        && let Some(domains) = prob.integrality.as_mut()
+    {
+        let mut relaxed = 0usize;
+        for j in 0..n_gen {
+            for t in 0..n_hours {
+                let u = layout.commitment_col(t, j);
+                let v = layout.startup_col(t, j);
+                let w = layout.shutdown_col(t, j);
+                if domains[u] != VariableDomain::Binary
+                    || (t > 0 && domains[layout.commitment_col(t - 1, j)] != VariableDomain::Binary)
+                    || domains[v] != VariableDomain::Binary
+                    || domains[w] != VariableDomain::Binary
+                {
+                    continue;
+                }
+                // With u and v integral the balance alone makes w integral.
+                domains[w] = VariableDomain::Continuous;
+                relaxed += 1;
+                if mode == "hull" {
+                    domains[v] = VariableDomain::Continuous;
+                    relaxed += 1;
+                }
+            }
+        }
+        info!(mode, relaxed, "SCUC implied event integrality");
+    }
     info!(
         stage = "build_sparse_problem",
         secs = _build_sparse_t0.elapsed().as_secs_f64(),
@@ -5643,17 +6147,18 @@ pub(super) fn solve_problem(
         n_nz = prob.a_value.len(),
         "SCUC helper solve timing"
     );
-    if let Some(col_idx) = env_usize("SURGE_DEBUG_TRACE_SCUC_COL_IDX") {
-        if col_idx < problem_plan.columns.col_lower.len() && col_idx < prob.col_lower.len() {
-            log_scuc_problem_trace(format!(
-                "scuc_problem_trace col={} pre_build=[{:.6},{:.6}] post_build=[{:.6},{:.6}]",
-                col_idx,
-                problem_plan.columns.col_lower[col_idx],
-                problem_plan.columns.col_upper[col_idx],
-                prob.col_lower[col_idx],
-                prob.col_upper[col_idx],
-            ));
-        }
+    if let Some(col_idx) = env_usize("SURGE_DEBUG_TRACE_SCUC_COL_IDX")
+        && col_idx < problem_plan.columns.col_lower.len()
+        && col_idx < prob.col_lower.len()
+    {
+        log_scuc_problem_trace(format!(
+            "scuc_problem_trace col={} pre_build=[{:.6},{:.6}] post_build=[{:.6},{:.6}]",
+            col_idx,
+            problem_plan.columns.col_lower[col_idx],
+            problem_plan.columns.col_upper[col_idx],
+            prob.col_lower[col_idx],
+            prob.col_upper[col_idx],
+        ));
     }
     // Build the loss-factor setup once per solve, to be shared between
     // the optional pre-MIP warm-start application and the post-MIP
@@ -5837,8 +6342,11 @@ pub(super) fn solve_problem(
             }
             _ => None,
         };
+        let scuc_structure_hints = (!is_fixed_commitment).then(|| {
+            build_scuc_structure_hints(spec, layout, &setup.gen_indices, network, n_hours)
+        });
         let _scuc_final_mip_t0 = Instant::now();
-        let _scuc_final_mip_result = solve_sparse_problem_with_options(
+        let _scuc_final_mip_result = solve_sparse_problem_with_hints(
             solver,
             &prob,
             spec.tolerance,
@@ -5847,6 +6355,7 @@ pub(super) fn solve_problem(
             mip_gap_schedule,
             mip_primal_start,
             LpAlgorithm::Auto,
+            scuc_structure_hints,
         );
         info!(
             stage = "final_mip",
@@ -5857,6 +6366,7 @@ pub(super) fn solve_problem(
             Ok(solution) => solution,
             Err(err)
                 if !is_fixed_commitment
+                    && !env_flag("SURGE_SCUC_REQUIRE_MIP_PROOF")
                     && verified_dense_incumbent.is_some()
                     && is_time_limit_without_incumbent_error(&err.to_string()) =>
             {
@@ -5958,6 +6468,7 @@ pub(super) fn solve_problem(
             &theta_by_hour,
         );
         final_loss_warm_start = Some(crate::scuc::losses::LossFactorWarmStart {
+            reference: Vec::new(),
             dloss_dp: loss_result.dloss_dp,
             total_losses_mw,
         });

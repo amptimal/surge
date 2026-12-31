@@ -36,6 +36,107 @@ The solve writes four files to *workdir*:
 | `run-report.json` | Status, timing, policy, step timings. |
 | `solve.log` | Timestamped Python + (optional) Rust/solver log. |
 
+## Time-coupled AC dispatch
+
+To allow dispatch before a peak to depend on later AC constraints, pass
+this policy to `solve`. Set `allow_branch_switching=True` for SW1.
+
+```python
+policy = GoC3Policy(
+    formulation="dc",
+    ac_reconcile_mode="ac_dispatch",
+    consumer_mode="dispatchable",
+    commitment_mode="optimize",
+    allow_branch_switching=False,
+    lp_solver="xepa",
+    commitment_mip_rel_gap=0.01,
+    nlp_solver="ipopt",
+    ac_sced_period_concurrency=2,
+    ac_sced_time_coupled=True,
+)
+```
+
+Xepa (the `xepa` backend) solves commitment. The 1% target applies to
+this MIP. With explicit offline trajectories, a non-storage generator
+can produce offline MW only on the modeled startup or shutdown trajectory.
+Reserve headroom penalties cannot buy additional energy on that row.
+Parallel AC interval solves supply starting points and rounded
+controls. If a seed fails, the joint solve uses the request settings for
+that interval. Ipopt then minimizes the sum of duration-weighted AC costs
+across the horizon with hard P/Q balance. Generator ramps and consumer
+ramps connect adjacent intervals, starting from initial dispatch. Consumer
+ramps apply to the sum of bid blocks and fixed demand. Convex piecewise
+linear generator costs use linear epigraph constraints.
+
+The AC stage takes commitment and network topology from SCUC and omits
+DC tracking bands. With dispatchable consumers and active reserve zones,
+it replaces the DC active awards. It prices procurement and zonal
+shortfalls using actual AC load and the largest realized producer output.
+Regulation and synchronized reserves share headroom with online ramp
+reserves. Each consumer offers capacity once across its bid blocks.
+
+When all active offers are free and each resource belongs to at most one
+zone, Surge first solves the joint energy problem. It accepts that schedule
+only if it can allocate zero-cost reserves and verify every reserve row
+and bound with zero shortage. Otherwise it solves the full joint model,
+which can change earlier dispatch. The two attempts share the joint time
+budget. Priced offers go directly into the full model. Other consumer
+modes retain the DC active awards.
+
+The nonconvex AC solve can return a local solution. Commitment, switch
+decisions and contingency screening remain upstream. Check the competition
+evaluator separately for feasibility, physical residuals and score.
+
+The default remains `ac_sced_time_coupled=False`. Budget for a larger
+sparse factorization in joint mode. An explicit
+`sced_ac_opf_time_limit_secs` limits each solver invocation, including the
+whole joint NLP. A failed joint solve is reported as an error.
+
+## Retrying a failed full workflow
+
+Use a fresh output directory and keep the original result. These examples
+assume an existing full AC policy with time coupling enabled, a 1% MIP gap
+and a 240-second per-call limit. The Event 4 supervisor allows 1000 seconds
+to begin export across all divisions and enforces a 55 GiB memory limit.
+
+```python
+# A large security model exhausted the case budget.
+retry = policy.for_recovery(case_limit_secs=1000)
+report = solve(problem, workdir=Path("retry"), policy=retry)
+```
+
+The retry caps security screening at two rounds in this example. That
+allows one initial commitment and one round with new cuts. It preserves
+the per-call MIP gap target. Refits and AC solves still take time. Check
+`extras.scuc_security_report.converged` before calling the dispatch
+security converged. A time-limited incumbent can miss its gap target.
+
+If a switching case loses the incumbent during a later connectivity
+refit, try `max_screening_rounds=1` on a separate attempt. This still
+runs connectivity refits in the first round and the full joint AC
+dispatch. The round limit does not cap the number of MIP calls.
+The first round screens the commitment but does not re-solve with
+the new contingency cuts.
+
+For a reactive balance failure, inspect the offending buses and the
+input line charging before selecting a recovery option.
+
+* With switching allowed, `parallel_charging_relief=True` selects a
+  fixed plan that opens one heavily charging parallel line and keeps
+  another in service. The commitment model includes transition costs.
+  Dispatch and export use the cleared schedule.
+* `charging_support_hops=2` sets a commitment floor on eligible generators
+  that can absorb reactive power within two network edges of heavily
+  charging lines. Dispatch retains the original power limits. This
+  heuristic can increase generation cost or restrict feasibility.
+* `price_q_imbalance=True` uses the input Q mismatch price and keeps
+  active power balance exact. This is a scoring fallback. The evaluator
+  can report `feas=1` and `phys_feas=0`. Keep these results separate
+  from physically balanced exports.
+
+All three options are off by default. On macOS large joint KKT systems
+use AMD ordering with MUMPS to avoid a crash in the PORD ordering path.
+
 ## What this market declares
 
 | Aspect | Value |

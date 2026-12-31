@@ -130,6 +130,8 @@ pub(crate) struct LossFactorWarmStart {
     pub dloss_dp: Vec<Vec<f64>>,
     /// `[t]`: estimated total transmission losses in MW at each period.
     pub total_losses_mw: Vec<f64>,
+    /// Previous dispatch in column order. Absent on the nodal or scalar path.
+    pub reference: Vec<crate::common::builders::LossReference>,
 }
 
 impl LossFactorWarmStart {
@@ -803,6 +805,7 @@ pub(crate) fn build_uniform_loss_warm_start(
     let clamped = rate.clamp(0.0, 0.5);
     let n_hours = total_load_mw.len();
     LossFactorWarmStart {
+        reference: Vec::new(),
         dloss_dp: vec![vec![clamped; n_bus]; n_hours],
         total_losses_mw: total_load_mw.iter().map(|l| clamped * l).collect(),
     }
@@ -904,6 +907,7 @@ pub(crate) fn build_load_pattern_loss_warm_start(
     }
 
     LossFactorWarmStart {
+        reference: Vec::new(),
         dloss_dp,
         total_losses_mw,
     }
@@ -1105,6 +1109,7 @@ pub(crate) fn build_dc_pf_loss_warm_start(
     }
 
     LossFactorWarmStart {
+        reference: Vec::new(),
         dloss_dp,
         total_losses_mw,
     }

@@ -139,8 +139,8 @@ impl AcOpfSceduledBaseline {
             max_iterations: 3_000,
             exact_hessian: true,
             enforce_regulated_bus_vm_targets: false,
-            optimize_taps: true,
-            optimize_phase_shifters: true,
+            optimize_taps: false,
+            optimize_phase_shifters: false,
             optimize_switched_shunts: true,
             discrete_mode: DiscreteMode::RoundAndCheck,
             enforce_thermal_limits: true,
@@ -203,4 +203,92 @@ pub fn standard_opf_retry_attempts(base: &AcOpfOptions, soft_label: &str) -> Vec
         OpfAttempt::new("strict_bus_balance", Some(strict)),
         OpfAttempt::new("no_thermal_limits", Some(no_thermal)),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tap_locked_shunts_on_locks_taps_and_phase_shifters_and_enables_shunts() {
+        let baseline = AcOpfSceduledBaseline::tap_locked_shunts_on((12_500.0, 25_000.0));
+        assert!(!baseline.optimize_taps, "taps must be locked");
+        assert!(
+            !baseline.optimize_phase_shifters,
+            "phase shifters must be locked"
+        );
+        assert!(
+            baseline.optimize_switched_shunts,
+            "switched shunts must be enabled"
+        );
+        assert_eq!(baseline.discrete_mode, DiscreteMode::RoundAndCheck);
+
+        let opts = baseline.into_options();
+        assert!(!opts.optimize_taps);
+        assert!(!opts.optimize_phase_shifters);
+        assert!(opts.optimize_switched_shunts);
+        assert_eq!(opts.discrete_mode, DiscreteMode::RoundAndCheck);
+        assert_eq!(opts.bus_active_power_balance_slack_penalty_per_mw, 12_500.0);
+        assert_eq!(
+            opts.bus_reactive_power_balance_slack_penalty_per_mvar,
+            25_000.0
+        );
+        assert_eq!(opts.thermal_limit_slack_penalty_per_mva, 5.0);
+        assert_eq!(opts.max_iterations, 3_000);
+        assert!(opts.exact_hessian);
+        assert!(opts.enforce_thermal_limits);
+    }
+
+    #[test]
+    fn validator_aligned_bus_balance_penalties_scales_and_falls_back() {
+        let inputs = BusBalancePenaltyInputs {
+            p_bus_per_pu: Some(100_000.0),
+            q_bus_per_pu: Some(50_000.0),
+            base_mva: 100.0,
+            safety_multiplier: 10.0,
+            safety_multiplier_baseline: 100.0,
+            fallback_p_mw: 5_000.0,
+            fallback_q_mvar: 2_500.0,
+            p_per_pu_fallback: 20_000.0,
+        };
+        let (p, q) = validator_aligned_bus_balance_penalties(&inputs);
+        assert!((p - 10_000.0).abs() < 1e-9);
+        assert!((q - 5_000.0).abs() < 1e-9);
+
+        // Missing q_bus_per_pu falls back to p_bus_per_pu.
+        let mut no_q = inputs.clone();
+        no_q.q_bus_per_pu = None;
+        let (p2, q2) = validator_aligned_bus_balance_penalties(&no_q);
+        assert!((p2 - 10_000.0).abs() < 1e-9);
+        assert!((q2 - 10_000.0).abs() < 1e-9);
+
+        // Missing p_bus_per_pu returns scaled static fallbacks.
+        let mut no_p = inputs.clone();
+        no_p.p_bus_per_pu = None;
+        let (p3, q3) = validator_aligned_bus_balance_penalties(&no_p);
+        assert!((p3 - 500.0).abs() < 1e-9);
+        assert!((q3 - 250.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn standard_opf_retry_attempts_builds_three_rungs() {
+        let base = AcOpfSceduledBaseline::tap_locked_shunts_on((1_000.0, 2_000.0)).into_options();
+        let attempts = standard_opf_retry_attempts(&base, "soft_default");
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0].name, "soft_default");
+        assert_eq!(attempts[1].name, "strict_bus_balance");
+        assert_eq!(attempts[2].name, "no_thermal_limits");
+
+        let strict = attempts[1].overrides.as_ref().unwrap();
+        assert_eq!(strict.bus_active_power_balance_slack_penalty_per_mw, 0.0);
+        assert_eq!(
+            strict.bus_reactive_power_balance_slack_penalty_per_mvar,
+            0.0
+        );
+        assert!(strict.enforce_thermal_limits);
+
+        let no_thermal = attempts[2].overrides.as_ref().unwrap();
+        assert!(!no_thermal.enforce_thermal_limits);
+        assert_eq!(no_thermal.thermal_limit_slack_penalty_per_mva, 0.0);
+    }
 }

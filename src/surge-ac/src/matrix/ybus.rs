@@ -193,13 +193,13 @@ impl YBus {
         let cos_s = shift_rad.cos();
         let sin_s = shift_rad.sin();
 
-        // Y[f,f] -= (ys + g_pi/2 + jb/2) / |tap|^2 + g_mag + j*b_mag  (remove branch + magnetizing shunt)
-        let dg_ff = -(gs + branch.g_pi / 2.0) / tap_sq - branch.g_mag;
-        let db_ff = -(bs + branch.b / 2.0) / tap_sq - branch.b_mag;
+        // Y[f,f] -= (ys + g_pi/2 + g_shunt_from + j*(b/2 + b_shunt_from)) / |tap|^2 + g_mag + j*b_mag
+        let dg_ff = -(gs + branch.g_pi / 2.0 + branch.g_shunt_from) / tap_sq - branch.g_mag;
+        let db_ff = -(bs + branch.b / 2.0 + branch.b_shunt_from) / tap_sq - branch.b_mag;
 
-        // Y[t,t] -= ys + g_pi/2 + jb/2
-        let dg_tt = -(gs + branch.g_pi / 2.0);
-        let db_tt = -(bs + branch.b / 2.0);
+        // Y[t,t] -= ys + g_pi/2 + g_shunt_to + j*(b/2 + b_shunt_to)
+        let dg_tt = -(gs + branch.g_pi / 2.0 + branch.g_shunt_to);
+        let db_tt = -(bs + branch.b / 2.0 + branch.b_shunt_to);
 
         // Y[f,t] += ys / conj(tap_c)  (removing the negative contribution)
         let dg_ft = (gs * cos_s - bs * sin_s) / tap;
@@ -339,14 +339,18 @@ pub fn build_ybus_from_parts(
         let tap_c = Complex64::new(tap_raw * shift_rad.cos(), tap_raw * shift_rad.sin());
         let tap_mag_sq = tap_raw * tap_raw;
 
-        // Y[f,f] += (ys + g_pi/2 + bc/2) / |tap|^2
-        // g_pi/2 adds to the real (conductance) part of the from-bus diagonal shunt,
-        // scaled by tap^2 the same way bc/2 is (pi-circuit from-end shunt convention).
-        let yff = (ys + Complex64::new(branch.g_pi / 2.0, 0.0) + bc / 2.0) / tap_mag_sq;
+        // Y[f,f] += (ys + g_pi/2 + g_shunt_from + j*(b/2 + b_shunt_from)) / |tap|^2
+        // Matches `Branch::pi_model_admittances` (including asymmetric per-side shunts).
+        let yff = (ys
+            + Complex64::new(branch.g_pi / 2.0 + branch.g_shunt_from, branch.b_shunt_from)
+            + bc / 2.0)
+            / tap_mag_sq;
         triplets.push((f, f, yff.re, yff.im));
 
-        // Y[t,t] += ys + g_pi/2 + bc/2
-        let ytt = ys + Complex64::new(branch.g_pi / 2.0, 0.0) + bc / 2.0;
+        // Y[t,t] += ys + g_pi/2 + g_shunt_to + j*(b/2 + b_shunt_to)
+        let ytt = ys
+            + Complex64::new(branch.g_pi / 2.0 + branch.g_shunt_to, branch.b_shunt_to)
+            + bc / 2.0;
         triplets.push((t, t, ytt.re, ytt.im));
 
         // Y[f,t] -= ys / conj(tap_c)

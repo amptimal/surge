@@ -1070,6 +1070,11 @@ fn apply_attempt_overrides(
     } else {
         band.band_fraction
     };
+    let effective_band_floor_mw = if hvdc.strategy != HvdcStrategy::Default {
+        1.0e9
+    } else {
+        band.band_floor_mw
+    };
     let effective_band_cap_mw = if hvdc.strategy != HvdcStrategy::Default {
         1.0e9
     } else {
@@ -1078,7 +1083,7 @@ fn apply_attempt_overrides(
     if let (Some(pp), Some(source)) = (producer_pinning, prior_stage_solution) {
         let mut pp = pp.clone();
         pp.band_fraction = effective_band_fraction;
-        pp.band_floor_mw = band.band_floor_mw;
+        pp.band_floor_mw = effective_band_floor_mw;
         pp.band_cap_mw = effective_band_cap_mw;
         pp.relax_pmin = relax_pmin;
         pp.anchor_resource_ids = band.anchor_resource_ids.iter().cloned().collect();
@@ -1087,7 +1092,7 @@ fn apply_attempt_overrides(
         let band_cfg = DispatchPinningConfig {
             source_stage_id: cfg.source_stage_id.clone(),
             band_fraction: effective_band_fraction,
-            band_floor_mw: band.band_floor_mw,
+            band_floor_mw: effective_band_floor_mw,
             band_cap_mw: effective_band_cap_mw,
             anchor_resource_ids: band.anchor_resource_ids.iter().cloned().collect(),
         };
@@ -1107,16 +1112,16 @@ fn apply_attempt_overrides(
             // from earlier attempts (e.g., period 10 locked to the
             // flipped value that cleared it), so a subsequent retry on
             // a different cell starts from the same committed state.
-            if let Some(source) = prior_stage_solution {
-                if !committed_hvdc_by_link.is_empty() {
-                    request.runtime_mut().fixed_hvdc_dispatch = build_hvdc_override(
-                        source,
-                        HvdcStrategy::Default,
-                        &[],
-                        committed_hvdc_by_link,
-                        last_attempt_ac_hvdc,
-                    );
-                }
+            if let Some(source) = prior_stage_solution
+                && !committed_hvdc_by_link.is_empty()
+            {
+                request.runtime_mut().fixed_hvdc_dispatch = build_hvdc_override(
+                    source,
+                    HvdcStrategy::Default,
+                    &[],
+                    committed_hvdc_by_link,
+                    last_attempt_ac_hvdc,
+                );
             }
         }
         HvdcStrategy::Flipped | HvdcStrategy::Neutral => {
@@ -1201,11 +1206,11 @@ fn build_hvdc_override(
             };
             // 1. Committed from earlier attempt (e.g., period 10
             //    locked to flipped value that cleared it).
-            if let Some(committed_series) = committed_hvdc_by_link.get(&hr.link_id) {
-                if let Some(Some(v)) = committed_series.get(p_idx) {
-                    slot[p_idx] = *v;
-                    continue;
-                }
+            if let Some(committed_series) = committed_hvdc_by_link.get(&hr.link_id)
+                && let Some(Some(v)) = committed_series.get(p_idx)
+            {
+                slot[p_idx] = *v;
+                continue;
             }
             slot[p_idx] = if !targeted.contains(&p_idx) {
                 // 2. Period not targeted — use prior-stage (DC) value.

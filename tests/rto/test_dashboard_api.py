@@ -60,6 +60,7 @@ def test_solve_case14_via_ieee_path() -> None:
     """
     scen = rto_api.build_scaffold("case14")
     scen["policy"]["solve_mode"] = "scuc"
+    scen["policy"]["run_pricing"] = True
     result = rto_api.run_solve(scen)
     assert result["status"] == "ok", result.get("error")
     assert result["periods"] == scen["time_axis"]["periods"]
@@ -130,6 +131,20 @@ def test_run_solve_goc3_73_scuc_only() -> None:
     assert summary["mean_system_lmp"] is not None
 
 
+def test_run_solve_goc3_73_scuc_sced() -> None:
+    """DC SCED on SCUC re-clears the continuous dispatch and reserves
+    with SCUC supplying only the fixed commitment schedule."""
+    scen = rto_api.build_scaffold("goc3_73")
+    scen["policy"]["solve_mode"] = "scuc_sced"
+    result = rto_api.run_solve(scen)
+    assert result["status"] == "ok", result.get("error")
+    assert result["solve_mode"] == "scuc_sced"
+    assert result["lmp_source"] == "DC SCED"
+    assert result["periods"] == 18
+    assert len(result["lmps_by_bus"]) == 73
+    assert result["summary"]["mean_system_lmp"] is not None
+
+
 def test_policy_translation_to_market_policy() -> None:
     """``RtoPolicy.to_market_policy`` produces the canonical
     :class:`MarketPolicy` shape — dashboard policy form ↔ goc3
@@ -173,6 +188,15 @@ def test_policy_scuc_only_mode_disables_ac_reconcile() -> None:
 
     mp = RtoPolicy(solve_mode="scuc").to_market_policy()
     assert mp.ac_reconcile_mode == "none"
+
+
+def test_policy_scuc_sced_mode_uses_dc_dispatch_reconcile() -> None:
+    """``solve_mode=scuc_sced`` maps to the native fixed-commitment
+    DC SCED workflow."""
+    from dashboards.rto.policy import RtoPolicy
+
+    mp = RtoPolicy(solve_mode="scuc_sced").to_market_policy()
+    assert mp.ac_reconcile_mode == "dc_dispatch"
 
 
 def test_policy_security_disabled_pins_iterations_to_one() -> None:

@@ -17,6 +17,7 @@ live — not the dashboards.
 | Market | What it does | Topology | Clearing |
 |---|---|---|---|
 | [`markets/battery/`](battery/README.md) | Single-site price-taker BESS optimisation | 1-bus network built in-memory | Single-stage time-coupled LP |
+| [`markets/datacenter/`](datacenter/README.md) | Behind-the-meter datacenter microgrid (IT load, BESS, renewables, thermal, 4-CP) | 1-bus network built in-memory | Time-coupled or sequential SCUC MIP |
 | [`markets/go_c3/`](go_c3/README.md) | GO Competition Challenge 3 | GO C3 JSON → Rust adapter | SCUC MIP → AC SCED NLP |
 
 Start a new market by copying [`markets/_template/`](_template/README.md).

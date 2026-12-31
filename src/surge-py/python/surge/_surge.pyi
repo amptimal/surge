@@ -4031,7 +4031,7 @@ class OpfResult:
         ...
     @property
     def solver_version(self) -> str | None:
-        """Version string of the solver (e.g. ``'1.13.1'`` for HiGHS 1.13.1).
+        """Version string of the solver (e.g. ``'1.14.0'`` for HiGHS 1.14.0).
 
         ``None`` when the version was not recorded.
         """
@@ -7450,7 +7450,7 @@ def solve_dc_opf(
         network: Power system network with generator cost curves.
         tolerance: Solver tolerance.
         enforce_thermal_limits: Whether to enforce branch thermal (MVA) limits.
-        lp_solver: LP solver backend ('highs' or 'gurobi'). Default: HiGHS.
+        lp_solver: LP solver backend ('default', 'xepa', 'highs', 'gurobi', 'copt', 'cplex'). Default: Xepa.
         use_pwl_costs: Use piecewise-linear epigraph for quadratic costs. Default False.
         pwl_cost_breakpoints: Number of tangent-line breakpoints per PWL generator.
         enforce_flowgates: Enforce interface and base-case flowgate limits. Default True.
@@ -7614,7 +7614,7 @@ def solve_scopf(
         contingency_rating: Thermal rating for post-contingency limits: 'rate-a' (default), 'rate-b', 'rate-c'.
         enforce_flowgates: Enforce flowgate/interface constraints (default True).
         enforce_voltage_security: Enforce post-contingency voltage limits in AC-SCOPF (default True).
-        lp_solver: LP solver backend for DC ('highs' or 'gurobi'). Default: HiGHS.
+        lp_solver: LP solver backend for DC ('default', 'xepa', 'highs', 'gurobi', 'copt', 'cplex'). Default: Xepa.
         nlp_solver: NLP solver backend for AC ('ipopt'). Default: auto-detect.
 
     Returns:
@@ -8022,7 +8022,7 @@ def solve_expansion(
         peak_load_override_mw: Override peak load for reserve margin calc (0.0 = use network).
         existing_cap_override_mw: Override existing capacity for reserve margin calc (0.0 = use network).
         annual_hours: Hours per year for operating cost scaling.
-        lp_solver: LP solver backend ('highs' or 'gurobi'). Default: HiGHS.
+        lp_solver: LP solver backend ('default', 'xepa', 'highs', 'gurobi', 'copt', 'cplex'). Default: Xepa.
 
     Returns:
         ExpansionSolution with investments, total_annual_cost, total_new_capacity_mw.

@@ -592,9 +592,12 @@ fn extract_profile_paths_from_zip(path: &Path) -> Result<(tempfile::TempDir, Vec
     let tmpdir = tempfile::TempDir::new().map_err(Error::CreateTempDir)?;
     let mut extracted_paths = std::collections::HashSet::new();
     let mut xml_paths = Vec::new();
+    const MAX_ZIP_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    let mut total_extracted_bytes: u64 = 0;
 
     for index in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(index)
             .map_err(|source| Error::ReadArchiveEntry {
                 path: path.to_path_buf(),
@@ -623,13 +626,28 @@ fn extract_profile_paths_from_zip(path: &Path) -> Result<(tempfile::TempDir, Vec
                 source,
             })?;
         }
+        let remaining_total = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_extracted_bytes);
+        let entry_cap = MAX_ZIP_ENTRY_BYTES.min(remaining_total);
         let mut buf = Vec::new();
         entry
+            .take(entry_cap + 1)
             .read_to_end(&mut buf)
             .map_err(|source| Error::ExtractArchiveEntry {
                 path: path.to_path_buf(),
                 source,
             })?;
+        if buf.len() as u64 > entry_cap {
+            return Err(Error::ExtractArchiveEntry {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "CGMES archive exceeds extraction byte limit (per-entry={MAX_ZIP_ENTRY_BYTES}, total={MAX_ZIP_TOTAL_BYTES})"
+                    ),
+                ),
+            });
+        }
+        total_extracted_bytes = total_extracted_bytes.saturating_add(buf.len() as u64);
         std::fs::write(&out_path, &buf).map_err(|source| Error::ExtractArchiveEntry {
             path: out_path.clone(),
             source,

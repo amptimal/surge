@@ -49,11 +49,11 @@ pub fn to_string(network: &Network) -> Result<String, MatpowerWriteError> {
     let mut bus_demand_p = vec![0.0; network.buses.len()];
     let mut bus_demand_q = vec![0.0; network.buses.len()];
     for load in &network.loads {
-        if load.in_service {
-            if let Some(&idx) = bus_map.get(&load.bus) {
-                bus_demand_p[idx] += load.active_power_demand_mw;
-                bus_demand_q[idx] += load.reactive_power_demand_mvar;
-            }
+        if load.in_service
+            && let Some(&idx) = bus_map.get(&load.bus)
+        {
+            bus_demand_p[idx] += load.active_power_demand_mw;
+            bus_demand_q[idx] += load.reactive_power_demand_mvar;
         }
     }
 

@@ -23,13 +23,15 @@ running standalone.
 
 from __future__ import annotations
 
+import hmac
 import logging
+import os
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from dashboards.manifest import DashboardManifest, discover_dashboards
@@ -37,6 +39,11 @@ from dashboards.manifest import DashboardManifest, discover_dashboards
 logger = logging.getLogger("dashboards.hub")
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+# Shared secret a CDN injects on every forwarded request so direct hits
+# to the App Runner / origin URL get rejected. Local/dev runs leave it
+# unset and every request passes through.
+CF_SHARED_SECRET = os.environ.get("SURGE_CF_SHARED_SECRET")
 
 
 def create_hub_app(
@@ -109,6 +116,28 @@ def create_hub_app(
 
     app = FastAPI(title="Surge Dashboards", version="0.1", lifespan=lifespan)
 
+    # Health endpoint is exempt from the CF secret check so App Runner /
+    # ALB / k8s probes can hit it directly without sharing the secret.
+    # Returns a tiny static body so it's also fast to serve.
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    if CF_SHARED_SECRET:
+        # Reject any request that didn't come through the CDN, which is
+        # the only thing setting this header. Mounted sub-apps inherit
+        # this gate because Starlette runs the parent app's middleware
+        # before route resolution.
+        @app.middleware("http")
+        async def _require_cf_secret(request: Request, call_next: Any) -> Any:
+            if request.url.path == "/healthz":
+                return await call_next(request)
+            if not hmac.compare_digest(
+                request.headers.get("x-cf-secret") or "", CF_SHARED_SECRET
+            ):
+                return PlainTextResponse("forbidden", status_code=403)
+            return await call_next(request)
+
     for manifest, sub_app in mounted:
         mount_path = "/" + manifest.route.strip("/")
         app.mount(mount_path, sub_app, name=manifest.name)
@@ -135,7 +164,14 @@ def create_hub_app(
     return app
 
 
-app = create_hub_app()
+def _include_from_env() -> list[str] | None:
+    raw = os.environ.get("SURGE_DASHBOARD_INCLUDE", "").strip()
+    if not raw:
+        return None
+    return [s.strip() for s in raw.split(",") if s.strip()]
+
+
+app = create_hub_app(include=_include_from_env())
 
 
 __all__ = ["app", "create_hub_app"]

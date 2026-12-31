@@ -334,6 +334,12 @@ fn build_block_consumer(
             resource_id: resource_id.clone(),
             schedule: DlOfferSchedule {
                 periods: schedule_periods,
+                // One fixed floor per consumer, even for inactive bid blocks.
+                ramp_fixed_p_pu: if block_idx == 0 {
+                    p_lb.clone()
+                } else {
+                    Vec::new()
+                },
             },
         });
 
@@ -660,6 +666,7 @@ fn build_linked_consumer(
         resource_id: resource_id.clone(),
         schedule: DlOfferSchedule {
             periods: schedule_periods,
+            ramp_fixed_p_pu: fixed_bus_series_pu,
         },
     });
     if reserve_offer_schedule_periods.iter().any(|p| !p.is_empty()) {
@@ -828,10 +835,10 @@ fn go_cost_blocks_to_piecewise_linear_points(
         let span_here = usable.min(span_remaining);
         if points.is_empty() {
             points.push((0.0, *marginal_utility));
-        } else if let Some(prev) = last_mu {
-            if (marginal_utility - prev).abs() > 1e-12 {
-                points.push((cursor_pu * base_mva, *marginal_utility));
-            }
+        } else if let Some(prev) = last_mu
+            && (marginal_utility - prev).abs() > 1e-12
+        {
+            points.push((cursor_pu * base_mva, *marginal_utility));
         }
         cursor_pu += span_here;
         points.push((cursor_pu * base_mva, *marginal_utility));

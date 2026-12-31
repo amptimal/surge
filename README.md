@@ -33,13 +33,15 @@ built on the canonical dispatch and market layers in `surge-dispatch` and
 | Market | What it clears | Topology | Workflow |
 |---|---|---|---|
 | [`markets/battery/`](markets/battery/README.md) | Single-site price-taker BESS against an LMP forecast | 1-bus in-memory | Single-stage time-coupled LP |
+| [`markets/datacenter/`](markets/datacenter/README.md) | Behind-the-meter datacenter microgrid (IT load, BESS, renewables, thermal, 4-CP) | 1-bus in-memory | Time-coupled or sequential SCUC MIP |
 | [`markets/go_c3/`](markets/go_c3/README.md) | GO Competition Challenge 3 scenarios | GO C3 JSON → adapter | DC SCUC MIP → AC SCED NLP |
 
 Public Python surface:
 
 ```python
-from markets.battery import BatteryPolicy, BatteryProblem, solve
-from markets.go_c3   import GoC3Policy,    GoC3Problem,    solve
+from markets.battery    import BatteryPolicy,    BatteryProblem,    solve
+from markets.datacenter import DataCenterPolicy, DataCenterProblem, solve
+from markets.go_c3      import GoC3Policy,       GoC3Problem,       solve
 ```
 
 See [markets/README.md](markets/README.md) for the market contract, the full
@@ -156,7 +158,7 @@ that pipeline.
 
 ### CLI
 
-Building the CLI requires a [Rust toolchain](https://rustup.rs/) (stable 1.87+)
+Building the CLI requires a [Rust toolchain](https://rustup.rs/) (stable 1.88+)
 and the native dependencies listed in [Build Notes](#build-notes). If you don't
 have Rust installed:
 
@@ -223,17 +225,17 @@ native dependency expectations live in
 
 Common native requirements:
 
-- Rust stable 1.87+
+- Rust stable 1.88+
 - SuiteSparse / KLU development libraries for AC workflows
-- HiGHS C library for `surge-opf` (install via package manager or set `HIGHS_LIB_DIR`)
-- Ipopt C library for open-source AC-OPF (install via package manager or set `IPOPT_LIB_DIR`)
-- COPT 8.x if you want the commercial AC-OPF backend; `surge-py` wheels built
-  with `COPT_HOME` bundle the Surge NLP shim automatically
+- Xepa pure-Rust LP/QP/MIP solver and Surge-IPM AC-OPF solver are bundled by default for `surge-opf` and dispatch (no external LP or NLP library required on initial install)
+- Optional external LP/MIP backends: HiGHS (`HIGHS_LIB_DIR`), Gurobi, COPT, or CPLEX
+- Optional external NLP backends: Ipopt (`IPOPT_LIB_DIR`) or COPT 8.x (`surge-py` wheels built with `COPT_HOME` bundle the Surge NLP shim automatically)
 
 > **Note:** `pip install highspy` and `pip install cyipopt` do **not** provide
-> the C shared libraries Surge needs. Install HiGHS and Ipopt via your system
-> package manager (`brew install highs ipopt` /
-> `apt install libhighs-dev coinor-libipopt-dev`).
+> the C shared libraries Surge needs if you opt into external HiGHS or Ipopt
+> backends. Build HiGHS from source for benchmarking and install Ipopt via your
+> system package manager, or set `HIGHS_LIB_DIR` / `IPOPT_LIB_DIR` to explicit
+> shared-library directories.
 
 ## Documentation
 

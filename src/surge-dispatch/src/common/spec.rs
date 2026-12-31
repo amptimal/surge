@@ -211,6 +211,7 @@ pub(crate) struct DispatchProblemSpec<'a> {
     /// and the LP behaves identically to the non-switching
     /// formulation.
     pub allow_branch_switching: bool,
+    pub cleared_branch_states: &'a [Vec<bool>],
     /// Accumulated bus-branch connectivity cuts from the SCUC
     /// security loop. Each entry forces
     /// `Σ branch_commitment[period, j] ≥ 1` over the cut set for
@@ -220,6 +221,8 @@ pub(crate) struct DispatchProblemSpec<'a> {
     /// disconnects the graph. Threaded through the next solve via
     /// [`Self::with_connectivity_cuts`], bounded at 5 rounds.
     pub connectivity_cuts: &'a [crate::scuc::connectivity::IndexedConnectivityCut],
+    /// Initially closed lines required for base and N-1 connectivity.
+    pub required_branches: &'a [bool],
     /// Period-indexed contingency cases for the explicit DC contingency
     /// objective. Empty unless the solve path has already expanded the
     /// contingency set into explicit SCUC flowgates.
@@ -290,6 +293,8 @@ pub(crate) struct DispatchProblemSpec<'a> {
     pub par_setpoints: &'a [ParSetpoint],
     pub offer_schedules: &'a HashMap<usize, OfferSchedule>,
     pub dl_offer_schedules: &'a HashMap<usize, DlOfferSchedule>,
+    /// Current AC interval only, indexed by the original load index.
+    pub ac_load_bounds: &'a [Option<[f64; 2]>],
     pub gen_reserve_offer_schedules: &'a HashMap<usize, ReserveOfferSchedule>,
     pub dl_reserve_offer_schedules: &'a HashMap<usize, ReserveOfferSchedule>,
     pub cc_config_offers: &'a [Vec<OfferSchedule>],
@@ -380,6 +385,7 @@ impl<'a> DispatchProblemSpec<'a> {
             options.energy_window_constraints_hard,
             options.energy_window_violation_per_puh,
             options.allow_branch_switching,
+            &options.cleared_branch_states,
             options.branch_switching_big_m_factor,
             &[],
             &[],
@@ -480,6 +486,7 @@ impl<'a> DispatchProblemSpec<'a> {
             input.energy_window_constraints_hard,
             input.energy_window_violation_per_puh,
             input.allow_branch_switching,
+            &input.cleared_branch_states,
             input.branch_switching_big_m_factor,
             &[],
             &[],
@@ -580,6 +587,7 @@ impl<'a> DispatchProblemSpec<'a> {
         energy_window_constraints_hard: bool,
         energy_window_violation_per_puh: f64,
         allow_branch_switching: bool,
+        cleared_branch_states: &'a [Vec<bool>],
         branch_switching_big_m_factor: f64,
         connectivity_cuts: &'a [crate::scuc::connectivity::IndexedConnectivityCut],
         explicit_contingency_cases: &'a [ExplicitContingencyCase],
@@ -678,7 +686,9 @@ impl<'a> DispatchProblemSpec<'a> {
             energy_window_constraints_hard,
             energy_window_violation_per_puh,
             allow_branch_switching,
+            cleared_branch_states,
             connectivity_cuts,
+            required_branches: &[],
             explicit_contingency_cases,
             explicit_contingency_flowgates,
             contingency_cuts: &[],
@@ -716,6 +726,7 @@ impl<'a> DispatchProblemSpec<'a> {
             par_setpoints,
             offer_schedules,
             dl_offer_schedules,
+            ac_load_bounds: &[],
             gen_reserve_offer_schedules,
             dl_reserve_offer_schedules,
             cc_config_offers,
@@ -799,7 +810,9 @@ impl<'a> DispatchProblemSpec<'a> {
             energy_window_constraints_hard: self.energy_window_constraints_hard,
             energy_window_violation_per_puh: self.energy_window_violation_per_puh,
             allow_branch_switching: self.allow_branch_switching,
+            cleared_branch_states: self.cleared_branch_states,
             connectivity_cuts: self.connectivity_cuts,
+            required_branches: self.required_branches,
             explicit_contingency_cases: self.explicit_contingency_cases,
             explicit_contingency_flowgates: self.explicit_contingency_flowgates,
             contingency_cuts: self.contingency_cuts,
@@ -837,6 +850,7 @@ impl<'a> DispatchProblemSpec<'a> {
             par_setpoints: self.par_setpoints,
             offer_schedules: self.offer_schedules,
             dl_offer_schedules: self.dl_offer_schedules,
+            ac_load_bounds: self.ac_load_bounds,
             gen_reserve_offer_schedules: self.gen_reserve_offer_schedules,
             dl_reserve_offer_schedules: self.dl_reserve_offer_schedules,
             cc_config_offers: self.cc_config_offers,
@@ -947,7 +961,9 @@ impl<'a> DispatchProblemSpec<'a> {
             energy_window_constraints_hard: self.energy_window_constraints_hard,
             energy_window_violation_per_puh: self.energy_window_violation_per_puh,
             allow_branch_switching: self.allow_branch_switching,
+            cleared_branch_states: self.cleared_branch_states,
             connectivity_cuts: self.connectivity_cuts,
+            required_branches: self.required_branches,
             explicit_contingency_cases: self.explicit_contingency_cases,
             explicit_contingency_flowgates: self.explicit_contingency_flowgates,
             contingency_cuts: self.contingency_cuts,
@@ -985,6 +1001,7 @@ impl<'a> DispatchProblemSpec<'a> {
             par_setpoints: self.par_setpoints,
             offer_schedules: self.offer_schedules,
             dl_offer_schedules: self.dl_offer_schedules,
+            ac_load_bounds: self.ac_load_bounds,
             gen_reserve_offer_schedules: self.gen_reserve_offer_schedules,
             dl_reserve_offer_schedules: self.dl_reserve_offer_schedules,
             cc_config_offers: self.cc_config_offers,

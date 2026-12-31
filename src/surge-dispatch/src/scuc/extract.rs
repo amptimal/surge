@@ -2094,12 +2094,12 @@ pub(super) fn assemble_solution(input: SolutionAssemblyInput<'_>) -> RawDispatch
 
     // Attach energy window constraint results to period 0 (they span
     // the full horizon and can't be meaningfully split by period).
-    if !energy_window_constraint_results.is_empty() {
-        if let Some(first_period) = period_output.periods.first_mut() {
-            first_period
-                .constraint_results
-                .extend(energy_window_constraint_results);
-        }
+    if !energy_window_constraint_results.is_empty()
+        && let Some(first_period) = period_output.periods.first_mut()
+    {
+        first_period
+            .constraint_results
+            .extend(energy_window_constraint_results);
     }
 
     let mut cc_config_schedule = Vec::new();
@@ -2177,6 +2177,7 @@ pub(super) fn assemble_solution(input: SolutionAssemblyInput<'_>) -> RawDispatch
             commitment: commitment_kind,
             periods: n_hours,
             security_enabled: false,
+            ac_active_reserves_cleared: false,
             stage: None,
         },
         resources: Vec::new(),

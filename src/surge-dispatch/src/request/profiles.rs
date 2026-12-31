@@ -216,6 +216,10 @@ pub struct GeneratorDispatchBoundsProfile {
 pub struct GeneratorDispatchBoundsProfiles {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<GeneratorDispatchBoundsProfile>,
+    /// Absolute MW ceilings on SCUC scheduled energy by generator ID.
+    /// These do not derate the unit or restrict its reserve offers.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub scuc_injection_limits_mw: std::collections::BTreeMap<String, f64>,
 }
 
 /// Branch derate profile keyed by a stable branch selector.

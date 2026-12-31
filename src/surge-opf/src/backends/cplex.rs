@@ -356,7 +356,9 @@ mod impl_ {
     /// Does not support general NLP; use the Gurobi, COPT or Ipopt backend for that.
     /// Loaded at runtime via libloading — no link-time dependency on libcplex.
     pub struct CplexLpSolver {
-        env: ffi::CPXENVptr,
+        // CPLEX environments are not thread-safe for concurrent parameter
+        // mutation / problem creation; serialize access to the shared env.
+        env: std::sync::Mutex<ffi::CPXENVptr>,
         lib: Arc<CplexLib>,
     }
 
@@ -366,14 +368,19 @@ mod impl_ {
         }
     }
 
-    // SAFETY: CPLEX is thread-safe for distinct (env, lp) pairs.
+    // SAFETY: All access to `CPXENVptr` is serialized through `self.env: Mutex<_>`.
     unsafe impl Send for CplexLpSolver {}
     unsafe impl Sync for CplexLpSolver {}
 
     impl Drop for CplexLpSolver {
         fn drop(&mut self) {
-            unsafe {
-                (self.lib.CPXcloseCPLEX)(&mut self.env as *mut _);
+            if let Ok(mut guard) = self.env.lock() {
+                let env_ptr: &mut ffi::CPXENVptr = &mut guard;
+                if !env_ptr.is_null() {
+                    unsafe {
+                        (self.lib.CPXcloseCPLEX)(env_ptr as *mut _);
+                    }
+                }
             }
         }
     }
@@ -393,7 +400,10 @@ mod impl_ {
                      Only CPLEX 22.x Callable Library (libcplex.so) is supported."
                 ));
             }
-            Ok(Self { env, lib })
+            Ok(Self {
+                env: std::sync::Mutex::new(env),
+                lib,
+            })
         }
     }
 
@@ -403,7 +413,11 @@ mod impl_ {
         }
 
         fn solve(&self, prob: &SparseProblem, opts: &LpOptions) -> Result<LpResult, String> {
-            unsafe { solve_inner(&self.lib, self.env, prob, opts) }
+            let guard = self
+                .env
+                .lock()
+                .map_err(|_| "CPLEX environment mutex poisoned".to_string())?;
+            unsafe { solve_inner(&self.lib, *guard, prob, opts) }
         }
     }
 
@@ -437,9 +451,9 @@ mod impl_ {
                 rhs[i] = lb;
             } else {
                 // Range constraint: lb ≤ Ax ≤ ub
-                // CPLEX range: rhs = ub, rngval = ub - lb (must be ≥ 0)
+                // CPLEX range with rngval ≥ 0 defines: rhs ≤ Ax ≤ rhs + rngval
                 sense[i] = ffi::SENSE_RG;
-                rhs[i] = ub;
+                rhs[i] = lb;
                 rngval[i] = ub - lb;
                 has_range = true;
             }
@@ -500,9 +514,8 @@ mod impl_ {
             CPXsetintparam(env, CPX_PARAM_SCRIND, print);
             CPXsetdblparam(env, CPX_PARAM_EPOPT, opts.tolerance.max(1e-10));
             CPXsetdblparam(env, CPX_PARAM_EPRHS, opts.tolerance.max(1e-10));
-            if let Some(tl) = opts.time_limit_secs {
-                CPXsetdblparam(env, CPX_PARAM_TILIM, tl);
-            }
+            // Always set TILIM explicitly so a prior solve's limit never leaks.
+            CPXsetdblparam(env, CPX_PARAM_TILIM, opts.time_limit_secs.unwrap_or(1e75));
 
             // ── Create problem ────────────────────────────────────────────────────
             let prob_name = CString::new("surge").expect("static string contains no null bytes");
@@ -672,8 +685,9 @@ mod impl_ {
             let (row_dual, col_dual) = if !is_mip && prob.n_row > 0 {
                 let mut pi = vec![0.0f64; prob.n_row];
                 CPXgetpi(env, lp, pi.as_mut_ptr(), 0, nr - 1);
-                // CPLEX Pi is already standard Lagrange convention — store directly.
-                let row_dual: Vec<f64> = pi;
+                // Negate CPLEX Pi to match Surge's row_dual convention
+                // (consistent with Gurobi, COPT, and HiGHS backends).
+                let row_dual: Vec<f64> = pi.into_iter().map(|v| -v).collect();
 
                 let mut dj = vec![0.0f64; prob.n_col];
                 CPXgetdj(env, lp, dj.as_mut_ptr(), 0, nc - 1);

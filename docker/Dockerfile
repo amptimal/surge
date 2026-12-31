@@ -147,6 +147,7 @@ RUN pip install --no-cache-dir \
       'scipy>=1.11' \
       'httpx>=0.27' \
       'zstandard>=0.22' \
+      'openpyxl>=3.1' \
     && rm /tmp/*.whl
 
 # Dashboard code + market specs + benchmark harness live alongside the
@@ -197,7 +198,7 @@ VOLUME ["/data", "/results"]
 EXPOSE 8787
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD curl -sf http://127.0.0.1:8787/api/dashboards || exit 1
+    CMD curl -sf http://127.0.0.1:8787/healthz || exit 1
 
 ENTRYPOINT ["python3.14", "-m", "dashboards.server"]
 CMD ["--host", "0.0.0.0", "--port", "8787"]

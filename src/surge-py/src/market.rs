@@ -165,7 +165,8 @@ impl PyMarketWorkflow {
                 self.inner.stages.len()
             )));
         }
-        self.inner.stages[stage_idx].request = deserialize_request_local(request)?;
+        self.inner.stages[stage_idx].request =
+            crate::dispatch::parse_dispatch_request(request.py(), Some(request))?;
         Ok(())
     }
 
@@ -249,6 +250,7 @@ impl PyMarketWorkflow {
 #[pyfunction]
 #[pyo3(signature = (stage_id, role, network, request, derived_from = None, commitment_from = None))]
 pub fn market_stage(
+    py: Python<'_>,
     stage_id: String,
     role: &str,
     network: &Network,
@@ -256,10 +258,23 @@ pub fn market_stage(
     derived_from: Option<String>,
     commitment_from: Option<String>,
 ) -> PyResult<PyMarketStage> {
-    let model = surge_dispatch::DispatchModel::prepare(&network.inner)
-        .map_err(|err| SurgeError::new_err(format!("DispatchModel::prepare failed: {err}")))?;
-    let parsed_request = deserialize_request_local(request)?;
+    let parsed_request = crate::dispatch::parse_dispatch_request(py, Some(request))?;
     let parsed_role = parse_role(role)?;
+    let net = Arc::clone(&network.inner);
+    let model = py
+        .detach(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                surge_dispatch::DispatchModel::prepare(&net)
+            }))
+            .map_err(|panic| {
+                format!(
+                    "DispatchModel::prepare panicked: {}",
+                    crate::exceptions::extract_panic_msg(panic)
+                )
+            })
+            .and_then(|res| res.map_err(|err| format!("DispatchModel::prepare failed: {err}")))
+        })
+        .map_err(SurgeError::new_err)?;
 
     let mut stage = MarketStage::new(stage_id, parsed_role, model, parsed_request);
     if let Some(s) = derived_from {
@@ -300,16 +315,30 @@ pub fn solve_market_workflow_py<'py>(
         options.nlp_solver = Some(solver as Arc<dyn NlpSolver>);
     }
     let has_options = options.lp_solver.is_some() || options.nlp_solver.is_some();
-    let opts = if has_options { Some(&options) } else { None };
+    let stop_owned = stop_after_stage.map(str::to_owned);
+    let workflow_inner = &workflow.inner;
 
-    let result = if let Some(stop) = stop_after_stage {
-        surge_market::solve_market_workflow_until(&workflow.inner, stop, opts)
-    } else if let Some(opts) = opts {
-        solve_market_workflow_with_options(&workflow.inner, opts)
-    } else {
-        surge_market::solve_market_workflow(&workflow.inner)
-    }
-    .map_err(|err| SurgeError::new_err(format!("solve_market_workflow failed: {err}")))?;
+    let result = py
+        .detach(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let opts = if has_options { Some(&options) } else { None };
+                if let Some(stop) = stop_owned.as_deref() {
+                    surge_market::solve_market_workflow_until(workflow_inner, stop, opts)
+                } else if let Some(opts) = opts {
+                    solve_market_workflow_with_options(workflow_inner, opts)
+                } else {
+                    surge_market::solve_market_workflow(workflow_inner)
+                }
+            }))
+            .map_err(|panic| {
+                format!(
+                    "solve_market_workflow panicked: {}",
+                    crate::exceptions::extract_panic_msg(panic)
+                )
+            })
+            .and_then(|res| res.map_err(|err| format!("solve_market_workflow failed: {err}")))
+        })
+        .map_err(SurgeError::new_err)?;
 
     // Stage failures are returned in result["error"] along with any
     // successful prior stages in result["stages"]. Callers inspect
@@ -339,29 +368,6 @@ fn format_role(role: &DispatchStageRole) -> String {
         DispatchStageRole::AcRedispatch => "ac_redispatch".into(),
         DispatchStageRole::Custom(s) => s.clone(),
     }
-}
-
-/// Local deserialize for DispatchRequest from a Python dict.
-fn deserialize_request_local(
-    request: &Bound<'_, PyAny>,
-) -> PyResult<surge_dispatch::DispatchRequest> {
-    let py = request.py();
-    let json_module = py.import("json")?;
-    let json: String = json_module.call_method1("dumps", (request,))?.extract()?;
-    let mut deserializer = serde_json::Deserializer::from_str(&json);
-    let mut ignored = Vec::new();
-    let parsed: surge_dispatch::DispatchRequest =
-        serde_ignored::deserialize(&mut deserializer, |path| {
-            ignored.push(path.to_string());
-        })
-        .map_err(|err| PyValueError::new_err(format!("invalid dispatch request: {err}")))?;
-    if !ignored.is_empty() {
-        return Err(PyValueError::new_err(format!(
-            "invalid dispatch request: unexpected field(s): {}",
-            ignored.join(", ")
-        )));
-    }
-    Ok(parsed)
 }
 
 #[allow(dead_code)]

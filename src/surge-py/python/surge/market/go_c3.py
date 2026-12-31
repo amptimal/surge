@@ -11,7 +11,7 @@ exposed via pyo3. The end-to-end recipe::
     policy = go_c3.MarketPolicy(
         formulation="dc",
         ac_reconcile_mode="ac_dispatch",
-        lp_solver="gurobi",
+        lp_solver="xepa",
         nlp_solver="ipopt",
     )
     workflow = go_c3.build_workflow(problem, policy)
@@ -31,7 +31,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from surge import _surge as _native
 
@@ -52,7 +52,8 @@ class MarketPolicy:
     Formulation / commitment:
       * ``formulation`` — ``"dc"`` or ``"ac"``. Drives the SCUC stage.
       * ``ac_reconcile_mode`` — ``"ac_dispatch"`` (two-stage SCUC →
-        AC SCED) or ``"none"`` (SCUC-only).
+        AC SCED), ``"dc_dispatch"`` (SCUC → fixed-commitment DC SCED),
+        or ``"none"`` (SCUC-only).
       * ``consumer_mode`` — ``"dispatchable"`` (consumer blocks as
         dispatchable loads) or ``"fixed"`` (consumer baseline fixed).
       * ``commitment_mode`` — ``"optimize"``, ``"fixed_initial"``, or
@@ -63,7 +64,7 @@ class MarketPolicy:
         MIP optimality gap and solver time limit.
 
     Solver selection:
-      * ``lp_solver`` — ``"gurobi"`` or ``"highs"``.
+      * ``lp_solver`` — ``"xepa"`` (built-in default), ``"gurobi"``, ``"copt"``, ``"cplex"``, or ``"highs"``.
       * ``nlp_solver`` — AC OPF backend; ``"ipopt"`` or other.
 
     Logging:
@@ -75,8 +76,9 @@ class MarketPolicy:
     ac_reconcile_mode: str = "ac_dispatch"
     consumer_mode: str = "dispatchable"
     commitment_mode: str = "optimize"
+    scuc_commitment_warm_start: tuple[tuple[str, tuple[bool, ...]], ...] | None = None
     allow_branch_switching: bool = False
-    lp_solver: str = "gurobi"
+    lp_solver: str = "xepa"
     nlp_solver: str = "ipopt"
     commitment_mip_rel_gap: float | None = 1e-3
     commitment_time_limit_secs: float | None = 300.0
@@ -85,8 +87,8 @@ class MarketPolicy:
     # pair with ``time_secs <= t``. The solver terminates once the
     # current incumbent is within the target. Pass ``None`` to fall back
     # to the static ``commitment_mip_rel_gap`` +
-    # ``commitment_time_limit_secs`` combination. Only Gurobi currently
-    # hooks progress callbacks; HiGHS ignores the schedule and falls
+    # ``commitment_time_limit_secs`` combination. The HiGHS backend
+    # hooks this into its MIP progress callback; other backends may fall
     # back to the static safety net.
     #
     # Default: ``None``. The prior front-loaded schedule
@@ -105,8 +107,12 @@ class MarketPolicy:
     ac_relax_committed_pmin_to_zero: bool = False
     sced_ac_opf_tolerance: float | None = None
     sced_ac_opf_max_iterations: int | None = None
+    sced_ac_opf_time_limit_secs: float | None = None
     sced_enforce_regulated_bus_vm_targets: bool = False
     reactive_support_pin_factor: float = 0.0
+    reactive_support_pin_periods: tuple[int, ...] | None = None
+    reactive_support_floor_factor: float = 0.0
+    reactive_support_floor_periods: tuple[int, ...] | None = None
     # LP repricing re-solve for LMP duals. Off by default on GO C3;
     # the scoring pipeline doesn't consume LMPs and it adds ~15-25s
     # per SCUC on 617-bus.
@@ -117,25 +123,39 @@ class MarketPolicy:
     # PF warm-start, and use the bounds-midpoint anchor for ramps.
     # Networks with in-service storage fall back to sequential.
     ac_sced_period_concurrency: int | None = 2
+    ac_sced_time_coupled: bool = False
+    # SW1 recovery candidate. Price and enforce the topology in both stages.
+    parallel_charging_relief: bool = False
+    # Retain the evaluator's reactive mismatch cost for a scored fallback.
+    # The evaluator must still report physical feasibility separately.
+    ac_sced_price_q_imbalance: bool = False
+    # Commit nearby units able to absorb reactive power from line charging.
+    charging_support_hops: int | None = None
     # Pre-seed iter 0 of the SCUC iterative-screening security loop
     # with this many top-ranked (contingency, monitored) cuts per
-    # period. Ranking is topology-only (|LODF| scaled by
-    # emergency-rating ratio). 0 (default) lets the iterative loop
-    # discover all cuts on its own — on 73-bus D1 this trades ~2× wall
-    # time for materially better z and feasibility (12/24 vs 9/24
-    # feas, mean Δ% vs SW1 winner -0.258 vs -0.432). Set to a positive
-    # value to seed the MIP up-front when iteration count, not
-    # solution quality, is the bottleneck.
+    # period. GO C3 maps this to a dispatch-aware proxy screen
+    # (load-pattern + economic-merit DC PF), not case memory. 0
+    # (default) lets the iterative loop discover N-1 cuts on its own;
+    # keep disabled unless proxy preseed has been validated on the
+    # active family because dead upfront rows can outweigh one saved
+    # security round.
     scuc_security_preseed_count_per_period: int = 0
+    # Pre-seed iter 0 with top-ranked N-0 monitored branch cuts per
+    # period. The ranking uses a generic load-pattern DC PF proxy, so it
+    # can catch base-case thermal rows that are physically likely before
+    # the first SCUC solve without using case memory.
+    scuc_security_base_preseed_count_per_period: int = 0
     # Outer-loop cap for the iterative SCUC N-1 security screening
     # (preseed → solve → check violations → add cuts → repeat). `1`
     # runs a single SCUC solve with only the preseeded cuts.
-    scuc_security_max_iterations: int = 5
+    scuc_security_max_iterations: int = 15
     # Cap on newly added flowgate cuts per outer iteration. Only
-    # active when ``scuc_security_max_iterations > 1``. Sized wide
-    # enough to absorb a full violation wave on contingency-dense
-    # scenarios where iter 1 surfaces many binding pairs the
-    # topology-only preseed missed.
+    # active when ``scuc_security_max_iterations > 1``. Bounded by
+    # severity so contingency-dense cases avoid turning one security
+    # wave into an oversized MIP. Adaptive selection uses this larger
+    # cap only while the observed violation set is huge, then falls
+    # back to targeted 1k clean-up waves on smaller 617-bus-style
+    # screens.
     scuc_security_max_cuts_per_iteration: int = 2_500
     # Informational final-pass contingency diagnostic. Disabled by
     # default because large GO C3 networks can produce multi-GB reports.
@@ -199,6 +219,7 @@ class MarketPolicy:
     scuc_loss_treatment: str = "scalar_feedback"
     log_level: str = "info"
     capture_solver_log: bool = False
+    capture_model_diagnostics: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Policy dict in the shape Rust's `parse_policy` expects.
@@ -424,17 +445,31 @@ def build_request(
     return _native.go_c3_build_request(problem.handle, _policy_to_dict(policy))
 
 
-def build_workflow(problem: GoC3Problem, policy: MarketPolicy | dict[str, Any]):
+def build_workflow(
+    problem: GoC3Problem,
+    policy: MarketPolicy | dict[str, Any],
+    *,
+    ac_feedback: Path | Literal["initial"] | None = None,
+):
     """Build the canonical two-stage GO C3 market workflow.
 
     Returns a Rust-native ``NativeMarketWorkflow`` covering DC SCUC →
     AC SCED. The two stages share a prepared :class:`DispatchModel`;
     the executor pins SCED's commitment to SCUC's solved schedule.
-    Pass the returned object to :func:`solve_workflow`.
+    Pass the returned object to :func:`solve_workflow`. Set ``ac_feedback``
+    to a previous AC solution.json from the same scenario to replace DC
+    loss estimates and adjust DC ratings for the measured reactive flows.
+    Use ``"initial"`` to estimate both from the input operating point.
+    The AC stage always solves against the original network.
     """
     policy_dict = _policy_to_dict(policy)
     network, _ = _native.go_c3_build_network(problem.handle, policy_dict)
-    return _native.go_c3_build_workflow(problem.handle, network, policy_dict)
+    kwargs = {}
+    if ac_feedback == "initial":
+        kwargs["initial_ac"] = True
+    elif ac_feedback is not None:
+        kwargs["ac_feedback_json"] = ac_feedback.read_text(encoding="utf-8")
+    return _native.go_c3_build_workflow(problem.handle, network, policy_dict, **kwargs)
 
 
 def solve_workflow(

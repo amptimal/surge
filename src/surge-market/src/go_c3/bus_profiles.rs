@@ -70,7 +70,7 @@ fn fixed_bus_series_pu(
 pub(super) fn aggregate_consumer_bus_profiles(
     problem: &GoC3Problem,
     context: &GoC3Context,
-    _policy: &GoC3Policy,
+    policy: &GoC3Policy,
 ) -> ConsumerAggregation {
     let base_mva = problem.network.general.base_norm_mva;
     let periods = problem.time_series_input.general.time_periods;
@@ -124,7 +124,15 @@ pub(super) fn aggregate_consumer_bus_profiles(
                 break;
             }
             p_bus[i] += p_pu * base_mva;
-            q_bus[i] += p_pu * pf_ratio * base_mva;
+            // Independent-PQ blocks already carry the entire Q envelope.
+            // Only add fixed Q in periods without a dispatchable portion.
+            let has_blocks = matches!(
+                policy.consumer_mode,
+                surge_io::go_c3::GoC3ConsumerMode::Dispatchable
+            ) && ts.p_ub.get(i).is_some_and(|&ub| ub - p_pu > 1e-12);
+            if !has_blocks {
+                q_bus[i] += p_pu * pf_ratio * base_mva;
+            }
         }
         fixed_p_series_pu_by_uid.insert(device.uid.clone(), p_series_pu);
     }

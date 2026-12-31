@@ -71,11 +71,16 @@ impl ConstraintFamily {
         // Strip the hour prefix (e.g. "h3:") if present.
         let body = label.find(':').map(|i| &label[i + 1..]).unwrap_or(label);
 
-        if body.contains("power_balance") {
+        if body.contains("power_balance")
+            || body.contains("sys_balance")
+            || body.contains("pb_agg")
+            || body.starts_with("bus_")
+        {
             Self::PowerBalance
         } else if body.contains("branch_thermal")
             || body.contains("flow_ub")
             || body.contains("flow_lb")
+            || body.starts_with("flow_")
         {
             Self::BranchThermal
         } else if body.contains("flowgate") {
@@ -90,7 +95,11 @@ impl ConstraintFamily {
             Self::CommitmentHeadroom
         } else if body.contains("footroom") {
             Self::CommitmentFootroom
-        } else if body.contains("commit_logic") || body.contains("state_transition") {
+        } else if body.contains("commit_logic")
+            || body.contains("state_transition")
+            || body.contains("cap_logic")
+            || body.contains("unit_intertemporal")
+        {
             Self::CommitmentLogic
         } else if body.contains("min_up") {
             Self::MinUpTime
@@ -98,7 +107,12 @@ impl ConstraintFamily {
             Self::MinDownTime
         } else if body.contains("startup_tier") || body.contains("startup_delta") {
             Self::StartupTier
-        } else if body.contains("reserve_req") || body.contains("reserve_requirement") {
+        } else if body.contains("reserve_req")
+            || body.contains("reserve_requirement")
+            || body.contains("system_slack")
+            || body.contains("zonal_slack")
+            || body.starts_with("reserve:")
+        {
             Self::ReserveRequirement
         } else if body.contains("reserve_coupling") || body.contains("reserve_cap") {
             Self::ReserveCoupling
@@ -114,7 +128,11 @@ impl ConstraintFamily {
             Self::PumpedHydro
         } else if body.contains("cc_") || body.contains("combined_cycle") {
             Self::CombinedCycle
-        } else if body.contains("dl_") || body.contains("dispatchable_load") {
+        } else if body.contains("dl_")
+            || body.contains("dispatchable_load")
+            || body.contains("dr_activation")
+            || body.contains("dr_rebound")
+        {
             Self::DispatchableLoad
         } else if body.contains("frequency") || body.contains("inertia") || body.contains("rocof") {
             Self::FrequencySecurity
@@ -122,9 +140,17 @@ impl ConstraintFamily {
             Self::ForbiddenZone
         } else if body.contains("hvdc_ramp") {
             Self::HvdcRamp
-        } else if body.contains("explicit_ctg") || body.contains("contingency") {
+        } else if body.contains("explicit_ctg")
+            || body.contains("explicit_contingency")
+            || body.contains("contingency")
+            || body.contains("ctg_cut")
+        {
             Self::ExplicitContingency
-        } else if body.contains("commit_policy") || body.contains("commitment_constraint") {
+        } else if body.contains("commit_policy")
+            || body.contains("commitment_policy")
+            || body.contains("commitment_constraint")
+            || body.contains("commitment_cut")
+        {
             Self::CommitmentPolicy
         } else if body.contains("system_policy") || body.contains("max_starts") {
             Self::SystemPolicy

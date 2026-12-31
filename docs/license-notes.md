@@ -1,8 +1,8 @@
 # License Notes
 
 Surge is licensed under the PolyForm Noncommercial License 1.0.0. See
-[LICENSE](LICENSE) for the license text and
-[COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) for commercial licensing.
+[LICENSE](../LICENSE) for the license text and
+[COMMERCIAL-LICENSE.md](../COMMERCIAL-LICENSE.md) for commercial licensing.
 
 This page is a practical summary of third-party software used by this
 repository. It is informational only. If you distribute Surge or build it into
@@ -31,15 +31,23 @@ given build.
 
 ## Third-Party Components Used By Surge
 
+### Xepa
+
+- Role: built-in pure-Rust LP, QP, and MIP solver backend (default for `surge-opf` and dispatch)
+- Upstream project: <https://github.com/amptimal/xepa>
+- Upstream license: PolyForm-Noncommercial-1.0.0 (Amptimal LLC; commercial use requires a separate license from Amptimal)
+
+Xepa is compiled into `surge-opf` by default (`default = ["xepa"]`) and can also be loaded dynamically via `XEPA_LIBRARY`.
+
 ### HiGHS
 
 - Role: LP and MIP solver backend for supported optimization workflows
 - Upstream project: <https://github.com/ERGO-Code/HiGHS>
 - Upstream license: MIT
 
-HiGHS is an optional runtime dependency discovered via `libloading`. It is not
-vendored or compiled from source. Install it as a system package
-(`brew install highs` on macOS, `apt install libhighs-dev` on Debian/Ubuntu).
+HiGHS is an optional runtime dependency discovered via `libloading`. For
+benchmark and release parity, use a local source build and point `HIGHS_LIB_DIR`
+at the directory containing `libhighs`.
 
 ### SuiteSparse / KLU
 
@@ -98,8 +106,8 @@ built and distributed.
   this repository.
 
 For the supported build paths, see
-[docs/support-compatibility.md](docs/support-compatibility.md) and
-[docs/contributing/setup.md](docs/contributing/setup.md).
+[docs/support-compatibility.md](support-compatibility.md) and
+[docs/contributing/setup.md](contributing/setup.md).
 
 ## Questions
 

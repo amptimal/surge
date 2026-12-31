@@ -775,15 +775,15 @@ mod impl_ {
         }
 
         let prefix = gurobi_iis_export_prefix();
-        if let Some(parent) = prefix.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    format!(
-                        "failed to create IIS export directory {}: {err}",
-                        parent.display()
-                    )
-                })?;
-            }
+        if let Some(parent) = prefix.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create IIS export directory {}: {err}",
+                    parent.display()
+                )
+            })?;
         }
         let ilp_path = append_artifact_suffix(&prefix, ".ilp");
         let summary_path = append_artifact_suffix(&prefix, ".summary.txt");
@@ -925,15 +925,15 @@ mod impl_ {
             for base in &base_dirs {
                 if let Ok(entries) = std::fs::read_dir(base) {
                     for entry in entries.flatten() {
-                        if let Some(name) = entry.file_name().to_str() {
-                            if name.starts_with("python3") {
-                                paths.push(
-                                    entry
-                                        .path()
-                                        .join("site-packages/gurobipy/.libs")
-                                        .join(lib_name),
-                                );
-                            }
+                        if let Some(name) = entry.file_name().to_str()
+                            && name.starts_with("python3")
+                        {
+                            paths.push(
+                                entry
+                                    .path()
+                                    .join("site-packages/gurobipy/.libs")
+                                    .join(lib_name),
+                            );
                         }
                     }
                 }
@@ -1308,56 +1308,59 @@ mod impl_ {
     ) -> c_int {
         use ffi::*;
 
-        if where_ != GRB_CB_MIP || usrdata.is_null() {
-            return 0;
-        }
-        let ctx = unsafe { &mut *(usrdata as *mut MipCallbackContext) };
-        let ptrs = ctx.ptrs;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if where_ != GRB_CB_MIP || usrdata.is_null() {
+                return 0;
+            }
+            let ctx = unsafe { &mut *(usrdata as *mut MipCallbackContext) };
+            let ptrs = ctx.ptrs;
 
-        let mut runtime: c_double = 0.0;
-        let mut objbst: c_double = 0.0;
-        let mut objbnd: c_double = 0.0;
-        unsafe {
-            if (ptrs.cbget)(
-                cbdata,
-                where_,
-                GRB_CB_RUNTIME,
-                (&mut runtime as *mut c_double).cast(),
-            ) != 0
-            {
-                return 0;
-            }
-            if (ptrs.cbget)(
-                cbdata,
-                where_,
-                GRB_CB_MIP_OBJBST,
-                (&mut objbst as *mut c_double).cast(),
-            ) != 0
-            {
-                return 0;
-            }
-            if (ptrs.cbget)(
-                cbdata,
-                where_,
-                GRB_CB_MIP_OBJBND,
-                (&mut objbnd as *mut c_double).cast(),
-            ) != 0
-            {
-                return 0;
-            }
-        }
-        // GRB_CB_MIP reports OBJBST as +inf (for minimization) until the
-        // first incumbent is known. Don't record events until then.
-        if !objbst.is_finite() {
-            return 0;
-        }
-        let should_terminate = ctx.monitor.tick(runtime, objbst, objbnd);
-        if should_terminate {
+            let mut runtime: c_double = 0.0;
+            let mut objbst: c_double = 0.0;
+            let mut objbnd: c_double = 0.0;
             unsafe {
-                (ptrs.terminate)(model);
+                if (ptrs.cbget)(
+                    cbdata,
+                    where_,
+                    GRB_CB_RUNTIME,
+                    (&mut runtime as *mut c_double).cast(),
+                ) != 0
+                {
+                    return 0;
+                }
+                if (ptrs.cbget)(
+                    cbdata,
+                    where_,
+                    GRB_CB_MIP_OBJBST,
+                    (&mut objbst as *mut c_double).cast(),
+                ) != 0
+                {
+                    return 0;
+                }
+                if (ptrs.cbget)(
+                    cbdata,
+                    where_,
+                    GRB_CB_MIP_OBJBND,
+                    (&mut objbnd as *mut c_double).cast(),
+                ) != 0
+                {
+                    return 0;
+                }
             }
-        }
-        0
+            // GRB_CB_MIP reports OBJBST as +inf (for minimization) until the
+            // first incumbent is known. Don't record events until then.
+            if !objbst.is_finite() {
+                return 0;
+            }
+            let should_terminate = ctx.monitor.tick(runtime, objbst, objbnd);
+            if should_terminate {
+                unsafe {
+                    (ptrs.terminate)(model);
+                }
+            }
+            0
+        }))
+        .unwrap_or(0)
     }
 
     // ── Core solve ────────────────────────────────────────────────────────────
@@ -1485,26 +1488,26 @@ mod impl_ {
         // `SURGE_GUROBI_THREADS=1 SURGE_GUROBI_SEED=0 SURGE_GUROBI_METHOD=1`
         // is the canonical deterministic configuration for MIP-
         // tightening A/Bs.
-        if let Ok(v) = std::env::var("SURGE_GUROBI_THREADS") {
-            if let Ok(n) = v.parse::<c_int>() {
-                GRBsetintparam(env, cstr(PAR_THREADS), n);
-            }
+        if let Ok(v) = std::env::var("SURGE_GUROBI_THREADS")
+            && let Ok(n) = v.parse::<c_int>()
+        {
+            GRBsetintparam(env, cstr(PAR_THREADS), n);
         }
-        if let Ok(v) = std::env::var("SURGE_GUROBI_SEED") {
-            if let Ok(n) = v.parse::<c_int>() {
-                GRBsetintparam(env, cstr(PAR_SEED), n);
-            }
+        if let Ok(v) = std::env::var("SURGE_GUROBI_SEED")
+            && let Ok(n) = v.parse::<c_int>()
+        {
+            GRBsetintparam(env, cstr(PAR_SEED), n);
         }
-        if let Ok(v) = std::env::var("SURGE_GUROBI_METHOD") {
-            if let Ok(n) = v.parse::<c_int>() {
-                GRBsetintparam(env, cstr(PAR_METHOD), n);
-            }
+        if let Ok(v) = std::env::var("SURGE_GUROBI_METHOD")
+            && let Ok(n) = v.parse::<c_int>()
+        {
+            GRBsetintparam(env, cstr(PAR_METHOD), n);
         }
-        if let Ok(v) = std::env::var("SURGE_GUROBI_PRESOLVE") {
-            if let Ok(n) = v.parse::<c_int>() {
-                const PAR_PRESOLVE: &[u8] = b"Presolve\0";
-                GRBsetintparam(env, cstr(PAR_PRESOLVE), n);
-            }
+        if let Ok(v) = std::env::var("SURGE_GUROBI_PRESOLVE")
+            && let Ok(n) = v.parse::<c_int>()
+        {
+            const PAR_PRESOLVE: &[u8] = b"Presolve\0";
+            GRBsetintparam(env, cstr(PAR_PRESOLVE), n);
         }
 
         // ── Create model ──────────────────────────────────────────────────────
@@ -3375,10 +3378,10 @@ mod impl_ {
                 if let Some(cost) = g.cost.as_ref()
                     && let surge_network::market::CostCurve::Polynomial { ref coeffs, .. } = *cost
                 {
+                    // coeffs = [..., c2, c1, c0] highest-degree first;
+                    // only polynomials of degree >= 2 (len >= 3) have a quadratic term.
                     let c2 = if coeffs.len() >= 3 {
                         coeffs[coeffs.len() - 3]
-                    } else if coeffs.len() == 2 {
-                        coeffs[0]
                     } else {
                         0.0
                     };

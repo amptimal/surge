@@ -69,9 +69,9 @@ class BatteryPolicy:
     #: and AS prices. Simulates RTM myopic clearing.
     period_coupling: str = "coupled"
 
-    #: LP solver backend. HiGHS handles the LP well; ``"default"``
-    #: and ``"gurobi"`` also work.
-    lp_solver: str = "highs"
+    #: LP solver backend. Defaults to built-in ``"xepa"``; ``"default"``,
+    #: ``"highs"``, and ``"gurobi"`` also work.
+    lp_solver: str = "xepa"
 
     #: When ``True``, every cleared MW of an AS award must be backed by
     #: enough SOC headroom to deploy continuously for 100 % of the

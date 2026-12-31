@@ -725,10 +725,10 @@ pub(super) fn solve_problem(
             // Build per-bus load array from network.loads.
             let mut bus_load_mw = vec![0.0_f64; n_bus];
             for load in &network.loads {
-                if load.in_service {
-                    if let Some(&bi) = bus_map.get(&load.bus) {
-                        bus_load_mw[bi] += load.active_power_demand_mw;
-                    }
+                if load.in_service
+                    && let Some(&bi) = bus_map.get(&load.bus)
+                {
+                    bus_load_mw[bi] += load.active_power_demand_mw;
                 }
             }
             let total_load: f64 = bus_load_mw.iter().map(|v| v.max(0.0)).sum();
@@ -778,8 +778,8 @@ pub(super) fn solve_problem(
     let skip_pricing_cleanup = std::env::var("SURGE_SKIP_SCED_PRICING_CLEANUP")
         .map(|value| value != "0")
         .unwrap_or(false);
-    if !skip_pricing_cleanup {
-        if let Some(repriced) = maybe_run_pricing_cleanup(
+    if !skip_pricing_cleanup
+        && let Some(repriced) = maybe_run_pricing_cleanup(
             solver,
             spec,
             network,
@@ -795,10 +795,10 @@ pub(super) fn solve_problem(
             problem.n_fg_rows,
             model_plan.network_plan.iface_rows.len(),
             n_gen,
-        )? {
-            solution.row_dual = repriced.row_dual;
-            solution.col_dual = repriced.col_dual;
-        }
+        )?
+    {
+        solution.row_dual = repriced.row_dual;
+        solution.col_dual = repriced.col_dual;
     }
 
     anchor_balance_duals(

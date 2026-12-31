@@ -34,14 +34,16 @@ COPT_HOME=/opt/copt80 SURGE_PY_REQUIRE_COPT_NLP_SHIM=1 maturin develop --release
 
 - Rust stable toolchain
 - `libsuitesparse-dev` (KLU sparse solver)
-- `libhighs-dev` (HiGHS LP solver for OPF — install via system package manager)
+- Xepa pure-Rust LP/QP/MIP solver is built in by default (no external LP shared library required)
+- Optional external LP/MIP backends: HiGHS (`HIGHS_LIB_DIR`), Gurobi, COPT, or CPLEX
 - `coinor-libipopt-dev` (optional, open-source AC-OPF backend — install via system package manager)
 - COPT 8.x install + license (optional, commercial AC-OPF backend)
 
 > **Note:** `pip install highspy` and `pip install cyipopt` do **not** provide
-> the C shared libraries Surge needs. Both HiGHS and Ipopt must be installed
-> via your system package manager (`brew install highs ipopt` /
-> `apt install libhighs-dev coinor-libipopt-dev`).
+> the C shared libraries Surge needs if you opt into external HiGHS or Ipopt
+> backends. Build HiGHS from source for benchmark parity and install Ipopt via
+> your system package manager, or set `HIGHS_LIB_DIR` / `IPOPT_LIB_DIR` to
+> explicit shared-library directories.
 
 ## Quick Start
 
@@ -238,8 +240,8 @@ scrd = n1.solve_corrective_dispatch()
 | Fast Decoupled | `surge.powerflow.solve_fdpf()` | BX/XB decoupled AC power flow |
 | DC Power Flow | `solve_dc_pf()` | Linear B-theta approximation |
 | HVDC Power Flow | `solve_hvdc()` | Coupled AC/DC HVDC power flow with automatic topology-aware method selection |
-| DC-OPF | `solve_dc_opf()` | Optimal dispatch via LP (HiGHS) |
-| AC-OPF | `solve_ac_opf()` | Optimal dispatch via NLP (auto-detected runtime backend; COPT first, then Ipopt) |
+| DC-OPF | `solve_dc_opf()` | Optimal dispatch via LP/QP (Xepa default) |
+| AC-OPF | `solve_ac_opf()` | Optimal dispatch via NLP (built-in Surge-IPM default; runtime fallback COPT → Ipopt → Gurobi) |
 | SCOPF | `solve_scopf()` | Security-constrained OPF (DC/AC, preventive/corrective) |
 | N-1 Contingency | `analyze_n1_branch()` | Parallel contingency analysis |
 | Contingency Study | `surge.contingency.n1_branch_study()` | Reusable branch N-1 / generator N-1 / N-2 study object family |

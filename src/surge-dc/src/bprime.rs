@@ -168,11 +168,12 @@ pub(crate) fn build_bprime_sparse_for_buses(
             col_ptrs[cur_col] = row_indices.len();
         }
         // Merge duplicate (row, col) entries
-        if let Some(last_row) = row_indices.last() {
-            if *last_row == r && col_ptrs[cur_col] < row_indices.len() {
-                *values.last_mut().unwrap() += v;
-                continue;
-            }
+        if let Some(last_row) = row_indices.last()
+            && *last_row == r
+            && col_ptrs[cur_col] < row_indices.len()
+        {
+            *values.last_mut().unwrap() += v;
+            continue;
         }
         row_indices.push(r);
         values.push(v);

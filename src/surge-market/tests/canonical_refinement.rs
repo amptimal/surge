@@ -138,7 +138,11 @@ fn load_case9_or_skip() -> Option<surge_network::Network> {
         );
         return None;
     }
-    Some(surge_io::matpower::load(&path).expect("load case9.m"))
+    let mut network = surge_io::matpower::load(&path).expect("load case9.m");
+    // Match the synthetic offer and commitment IDs in build_uc_request.
+    network.generators[0].id = "gen_cheap".into();
+    network.generators[1].id = "gen_expensive".into();
+    Some(network)
 }
 
 #[test]

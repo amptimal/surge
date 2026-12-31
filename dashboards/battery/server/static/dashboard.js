@@ -3009,6 +3009,13 @@ function buildSampledScenario() {
 // Run N single-period solves against independently sampled price
 // paths. Sequential to keep the backend simple; we ran the math and
 // at N ≤ 100 with ~100 ms per solve this stays snappy.
+// Tight caps on Monte Carlo so it can't be used as a cheap DoS amplifier
+// against the public dashboard. The UI also enforces a smaller period
+// cap during MC than for single solves — runs are bounded at 10 × 500p
+// regardless of what the regular solve cap allows.
+const MC_MAX_RUNS = 10;
+const MC_MAX_PERIODS = 500;
+
 async function runMonteCarlo() {
   if (state.mcRunning || state.solving) return;
   const preflight = validateScenarioLocal();
@@ -3016,8 +3023,20 @@ async function runMonteCarlo() {
     showSolveError(preflight.map(v => v.message).join(' · '));
     return;
   }
+  // Period guard — MC at the regular cap (5000) would pin a worker for
+  // ~50s. Cap at MC_MAX_PERIODS for cost-bounded behaviour; the user
+  // can still run a single solve at the higher cap.
+  const periods = state.scenario?.time_axis?.periods ?? 0;
+  if (periods > MC_MAX_PERIODS) {
+    showSolveError(
+      `Monte Carlo is limited to ${MC_MAX_PERIODS} periods per run ` +
+      `(this scenario has ${periods}). Lower the horizon or coarsen ` +
+      `the resolution before running MC.`
+    );
+    return;
+  }
   const nInput = parseInt($('inp-mc-n').value, 10);
-  const N = Math.max(2, Math.min(500, isFinite(nInput) ? nInput : 10));
+  const N = Math.max(2, Math.min(MC_MAX_RUNS, isFinite(nInput) ? nInput : MC_MAX_RUNS));
 
   state.mcRunning = true;
   state.mcResults = null;
@@ -3050,7 +3069,12 @@ async function runMonteCarlo() {
       });
       const res = await fetch('api/solve', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          // Marker so the server can apply MC-specific caps. WAF +
+          // CloudFront forward this header to App Runner unchanged.
+          'X-Surge-Mc': '1',
+        },
         body: JSON.stringify(scen),
       });
       const body = await res.json().catch(() => ({ status: 'error' }));
@@ -3732,20 +3756,47 @@ async function init() {
   const tabResetBtn = $('btn-as-reset');
   if (tabResetBtn) tabResetBtn.addEventListener('click', () => { resetActiveTab(); });
 
-  // Sidebar collapse/expand.
+  // Sidebar collapse/expand (desktop) + slide-in drawer (mobile).
   const toggle = $('sidebar-toggle');
   const shell = document.querySelector('.shell');
+  const isMobile = () => window.matchMedia('(max-width: 860px)').matches;
+  const rerenderCharts = () => {
+    if (state.priceChart) state.priceChart.render();
+    if (state.dispatchChart) state.dispatchChart.render();
+    if (state.socChart) state.socChart.render();
+  };
   if (toggle && shell) {
     toggle.addEventListener('click', () => {
+      if (isMobile()) {
+        document.body.classList.remove('drawer-open');
+        return;
+      }
       shell.classList.toggle('sidebar-collapsed');
       // Let the layout settle, then re-render charts so SVG sizes match.
-      setTimeout(() => {
-        if (state.priceChart) state.priceChart.render();
-        if (state.dispatchChart) state.dispatchChart.render();
-        if (state.socChart) state.socChart.render();
-      }, 280);
+      setTimeout(rerenderCharts, 280);
     });
   }
+  const drawerOpenBtn = $('drawer-open-btn');
+  const drawerBackdrop = $('drawer-backdrop');
+  if (drawerOpenBtn) {
+    drawerOpenBtn.addEventListener('click', () => {
+      document.body.classList.add('drawer-open');
+    });
+  }
+  if (drawerBackdrop) {
+    drawerBackdrop.addEventListener('click', () => {
+      document.body.classList.remove('drawer-open');
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && document.body.classList.contains('drawer-open')) {
+      document.body.classList.remove('drawer-open');
+    }
+  });
+  // Re-render charts on viewport changes (orientation, breakpoint cross).
+  window.addEventListener('resize', () => {
+    if (!isMobile()) document.body.classList.remove('drawer-open');
+  });
   // Dismiss the error banner.
   const closeBtn = $('error-banner-close');
   if (closeBtn) closeBtn.addEventListener('click', clearSolveError);

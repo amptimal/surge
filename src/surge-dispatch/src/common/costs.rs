@@ -68,8 +68,17 @@ pub(crate) fn resolve_generator_economics_for_period<'a>(
     if let Some(schedule) = offer_schedules.get(&gi)
         && let Some(Some(offer_curve)) = schedule.periods.get(period)
     {
+        // Scheduled offers replace energy, no-load and startup bids. They
+        // have no shutdown field, so retain the generator's per-stop fee.
+        let shutdown = match generator.cost.as_ref() {
+            Some(
+                CostCurve::Polynomial { shutdown, .. }
+                | CostCurve::PiecewiseLinear { shutdown, .. },
+            ) => *shutdown,
+            None => 0.0,
+        };
         return Some(ResolvedGeneratorEconomics {
-            cost: Cow::Owned(offer_curve_to_cost_curve(offer_curve, gen_pmax)),
+            cost: Cow::Owned(offer_curve_with_shutdown(offer_curve, gen_pmax, shutdown)),
             startup_tiers: Cow::Owned(offer_curve.startup_tiers.clone()),
         });
     }
@@ -288,10 +297,14 @@ pub(crate) fn storage_charge_epi_segments(
 /// clipped. This prevents infeasible epiograph constraints when renewable profiles
 /// derate a generator's pmax below the offer curve's maximum MW.
 pub(crate) fn offer_curve_to_cost_curve(offer: &OfferCurve, pmax: Option<f64>) -> CostCurve {
+    offer_curve_with_shutdown(offer, pmax, 0.0)
+}
+
+fn offer_curve_with_shutdown(offer: &OfferCurve, pmax: Option<f64>, shutdown: f64) -> CostCurve {
     if offer.segments.is_empty() {
         return CostCurve::Polynomial {
             startup: 0.0,
-            shutdown: 0.0,
+            shutdown,
             coeffs: vec![0.0],
         };
     }
@@ -301,7 +314,7 @@ pub(crate) fn offer_curve_to_cost_curve(offer: &OfferCurve, pmax: Option<f64>) -
         let (_, price) = offer.segments[0];
         return CostCurve::Polynomial {
             startup: 0.0,
-            shutdown: 0.0,
+            shutdown,
             coeffs: vec![price, offer.no_load_cost],
         };
     }
@@ -312,7 +325,7 @@ pub(crate) fn offer_curve_to_cost_curve(offer: &OfferCurve, pmax: Option<f64>) -
     if cap <= 0.0 {
         return CostCurve::Polynomial {
             startup: 0.0,
-            shutdown: 0.0,
+            shutdown,
             coeffs: vec![0.0, offer.no_load_cost],
         };
     }
@@ -343,7 +356,7 @@ pub(crate) fn offer_curve_to_cost_curve(offer: &OfferCurve, pmax: Option<f64>) -
 
     CostCurve::PiecewiseLinear {
         startup: 0.0,
-        shutdown: 0.0,
+        shutdown,
         points,
     }
 }
@@ -473,6 +486,64 @@ pub(crate) fn effective_co2_rates(
 mod tests {
     use super::offer_curve_to_cost_curve;
     use surge_network::market::{CostCurve, OfferCurve};
+
+    #[test]
+    fn scheduled_energy_offers_retain_shutdown_fee() {
+        use super::{Generator, HashMap, OfferSchedule, resolve_generator_economics_for_period};
+        let mut generator = Generator::new(1, 0., 1.);
+        let offer = |segments| {
+            Some(OfferCurve {
+                segments,
+                no_load_cost: 12.,
+                startup_tiers: Vec::new(),
+            })
+        };
+        let schedules = HashMap::from([(
+            0,
+            OfferSchedule {
+                periods: vec![
+                    offer(vec![]),
+                    offer(vec![(20., 7.)]),
+                    offer(vec![(20., 7.), (30., 9.)]),
+                    None,
+                ],
+            },
+        )]);
+        for cost in [
+            CostCurve::Polynomial {
+                startup: 3.,
+                shutdown: 100.,
+                coeffs: vec![1., 2.],
+            },
+            CostCurve::PiecewiseLinear {
+                startup: 3.,
+                shutdown: 100.,
+                points: vec![(0., 2.), (20., 22.)],
+            },
+        ] {
+            generator.cost = Some(cost);
+            for (period, cap) in [
+                (0, None),
+                (1, None),
+                (2, Some(0.)),
+                (2, Some(25.)),
+                (3, None),
+            ] {
+                let resolved =
+                    resolve_generator_economics_for_period(0, period, &generator, &schedules, cap)
+                        .unwrap();
+                match resolved.cost.as_ref() {
+                    CostCurve::Polynomial { shutdown, .. }
+                    | CostCurve::PiecewiseLinear { shutdown, .. } => assert_eq!(*shutdown, 100.),
+                }
+                if period == 1 {
+                    assert!(
+                        matches!(resolved.cost.as_ref(), CostCurve::Polynomial { coeffs, .. } if coeffs == &[7.,12.])
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_offer_curve_to_cost_curve_integrates_first_segment() {

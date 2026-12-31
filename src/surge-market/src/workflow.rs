@@ -323,11 +323,22 @@ fn solve_workflow_inner(
         // Commitment handoff: if this stage names a source stage,
         // extract its solved commitment and pin this stage to it.
         let t = Instant::now();
-        if let Some(src_id) = &stage.commitment_source_stage_id {
-            if let Some(src_result) = accumulated.iter().find(|r| r.stage_id == *src_id) {
-                let resources = extract_commitment_schedule(&src_result.solution);
-                request.set_commitment(CommitmentPolicy::Fixed(CommitmentSchedule { resources }));
+        if let Some(src_id) = &stage.commitment_source_stage_id
+            && let Some(src_result) = accumulated.iter().find(|r| r.stage_id == *src_id)
+        {
+            let periods = src_result.solution.periods();
+            if request.formulation() == surge_dispatch::Formulation::Ac
+                && periods
+                    .iter()
+                    .any(|p| !p.cleared_branch_states().is_empty())
+            {
+                request.network_mut().topology_control.cleared_branch_states = periods
+                    .iter()
+                    .map(|p| p.cleared_branch_states().to_vec())
+                    .collect();
             }
+            let resources = extract_commitment_schedule(&src_result.solution);
+            request.set_commitment(CommitmentPolicy::Fixed(CommitmentSchedule { resources }));
         }
         timings.commitment_handoff_secs = t.elapsed().as_secs_f64();
 
@@ -339,39 +350,35 @@ fn solve_workflow_inner(
         // dc_slack + margin) by injecting BranchDerateProfile entries
         // with derate_factor > 1.0 (uprate) before the stage solves.
         let t = Instant::now();
-        if let Some(relax) = &stage.branch_relax_from_dc_slack {
-            if let Some(src_result) = accumulated
+        if let Some(relax) = &stage.branch_relax_from_dc_slack
+            && let Some(src_result) = accumulated
                 .iter()
                 .find(|r| r.stage_id == relax.source_stage_id)
-            {
-                apply_branch_relax_from_dc_slack(
-                    &mut request,
-                    &src_result.solution,
-                    &stage.model,
-                    relax.margin_mva,
-                );
-            }
+        {
+            apply_branch_relax_from_dc_slack(
+                &mut request,
+                &src_result.solution,
+                &stage.model,
+                relax.margin_mva,
+            );
         }
         timings.branch_relax_secs = t.elapsed().as_secs_f64();
 
         // Dispatch pinning handoff: tighten generator P bounds around
         // the solved dispatch of a prior stage.
-        // (When a retry policy is attached, the refinement runtime
-        // re-applies per-attempt band configurations below; we still
-        // apply the default pinning here so the base request's bounds
-        // reflect the stage's canonical pin width.)
-        // When an ac_sced_setup is attached, its
-        // `ProducerDispatchPinning` supersedes this canonical pin; we
-        // still run the canonical pin first so pinning defaults apply
-        // to any generator the setup's subsets don't cover.
+        //
+        // When a retry policy is attached, `RefinementRuntime` re-applies
+        // pinning per attempt against the unpinned physical envelope in
+        // `base_request`, so skip pre-pinning here to avoid permanently
+        // clipping wider retry bands against an earlier narrow pin.
         let t = Instant::now();
-        if let Some(pinning) = &stage.dispatch_pinning {
-            if let Some(src_result) = accumulated
+        if stage.retry_policy.is_none()
+            && let Some(pinning) = &stage.dispatch_pinning
+            && let Some(src_result) = accumulated
                 .iter()
                 .find(|r| r.stage_id == pinning.source_stage_id)
-            {
-                pin_generator_dispatch_bounds(&mut request, &src_result.solution, pinning);
-            }
+        {
+            pin_generator_dispatch_bounds(&mut request, &src_result.solution, pinning);
         }
         timings.dispatch_pinning_secs = t.elapsed().as_secs_f64();
 
@@ -388,19 +395,13 @@ fn solve_workflow_inner(
         // reads the existing bounds as the physical envelope and would
         // otherwise narrow-against-narrowed on subsequent retries).
         let t = Instant::now();
-        if let Some(setup) = &stage.ac_sced_setup {
-            if let Some(src_result) = accumulated
+        if let Some(setup) = &stage.ac_sced_setup
+            && let Some(src_result) = accumulated
                 .iter()
                 .find(|r| r.stage_id == setup.source_stage_id)
-            {
-                let apply_pinning = stage.retry_policy.is_none();
-                crate::apply_ac_sced_setup(
-                    setup,
-                    &src_result.solution,
-                    &mut request,
-                    apply_pinning,
-                );
-            }
+        {
+            let apply_pinning = stage.retry_policy.is_none();
+            crate::apply_ac_sced_setup(setup, &src_result.solution, &mut request, apply_pinning);
         }
         timings.ac_sced_setup_secs = t.elapsed().as_secs_f64();
 
@@ -683,16 +684,34 @@ pub fn extract_commitment_schedule(solution: &DispatchSolution) -> Vec<ResourceC
         return Vec::new();
     }
     let mut by_resource: HashMap<String, Vec<bool>> = HashMap::new();
+    let mut initial_by_resource: HashMap<String, bool> = HashMap::new();
     for (period_idx, period) in periods.iter().enumerate() {
         for r in period.resource_results() {
-            if let ResourcePeriodDetail::Generator(detail) = &r.detail {
-                if let Some(committed) = detail.commitment {
-                    let slot = by_resource
-                        .entry(r.resource_id.clone())
-                        .or_insert_with(|| vec![false; periods.len()]);
-                    if period_idx < slot.len() {
-                        slot[period_idx] = committed;
-                    }
+            let (commitment, startup, shutdown) = match &r.detail {
+                ResourcePeriodDetail::Generator(detail) => {
+                    (detail.commitment, detail.startup, detail.shutdown)
+                }
+                ResourcePeriodDetail::Storage(detail) => {
+                    (detail.commitment, detail.startup, detail.shutdown)
+                }
+                _ => (None, None, None),
+            };
+            if let Some(committed) = commitment {
+                let slot = by_resource
+                    .entry(r.resource_id.clone())
+                    .or_insert_with(|| vec![false; periods.len()]);
+                if period_idx < slot.len() {
+                    slot[period_idx] = committed;
+                }
+                if period_idx == 0 {
+                    let initial = if startup == Some(true) {
+                        false
+                    } else if shutdown == Some(true) {
+                        true
+                    } else {
+                        committed
+                    };
+                    initial_by_resource.insert(r.resource_id.clone(), initial);
                 }
             }
         }
@@ -700,11 +719,202 @@ pub fn extract_commitment_schedule(solution: &DispatchSolution) -> Vec<ResourceC
     let mut out: Vec<ResourceCommitmentSchedule> = by_resource
         .into_iter()
         .map(|(resource_id, periods)| ResourceCommitmentSchedule {
-            initial: periods.first().copied().unwrap_or(false),
+            initial: initial_by_resource
+                .get(&resource_id)
+                .copied()
+                .unwrap_or_else(|| periods.first().copied().unwrap_or(false)),
             periods: Some(periods),
             resource_id,
         })
         .collect();
     out.sort_by(|a, b| a.resource_id.cmp(&b.resource_id));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use surge_dispatch::request::GeneratorDispatchBoundsProfile;
+    use surge_dispatch::{DispatchTimeline, solve_dispatch};
+    use surge_network::Network;
+    use surge_network::market::CostCurve;
+    use surge_network::network::{Branch, Bus, BusType, Generator, Load};
+
+    use super::*;
+    use crate::{FeedbackCtx, FeedbackProvider, RetryPolicy};
+
+    fn two_gen_network() -> Network {
+        let mut net = Network::new("workflow-test-2gen");
+        net.base_mva = 100.0;
+        net.buses.extend([
+            Bus::new(1, BusType::Slack, 230.0),
+            Bus::new(2, BusType::PV, 230.0),
+            Bus::new(3, BusType::PQ, 230.0),
+        ]);
+
+        let mut g1 = Generator::with_id("g1", 1, 80.0, 1.0);
+        g1.pmin = 0.0;
+        g1.pmax = 150.0;
+        g1.cost = Some(CostCurve::Polynomial {
+            startup: 0.0,
+            shutdown: 0.0,
+            coeffs: vec![20.0, 0.0],
+        });
+
+        let mut g2 = Generator::with_id("g2", 2, 0.0, 1.0);
+        g2.pmin = 0.0;
+        g2.pmax = 150.0;
+        g2.cost = Some(CostCurve::Polynomial {
+            startup: 0.0,
+            shutdown: 0.0,
+            coeffs: vec![60.0, 0.0],
+        });
+
+        net.generators.extend([g1, g2]);
+        net.loads.push(Load::new(3, 80.0, 0.0));
+
+        let mut b12 = Branch::new_line(1, 2, 0.0, 0.10, 0.0);
+        b12.rating_a_mva = 200.0;
+        let mut b23 = Branch::new_line(2, 3, 0.0, 0.10, 0.0);
+        b23.rating_a_mva = 200.0;
+        let mut b13 = Branch::new_line(1, 3, 0.0, 0.10, 0.0);
+        b13.rating_a_mva = 200.0;
+        net.branches.extend([b12, b23, b13]);
+        net
+    }
+
+    fn base_dc_request() -> DispatchRequest {
+        let mut req = DispatchRequest::builder()
+            .dc()
+            .period_by_period()
+            .all_committed()
+            .timeline(DispatchTimeline::hourly(1))
+            .add_load_profile(3, vec![80.0])
+            .build();
+        req.profiles_mut().generator_dispatch_bounds.profiles = vec![
+            GeneratorDispatchBoundsProfile {
+                resource_id: "g1".to_string(),
+                p_min_mw: vec![0.0],
+                p_max_mw: vec![150.0],
+                q_min_mvar: None,
+                q_max_mvar: None,
+            },
+            GeneratorDispatchBoundsProfile {
+                resource_id: "g2".to_string(),
+                p_min_mw: vec![0.0],
+                p_max_mw: vec![150.0],
+                q_min_mvar: None,
+                q_max_mvar: None,
+            },
+        ];
+        req
+    }
+
+    #[test]
+    fn pin_generator_dispatch_bounds_skips_anchors_and_respects_floor_and_envelope() {
+        let net = two_gen_network();
+        let model = DispatchModel::prepare(&net).expect("prepare model");
+        let base_req = base_dc_request();
+        let src_sol = solve_dispatch(&model, &base_req).expect("solve stage 1");
+
+        // Stage 1 clears g1 = 80 MW, g2 = 0 MW.
+        // 1. With g2 as an anchor and ±5% band (floor 1 MW): g1 narrows to [76, 84],
+        //    g2 remains at its physical envelope [0, 150].
+        let mut pinned = base_req.clone();
+        let mut cfg = DispatchPinningConfig::new("stage1");
+        cfg.band_fraction = 0.05;
+        cfg.band_floor_mw = 1.0;
+        cfg.band_cap_mw = 1.0e9;
+        cfg.anchor_resource_ids.insert("g2".to_string());
+
+        pin_generator_dispatch_bounds(&mut pinned, &src_sol, &cfg);
+        let bounds = &pinned.profiles().generator_dispatch_bounds.profiles;
+        assert!((bounds[0].p_min_mw[0] - 76.0).abs() < 1e-6);
+        assert!((bounds[0].p_max_mw[0] - 84.0).abs() < 1e-6);
+        assert!((bounds[1].p_min_mw[0] - 0.0).abs() < 1e-6);
+        assert!((bounds[1].p_max_mw[0] - 150.0).abs() < 1e-6);
+
+        // 2. Regression: unpinned config (band_floor_mw = 1e9) must preserve full
+        //    physical bounds even when target == 0.0 (where |target| * band_fraction == 0).
+        let mut unpinned = base_req.clone();
+        let mut wide_cfg = DispatchPinningConfig::new("stage1");
+        wide_cfg.band_fraction = 1.0e9;
+        wide_cfg.band_floor_mw = 1.0e9;
+        wide_cfg.band_cap_mw = 1.0e9;
+        pin_generator_dispatch_bounds(&mut unpinned, &src_sol, &wide_cfg);
+        let wide_bounds = &unpinned.profiles().generator_dispatch_bounds.profiles;
+        assert!((wide_bounds[0].p_min_mw[0] - 0.0).abs() < 1e-6);
+        assert!((wide_bounds[0].p_max_mw[0] - 150.0).abs() < 1e-6);
+        assert!((wide_bounds[1].p_min_mw[0] - 0.0).abs() < 1e-6);
+        assert!((wide_bounds[1].p_max_mw[0] - 150.0).abs() < 1e-6);
+    }
+
+    struct BoundsRecorder {
+        seen: Arc<Mutex<Vec<(String, f64, f64)>>>,
+    }
+
+    impl FeedbackProvider for BoundsRecorder {
+        fn name(&self) -> &str {
+            "bounds_recorder"
+        }
+
+        fn augment(
+            &self,
+            _ctx: &FeedbackCtx,
+            request: &mut DispatchRequest,
+        ) -> Result<(), DispatchError> {
+            let mut guard = self.seen.lock().unwrap();
+            for p in &request.profiles().generator_dispatch_bounds.profiles {
+                guard.push((p.resource_id.clone(), p.p_min_mw[0], p.p_max_mw[0]));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn workflow_with_retry_policy_preserves_unclipped_physical_bounds_for_refinement_runtime() {
+        let net = two_gen_network();
+        let model = DispatchModel::prepare(&net).expect("prepare model");
+        let stage1_req = base_dc_request();
+        let stage2_req = base_dc_request();
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mut policy = RetryPolicy::noop();
+        policy.feedback_providers.push(Arc::new(BoundsRecorder {
+            seen: Arc::clone(&recorded),
+        }));
+
+        let mut pinning = DispatchPinningConfig::new("uc");
+        pinning.band_fraction = 0.05;
+        pinning.band_floor_mw = 1.0;
+
+        let workflow = MarketWorkflow::new(vec![
+            MarketStage::new(
+                "uc",
+                MarketStageRole::UnitCommitment,
+                model.clone(),
+                stage1_req,
+            ),
+            MarketStage::new("ed", MarketStageRole::EconomicDispatch, model, stage2_req)
+                .derived_from("uc")
+                .pin_dispatch_from(pinning)
+                .with_retry_policy(policy),
+        ]);
+
+        let result = solve_market_workflow(&workflow).expect("workflow should execute");
+        assert!(
+            result.is_ok(),
+            "workflow should succeed, got {:?}",
+            result.error
+        );
+        assert_eq!(result.stages.len(), 2);
+
+        // RefinementRuntime must receive the full unclipped [0, 150] physical bounds
+        // in base_request (not pre-clipped to [76, 84] before the retry loop).
+        let seen = recorded.lock().unwrap();
+        assert_eq!(seen.len(), 2, "recorder should inspect both generators");
+        assert_eq!(seen[0], ("g1".to_string(), 0.0, 150.0));
+        assert_eq!(seen[1], ("g2".to_string(), 0.0, 150.0));
+    }
 }

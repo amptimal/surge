@@ -101,13 +101,13 @@ pub(crate) fn to_scopf_pyerr(error: &surge_opf::security::types::ScopfError) -> 
         ScopfError::InsufficientCapacity { .. } | ScopfError::InfeasibleProblem => {
             InfeasibleError::new_err(error.to_string())
         }
-        ScopfError::SubOptimalSolution
-        | ScopfError::UnboundedProblem
-        | ScopfError::UnsupportedCombination { .. }
+        ScopfError::UnsupportedCombination { .. }
         | ScopfError::UnsupportedSecurityConstraint { .. } => {
             UnsupportedFeatureError::new_err(error.to_string())
         }
-        ScopfError::SolverError(_) => SurgeError::new_err(error.to_string()),
+        ScopfError::SubOptimalSolution
+        | ScopfError::UnboundedProblem
+        | ScopfError::SolverError(_) => SurgeError::new_err(error.to_string()),
     }
 }
 

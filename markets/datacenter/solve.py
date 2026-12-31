@@ -146,9 +146,9 @@ def _solve_sequential(
         )
         result = surge.solve_dispatch(network, request, lp_solver=policy.lp_solver)
         results.append(result)
-        soc = (
-            extract_storage_end_soc(result, BESS_RESOURCE_ID, fallback=soc) or soc
-        )
+        end_soc = extract_storage_end_soc(result, BESS_RESOURCE_ID, fallback=soc)
+        if end_soc is not None:
+            soc = end_soc
     return results
 
 

@@ -98,10 +98,27 @@ pub(super) fn build_variable_bounds(input: ScedBoundsInput<'_>) -> ScedBoundsSta
 
         if input.spec.enforce_shutdown_deloading
             && is_committed
+            && !g.is_storage()
+            && input.context.period > 0
+        {
+            let prev_committed = input
+                .spec
+                .period(input.context.period - 1)
+                .fixed_commitment()
+                .and_then(|commitment| commitment.get(j))
+                .copied()
+                .unwrap_or(true);
+            if !prev_committed {
+                ub = ub.max(lb);
+            }
+        }
+
+        if input.spec.enforce_shutdown_deloading
+            && is_committed
             && let Some(next_commit) = input.context.next_period_commitment
             && !next_commit.get(j).copied().unwrap_or(true)
         {
-            let sd_ub = g.shutdown_ramp_mw_per_period(period_hours) / input.base;
+            let sd_ub = g.shutdown_ramp_mw_per_period(period_hours).max(g.pmin) / input.base;
             ub = ub.min(sd_ub);
         }
 

@@ -133,13 +133,13 @@ pub(crate) fn build_hybrid_mtdc_from_network(
     let mut slack_dc_bus = 0usize;
     let mut slack_count = 0u32;
     for conv in &dc_grid.converters {
-        if let Some(vsc) = conv.as_vsc() {
-            if vsc.status && vsc.control_type_dc == 2 {
-                if let Some(&idx) = dc_bus_map.get(&vsc.dc_bus) {
-                    slack_dc_bus = idx;
-                    slack_count += 1;
-                }
-            }
+        if let Some(vsc) = conv.as_vsc()
+            && vsc.status
+            && vsc.control_type_dc == 2
+            && let Some(&idx) = dc_bus_map.get(&vsc.dc_bus)
+        {
+            slack_dc_bus = idx;
+            slack_count += 1;
         }
     }
     if slack_count == 0 {

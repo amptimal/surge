@@ -54,16 +54,19 @@ class GoC3Policy:
     ac_reconcile_mode: str = "ac_dispatch"
     consumer_mode: str = "dispatchable"
     commitment_mode: str = "optimize"
+    scuc_commitment_warm_start: tuple[tuple[str, tuple[bool, ...]], ...] | None = None
     allow_branch_switching: bool = False
     scuc_only: bool = False
 
     # ── solver selection
-    lp_solver: str = "highs"
+    lp_solver: str = "xepa"
     nlp_solver: str = "ipopt"
 
     # ── commitment MIP tuning
     commitment_mip_rel_gap: float | None = DEFAULT_COMMITMENT_MIP_REL_GAP
     commitment_time_limit_secs: float | None = None
+    # Optional root-MIP gap schedule `(time_secs, gap)`. HiGHS honors this
+    # through its MIP progress callback; keep `None` for static-gap runs.
     commitment_mip_gap_schedule: tuple[tuple[float, float], ...] | None = None
     disable_scuc_warm_start: bool = True
 
@@ -80,18 +83,23 @@ class GoC3Policy:
     ac_relax_committed_pmin_to_zero: bool = False
     sced_ac_opf_tolerance: float | None = None
     sced_ac_opf_max_iterations: int | None = None
+    sced_ac_opf_time_limit_secs: float | None = None
     sced_enforce_regulated_bus_vm_targets: bool = False
     reactive_support_pin_factor: float = 0.0
+    reactive_support_pin_periods: tuple[int, ...] | None = None
+    reactive_support_floor_factor: float = 0.0
+    reactive_support_floor_periods: tuple[int, ...] | None = None
 
     # ── security screening
     scuc_security_preseed_count_per_period: int = 0
-    scuc_security_max_iterations: int = 10
-    scuc_security_max_cuts_per_iteration: int = 250_000
+    scuc_security_base_preseed_count_per_period: int = 0
+    scuc_security_max_iterations: int = 15
+    scuc_security_max_cuts_per_iteration: int = 2_500
     scuc_security_cut_strategy: str = "adaptive"
     scuc_security_max_active_cuts: int | None = None
     scuc_security_cut_retire_after_rounds: int | None = None
-    scuc_security_targeted_cut_threshold: int = 50_000
-    scuc_security_targeted_cut_cap: int = 50_000
+    scuc_security_targeted_cut_threshold: int = 100_000
+    scuc_security_targeted_cut_cap: int = 1_000
     # Informational final-pass contingency diagnostic. Disabled by
     # default because large GO C3 networks can produce multi-GB reports.
     scuc_security_near_binding_report: bool = False
@@ -178,8 +186,18 @@ class GoC3Policy:
 
     # ── runtime
     ac_sced_period_concurrency: int | None = 2
+    # Use independent AC intervals to seed one ramp-coupled horizon.
+    ac_sced_time_coupled: bool = False
+    # SW1 recovery candidate. Price and enforce the topology in both stages.
+    parallel_charging_relief: bool = False
+    # Retain the evaluator's reactive mismatch cost for a scored fallback.
+    # The evaluator must still report physical feasibility separately.
+    ac_sced_price_q_imbalance: bool = False
+    # Commit nearby units able to absorb reactive power from line charging.
+    charging_support_hops: int | None = None
     ac_sced_strategy: str = "hybrid_retry"
     run_pricing: bool = False
+    capture_model_diagnostics: bool = False
 
     # ── logging (Python-only — stripped from the Rust-facing dict)
     log_level: str = "info"
@@ -214,9 +232,76 @@ class GoC3Policy:
             d["reactive_support_pin_factor"] = pin_factor
         return d
 
+    def for_recovery(
+        self,
+        *,
+        case_limit_secs: float,
+        max_screening_rounds: int = 3,
+        parallel_charging_relief: bool = False,
+        price_q_imbalance: bool = False,
+        charging_support_hops: int | None = None,
+    ) -> GoC3Policy:
+        """Configure a separate full-workflow attempt after a failed run.
+
+        Allocate at most half the nominal case budget to full-length MIPs,
+        keeping the original gap and per-call limit. This is a planning cap,
+        not a deadline guarantee. Refits, setup and scoring have their own
+        costs. The supervisor must still enforce the overall time limit.
+        Inspect security convergence and physical feasibility independently.
+        """
+        from math import isfinite
+
+        if self.scuc_only or self.ac_reconcile_mode != "ac_dispatch" or not self.ac_sced_time_coupled:
+            raise ValueError("recovery requires full time-coupled AC dispatch")
+        if charging_support_hops is not None and charging_support_hops < 0:
+            raise ValueError("charging support distance cannot be negative")
+        if parallel_charging_relief and not self.allow_branch_switching:
+            raise ValueError("charging relief requires switching")
+        if not isfinite(case_limit_secs) or case_limit_secs <= 0 or max_screening_rounds < 1:
+            raise ValueError("invalid recovery budget")
+        limit = self.commitment_time_limit_secs
+        if limit is None or not isfinite(limit) or limit <= 0:
+            raise ValueError("set a positive finite commitment time limit")
+        budget = max(1, int(case_limit_secs / (2 * limit)))
+        return replace(
+            self,
+            scuc_security_max_iterations=min(
+                self.scuc_security_max_iterations, max_screening_rounds, budget
+            ),
+            parallel_charging_relief=parallel_charging_relief,
+            ac_sced_price_q_imbalance=price_q_imbalance,
+            charging_support_hops=charging_support_hops,
+        )
+
     def with_pin_factor(self, pin_factor: float) -> GoC3Policy:
         """Return a copy with ``reactive_support_pin_factor`` overridden."""
         return replace(self, reactive_support_pin_factor=pin_factor)
+
+    def with_reactive_pin(
+        self,
+        pin_factor: float,
+        pin_periods: tuple[int, ...] | None = None,
+    ) -> GoC3Policy:
+        """Return a copy with reactive support pinning overridden."""
+        return replace(
+            self,
+            reactive_support_pin_factor=pin_factor,
+            reactive_support_pin_periods=pin_periods,
+        )
+
+    def with_reactive_floor(
+        self,
+        floor_factor: float,
+        floor_periods: tuple[int, ...] | None = None,
+    ) -> GoC3Policy:
+        """Return a copy with SCUC-only reactive support floors overridden."""
+        return replace(
+            self,
+            reactive_support_floor_factor=floor_factor,
+            reactive_support_floor_periods=floor_periods,
+            reactive_support_pin_factor=0.0,
+            reactive_support_pin_periods=None,
+        )
 
     def sections(self) -> dict[str, dict[str, Any]]:
         """Return policy knobs grouped by user-facing intent.
@@ -231,7 +316,11 @@ class GoC3Policy:
                 "ac_reconcile_mode": self.ac_reconcile_mode,
                 "consumer_mode": self.consumer_mode,
                 "commitment_mode": self.commitment_mode,
+                "commitment_warm_start_resources": (
+                    len(self.scuc_commitment_warm_start or ())
+                ),
                 "allow_branch_switching": self.allow_branch_switching,
+                "parallel_charging_relief": self.parallel_charging_relief,
                 "scuc_only": self.scuc_only,
             },
             "solvers": {
@@ -246,6 +335,7 @@ class GoC3Policy:
             },
             "security": {
                 "preseed_count_per_period": self.scuc_security_preseed_count_per_period,
+                "base_preseed_count_per_period": self.scuc_security_base_preseed_count_per_period,
                 "max_rounds": self.scuc_security_max_iterations,
                 "max_new_cuts_per_round": self.scuc_security_max_cuts_per_iteration,
                 "cut_strategy": self.scuc_security_cut_strategy,
@@ -262,14 +352,21 @@ class GoC3Policy:
             },
             "ac_sced": {
                 "strategy": self.ac_sced_strategy,
+                "price_q_imbalance": self.ac_sced_price_q_imbalance,
+                "charging_support_hops": self.charging_support_hops,
                 "parallelism": self.ac_sced_period_concurrency,
                 "reactive_support_pin_factor": self.reactive_support_pin_factor,
+                "reactive_support_pin_periods": self.reactive_support_pin_periods,
+                "reactive_support_floor_factor": self.reactive_support_floor_factor,
+                "reactive_support_floor_periods": self.reactive_support_floor_periods,
                 "opf_tolerance": self.sced_ac_opf_tolerance,
                 "opf_max_iterations": self.sced_ac_opf_max_iterations,
+                "opf_time_limit_secs": self.sced_ac_opf_time_limit_secs,
             },
             "reporting": {
                 "log_level": self.log_level,
                 "capture_solver_log": self.capture_solver_log,
+                "capture_model_diagnostics": self.capture_model_diagnostics,
             },
         }
 
@@ -280,9 +377,9 @@ class GoC3Policy:
         if normalized == "fast":
             return cls(
                 commitment_mip_rel_gap=5e-3,
-                scuc_security_max_iterations=5,
-                scuc_security_max_cuts_per_iteration=100_000,
-                scuc_security_targeted_cut_cap=20_000,
+                scuc_security_max_iterations=8,
+                scuc_security_max_cuts_per_iteration=500,
+                scuc_security_targeted_cut_cap=500,
                 scuc_security_cut_retire_after_rounds=2,
                 ac_sced_period_concurrency=4,
             )
@@ -292,19 +389,19 @@ class GoC3Policy:
             return cls(
                 commitment_mip_rel_gap=5e-4,
                 scuc_security_max_iterations=15,
-                scuc_security_max_cuts_per_iteration=250_000,
-                scuc_security_targeted_cut_cap=100_000,
+                scuc_security_max_cuts_per_iteration=2_500,
+                scuc_security_targeted_cut_cap=2_500,
                 ac_sced_period_concurrency=2,
             )
         if normalized == "scale":
             return cls(
                 commitment_mip_rel_gap=1e-2,
                 scuc_security_max_iterations=10,
-                scuc_security_max_cuts_per_iteration=500_000,
-                scuc_security_max_active_cuts=1_500_000,
+                scuc_security_max_cuts_per_iteration=2_500,
+                scuc_security_max_active_cuts=50_000,
                 scuc_security_cut_retire_after_rounds=2,
                 scuc_security_targeted_cut_threshold=100_000,
-                scuc_security_targeted_cut_cap=50_000,
+                scuc_security_targeted_cut_cap=1_000,
                 ac_sced_period_concurrency=4,
             )
         if normalized == "debug":

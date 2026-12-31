@@ -160,9 +160,10 @@ fn main() -> Result<()> {
             cli_value_name(&cli.method)
         );
     }
-    if cli.solver == SolverBackend::Highs && uses_nlp_solver {
+    if matches!(cli.solver, SolverBackend::Xepa | SolverBackend::Highs) && uses_nlp_solver {
         anyhow::bail!(
-            "--solver highs is LP-only. For NLP methods use --solver ipopt, --solver copt, --solver gurobi, or --solver default."
+            "--solver {} is LP/MIP-only. For NLP methods use --solver ipopt, --solver copt, --solver gurobi, or --solver default.",
+            cli_value_name(&cli.solver)
         );
     }
     if cli.solver == SolverBackend::Ipopt && !uses_nlp_solver {
@@ -1171,12 +1172,21 @@ fn main() -> Result<()> {
             let has_hvdc_data = cli.include_hvdc || !network.hvdc.is_empty();
             let include_hvdc = if has_hvdc_data { Some(true) } else { None };
             let discrete_mode = cli.ac_discrete_mode.into_runtime();
+            let time_limit_secs = match cli.time_limit {
+                Some(0.0) => None,
+                Some(secs) => Some(secs),
+                None => surge_opf::AcOpfOptions::default().time_limit_secs,
+            };
             let opf_options = surge_opf::AcOpfOptions {
                 tolerance: cli.tolerance,
                 max_iterations: ac_opf_max_iter,
+                time_limit_secs,
+                print_level: cli.nlp_print_level,
                 exact_hessian: true,
                 include_hvdc,
+                enforce_angle_limits: cli.enforce_angle_limits,
                 enforce_capability_curves: !cli.no_capability_curves,
+                enforce_regulated_bus_vm_targets: !cli.no_regulated_vm_targets,
                 discrete_mode,
                 optimize_svc: cli.optimize_svc,
                 optimize_tcsc: cli.optimize_tcsc,
@@ -1197,12 +1207,11 @@ fn main() -> Result<()> {
                      and total load vs. capacity."
                 })?;
             if sol.has_objective_ledger() && !sol.objective_ledger_is_consistent() {
-                let audit = sol.audit();
+                let mismatches = sol.objective_ledger_mismatches();
                 anyhow::bail!(
-                    "AC-OPF objective ledger audit failed ({} mismatches, residual_terms={}): {:?}",
-                    audit.ledger_mismatches.len(),
-                    audit.has_residual_terms,
-                    audit.ledger_mismatches
+                    "AC-OPF objective ledger audit failed ({} mismatches): {:?}",
+                    mismatches.len(),
+                    mismatches
                 );
             }
 
@@ -1674,7 +1683,7 @@ fn main() -> Result<()> {
                         }
 
                         let mut sorted = result.by_bus.clone();
-                        sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+                        sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
 
                         println!("{:>8}  {:>18}", "Bus", "Max Injection (MW)");
                         println!("{:>8}  {:>18}", "--------", "------------------");

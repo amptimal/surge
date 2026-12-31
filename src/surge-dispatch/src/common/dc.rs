@@ -10,7 +10,7 @@ use surge_network::Network;
 use surge_opf::advanced::IslandRefs;
 use surge_opf::backends::{
     LpAlgorithm, LpOptions, LpPrimalStart, LpResult, LpSolveStatus, LpSolver, MipGapSchedule,
-    SparseProblem,
+    SparseProblem, StructureHints,
 };
 use tracing::info;
 
@@ -256,6 +256,31 @@ pub(crate) fn solve_sparse_problem_with_options(
     primal_start: Option<LpPrimalStart>,
     algorithm: LpAlgorithm,
 ) -> Result<LpResult, ScedError> {
+    solve_sparse_problem_with_hints(
+        solver,
+        problem,
+        tolerance,
+        time_limit_secs,
+        mip_rel_gap,
+        mip_gap_schedule,
+        primal_start,
+        algorithm,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_sparse_problem_with_hints(
+    solver: &dyn LpSolver,
+    problem: &SparseProblem,
+    tolerance: f64,
+    time_limit_secs: Option<f64>,
+    mip_rel_gap: Option<f64>,
+    mip_gap_schedule: Option<MipGapSchedule>,
+    primal_start: Option<LpPrimalStart>,
+    algorithm: LpAlgorithm,
+    structure_hints: Option<StructureHints>,
+) -> Result<LpResult, ScedError> {
     // Reduce the problem by eliminating columns whose bounds pin them
     // to a single value (and dropping rows that become trivially
     // satisfied as a result) before handing it to the backend. This
@@ -329,6 +354,19 @@ pub(crate) fn solve_sparse_problem_with_options(
         other => other,
     });
 
+    let reduced_hints = structure_hints.map(|hints| {
+        let mut temporal = std::collections::BTreeMap::new();
+        for (col, hint) in hints.temporal {
+            if col < problem.n_col
+                && let surge_opf::backends::reduce::ColKind::Kept(k) =
+                    reduction.original_col_kind[col]
+            {
+                temporal.insert(k as usize, hint);
+            }
+        }
+        StructureHints { temporal }
+    });
+
     let lp_opts = LpOptions {
         tolerance,
         time_limit_secs,
@@ -336,6 +374,7 @@ pub(crate) fn solve_sparse_problem_with_options(
         mip_gap_schedule,
         primal_start: reduced_primal_start,
         algorithm,
+        structure_hints: reduced_hints,
         ..Default::default()
     };
     let reduced_result = solver

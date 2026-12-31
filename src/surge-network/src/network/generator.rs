@@ -313,28 +313,28 @@ impl StorageParams {
                 soc_max_mwh: self.soc_max_mwh,
             });
         }
-        if let Some(t) = self.discharge_foldback_soc_mwh {
-            if t <= self.soc_min_mwh || t > self.soc_max_mwh {
-                return Err(StorageValidationError::InvalidDischargeFoldback {
-                    threshold: t,
-                    soc_min: self.soc_min_mwh,
-                    soc_max: self.soc_max_mwh,
-                });
-            }
+        if let Some(t) = self.discharge_foldback_soc_mwh
+            && (t <= self.soc_min_mwh || t > self.soc_max_mwh)
+        {
+            return Err(StorageValidationError::InvalidDischargeFoldback {
+                threshold: t,
+                soc_min: self.soc_min_mwh,
+                soc_max: self.soc_max_mwh,
+            });
         }
-        if let Some(t) = self.charge_foldback_soc_mwh {
-            if t < self.soc_min_mwh || t >= self.soc_max_mwh {
-                return Err(StorageValidationError::InvalidChargeFoldback {
-                    threshold: t,
-                    soc_min: self.soc_min_mwh,
-                    soc_max: self.soc_max_mwh,
-                });
-            }
+        if let Some(t) = self.charge_foldback_soc_mwh
+            && (t < self.soc_min_mwh || t >= self.soc_max_mwh)
+        {
+            return Err(StorageValidationError::InvalidChargeFoldback {
+                threshold: t,
+                soc_min: self.soc_min_mwh,
+                soc_max: self.soc_max_mwh,
+            });
         }
-        if let Some(limit) = self.daily_cycle_limit {
-            if !limit.is_finite() || limit <= 0.0 {
-                return Err(StorageValidationError::InvalidDailyCycleLimit(limit));
-            }
+        if let Some(limit) = self.daily_cycle_limit
+            && (!limit.is_finite() || limit <= 0.0)
+        {
+            return Err(StorageValidationError::InvalidDailyCycleLimit(limit));
         }
         Ok(())
     }

@@ -260,5 +260,5 @@ def test_solves_end_to_end_on_case14() -> None:
         .market_config(MarketConfig.default(net.base_mva))
         .build()
     )
-    result = surge.solve_dispatch(net, req, lp_solver="highs")
+    result = surge.solve_dispatch(net, req)
     assert result.summary.get("total_cost") is not None

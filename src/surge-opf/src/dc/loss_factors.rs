@@ -40,7 +40,7 @@ pub fn compute_dc_loss_sensitivities(
         };
 
         let b_val = br.b_dc();
-        let flow_pu = b_val * (theta[from] - theta[to]);
+        let flow_pu = b_val * (theta[from] - theta[to] - br.phase_shift_rad);
         let coeff = 2.0 * br.r * flow_pu;
         if coeff.abs() < 1e-20 {
             continue;
@@ -91,7 +91,7 @@ pub fn compute_total_dc_losses(
         };
 
         let b_val = br.b_dc();
-        let flow_pu = b_val * (theta[from] - theta[to]);
+        let flow_pu = b_val * (theta[from] - theta[to] - br.phase_shift_rad);
         total += br.r * flow_pu * flow_pu;
     }
 
@@ -117,6 +117,21 @@ mod tests {
         net.branches.push(Branch::new_line(1, 2, 0.02, 0.10, 0.0));
         net.branches.push(Branch::new_line(2, 3, 0.03, 0.12, 0.0));
         net
+    }
+
+    #[test]
+    fn shifted_transformer_with_zero_flow_has_zero_losses() {
+        let mut net = make_3bus_loss_case();
+        net.branches[0].phase_shift_rad = 0.12;
+        let angles = [0.12, 0., 0.];
+        let map = net.bus_index_map();
+        assert!(compute_total_dc_losses(&net, &angles, &map).abs() < 1e-12);
+        let ptdf = compute_ptdf(&net, &PtdfRequest::for_branches(&[0, 1])).unwrap();
+        assert!(
+            compute_dc_loss_sensitivities(&net, &angles, &map, &ptdf)
+                .iter()
+                .all(|v| v.abs() < 1e-12)
+        );
     }
 
     #[test]

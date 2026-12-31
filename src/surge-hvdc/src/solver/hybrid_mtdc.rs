@@ -165,14 +165,10 @@ impl LccConverter {
         }
         // For rectifier: V_dc = K_BRIDGE*V_ac*cos(α) - K_COMM*Xc*I_dc
         //   → cos(α) = (V_dc + K_COMM*Xc*I_dc) / (K_BRIDGE*V_ac)
-        // For inverter: V_dc = K_BRIDGE*V_ac*cos(γ) + K_COMM*Xc*I_dc
-        // (voltage rises due to commutation in inverter mode)
-        // We store γ as the "firing angle" for inverters in this implementation.
-        let cos_angle = if self.is_rectifier() {
-            (v_dc + K_COMM * self.x_commutation_pu * i_dc_abs) / denominator
-        } else {
-            (v_dc - K_COMM * self.x_commutation_pu * i_dc_abs) / denominator
-        };
+        // For inverter:  V_dc = K_BRIDGE*V_ac*cos(γ) - K_COMM*Xc*I_dc
+        //   → cos(γ) = (V_dc + K_COMM*Xc*I_dc) / (K_BRIDGE*V_ac)
+        // (consistent with standard Kundur/Arrillaga HVDC equations and `model::lcc`).
+        let cos_angle = (v_dc + K_COMM * self.x_commutation_pu * i_dc_abs) / denominator;
         let cos_clamped = cos_angle.clamp(-1.0 + 1e-9, 1.0 - 1e-9);
         let angle = cos_clamped.acos();
         let angle_min = self.alpha_min_deg.to_radians();
@@ -183,8 +179,8 @@ impl LccConverter {
     /// Compute extinction angle γ for an inverter (radians).
     ///
     /// γ is the actual turn-off angle after commutation:
-    /// For inverter: V_dc = K_BRIDGE*V_ac*cos(γ) + K_COMM*Xc*I_dc
-    /// → cos(γ) = (V_dc - K_COMM*Xc*I_dc) / (K_BRIDGE*V_ac)
+    /// For inverter: V_dc = K_BRIDGE*V_ac*cos(γ) - K_COMM*Xc*I_dc
+    /// → cos(γ) = (V_dc + K_COMM*Xc*I_dc) / (K_BRIDGE*V_ac)
     ///
     /// A healthy commutation requires γ ≥ γ_min (default 15°).
     pub fn extinction_angle_rad(&self, v_dc: f64, v_ac: f64, i_dc_abs: f64) -> f64 {
@@ -192,7 +188,7 @@ impl LccConverter {
         if denominator < 1e-9 {
             return self.gamma_min_deg.to_radians();
         }
-        let cos_gamma = (v_dc - K_COMM * self.x_commutation_pu * i_dc_abs) / denominator;
+        let cos_gamma = (v_dc + K_COMM * self.x_commutation_pu * i_dc_abs) / denominator;
         let cos_clamped = cos_gamma.clamp(-1.0 + 1e-9, 1.0 - 1e-9);
         cos_clamped.acos().max(self.gamma_min_deg.to_radians())
     }

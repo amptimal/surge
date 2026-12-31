@@ -66,7 +66,9 @@ impl ComplexKluSolver {
         self.update_values(matrix)?;
         match self.klu.refactor(&self.values_buf) {
             Ok(()) => Ok(()),
-            Err(SparseError::KluRefactorFailed) => self.klu.factor(&self.values_buf),
+            Err(SparseError::KluRefactorFailed | SparseError::KluIllConditioned { .. }) => {
+                self.klu.factor(&self.values_buf)
+            }
             Err(error) => Err(error),
         }
     }
@@ -131,7 +133,7 @@ fn build_real_expansion(source: &CscMatrix<Complex64>) -> SparseResult<RealExpan
 
     let mut col_ptrs = vec![0usize; col_ptr_len];
     let mut row_indices = Vec::with_capacity(total_nnz);
-    let mut entries = Vec::with_capacity(total_nnz);
+    let mut entries = Vec::with_capacity(source_nnz);
     let mut values = Vec::with_capacity(total_nnz);
 
     entries.resize(

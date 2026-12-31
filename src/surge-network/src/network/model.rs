@@ -1490,23 +1490,23 @@ impl Network {
                     });
                 }
             }
-            if let Some(rated_kv) = shunt.rated_kv {
-                if !rated_kv.is_finite() {
-                    return Err(NetworkError::InvalidFixedShuntField {
-                        bus: shunt.bus,
-                        field: "rated_kv",
-                        value: rated_kv,
-                    });
-                }
+            if let Some(rated_kv) = shunt.rated_kv
+                && !rated_kv.is_finite()
+            {
+                return Err(NetworkError::InvalidFixedShuntField {
+                    bus: shunt.bus,
+                    field: "rated_kv",
+                    value: rated_kv,
+                });
             }
-            if let Some(rated_mvar) = shunt.rated_mvar {
-                if !rated_mvar.is_finite() {
-                    return Err(NetworkError::InvalidFixedShuntField {
-                        bus: shunt.bus,
-                        field: "rated_mvar",
-                        value: rated_mvar,
-                    });
-                }
+            if let Some(rated_mvar) = shunt.rated_mvar
+                && !rated_mvar.is_finite()
+            {
+                return Err(NetworkError::InvalidFixedShuntField {
+                    bus: shunt.bus,
+                    field: "rated_mvar",
+                    value: rated_mvar,
+                });
             }
         }
 
@@ -1563,23 +1563,23 @@ impl Network {
             if g.qmin > g.qmax {
                 return Err(NetworkError::InvalidGeneratorReactiveLimits { bus: g.bus });
             }
-            if let Some(apf) = g.agc_participation_factor {
-                if !apf.is_finite() || apf < 0.0 {
-                    return Err(NetworkError::InvalidGeneratorField {
-                        bus: g.bus,
-                        field: "agc_participation_factor",
-                        value: apf,
-                    });
-                }
+            if let Some(apf) = g.agc_participation_factor
+                && (!apf.is_finite() || apf < 0.0)
+            {
+                return Err(NetworkError::InvalidGeneratorField {
+                    bus: g.bus,
+                    field: "agc_participation_factor",
+                    value: apf,
+                });
             }
-            if let Some(forced_outage_rate) = g.forced_outage_rate {
-                if !forced_outage_rate.is_finite() || !(0.0..=1.0).contains(&forced_outage_rate) {
-                    return Err(NetworkError::InvalidGeneratorField {
-                        bus: g.bus,
-                        field: "forced_outage_rate",
-                        value: forced_outage_rate,
-                    });
-                }
+            if let Some(forced_outage_rate) = g.forced_outage_rate
+                && (!forced_outage_rate.is_finite() || !(0.0..=1.0).contains(&forced_outage_rate))
+            {
+                return Err(NetworkError::InvalidGeneratorField {
+                    bus: g.bus,
+                    field: "forced_outage_rate",
+                    value: forced_outage_rate,
+                });
             }
         }
 
@@ -1625,35 +1625,35 @@ impl Network {
                     });
                 }
             }
-            if let (Some(min), Some(max)) = (branch.angle_diff_min_rad, branch.angle_diff_max_rad) {
-                if !is_valid_lower_bound(min) || !is_valid_upper_bound(max) || min > max {
-                    return Err(NetworkError::InvalidBranchAngleBounds {
-                        from_bus: branch.from_bus,
-                        to_bus: branch.to_bus,
-                        min_rad: branch.angle_diff_min_rad,
-                        max_rad: branch.angle_diff_max_rad,
-                    });
-                }
+            if let (Some(min), Some(max)) = (branch.angle_diff_min_rad, branch.angle_diff_max_rad)
+                && (!is_valid_lower_bound(min) || !is_valid_upper_bound(max) || min > max)
+            {
+                return Err(NetworkError::InvalidBranchAngleBounds {
+                    from_bus: branch.from_bus,
+                    to_bus: branch.to_bus,
+                    min_rad: branch.angle_diff_min_rad,
+                    max_rad: branch.angle_diff_max_rad,
+                });
             }
-            if let Some(min) = branch.angle_diff_min_rad {
-                if !is_valid_lower_bound(min) {
-                    return Err(NetworkError::InvalidBranchField {
-                        from_bus: branch.from_bus,
-                        to_bus: branch.to_bus,
-                        field: "angle_diff_min_rad",
-                        value: min,
-                    });
-                }
+            if let Some(min) = branch.angle_diff_min_rad
+                && !is_valid_lower_bound(min)
+            {
+                return Err(NetworkError::InvalidBranchField {
+                    from_bus: branch.from_bus,
+                    to_bus: branch.to_bus,
+                    field: "angle_diff_min_rad",
+                    value: min,
+                });
             }
-            if let Some(max) = branch.angle_diff_max_rad {
-                if !is_valid_upper_bound(max) {
-                    return Err(NetworkError::InvalidBranchField {
-                        from_bus: branch.from_bus,
-                        to_bus: branch.to_bus,
-                        field: "angle_diff_max_rad",
-                        value: max,
-                    });
-                }
+            if let Some(max) = branch.angle_diff_max_rad
+                && !is_valid_upper_bound(max)
+            {
+                return Err(NetworkError::InvalidBranchField {
+                    from_bus: branch.from_bus,
+                    to_bus: branch.to_bus,
+                    field: "angle_diff_max_rad",
+                    value: max,
+                });
             }
         }
 
@@ -1744,14 +1744,14 @@ impl Network {
             if g.pmin > g.pmax {
                 return Err(NetworkError::InvalidGeneratorLimits { bus: g.bus });
             }
-            if let Some(apf) = g.agc_participation_factor {
-                if !apf.is_finite() || apf < 0.0 {
-                    return Err(NetworkError::InvalidGeneratorField {
-                        bus: g.bus,
-                        field: "agc_participation_factor",
-                        value: apf,
-                    });
-                }
+            if let Some(apf) = g.agc_participation_factor
+                && (!apf.is_finite() || apf < 0.0)
+            {
+                return Err(NetworkError::InvalidGeneratorField {
+                    bus: g.bus,
+                    field: "agc_participation_factor",
+                    value: apf,
+                });
             }
         }
 
@@ -2351,12 +2351,12 @@ impl Network {
         let bus_map = self.bus_index_map();
         let mut by_bus = vec![0.0f64; self.n_buses()];
         for g in self.generators.iter().filter(|g| g.in_service) {
-            if let Some(apf) = g.agc_participation_factor {
-                if apf > 0.0 && apf.is_finite() {
-                    if let Some(&idx) = bus_map.get(&g.bus) {
-                        by_bus[idx] += apf;
-                    }
-                }
+            if let Some(apf) = g.agc_participation_factor
+                && apf > 0.0
+                && apf.is_finite()
+                && let Some(&idx) = bus_map.get(&g.bus)
+            {
+                by_bus[idx] += apf;
             }
         }
         by_bus
@@ -2382,17 +2382,17 @@ impl Network {
     pub fn bus_load_p_mw_with_map(&self, bus_map: &HashMap<u32, usize>) -> Vec<f64> {
         let mut demand = vec![0.0; self.buses.len()];
         for load in &self.loads {
-            if load.in_service {
-                if let Some(&idx) = bus_map.get(&load.bus) {
-                    demand[idx] += load.active_power_demand_mw;
-                }
+            if load.in_service
+                && let Some(&idx) = bus_map.get(&load.bus)
+            {
+                demand[idx] += load.active_power_demand_mw;
             }
         }
         for injection in &self.power_injections {
-            if injection.in_service {
-                if let Some(&idx) = bus_map.get(&injection.bus) {
-                    demand[idx] -= injection.active_power_injection_mw;
-                }
+            if injection.in_service
+                && let Some(&idx) = bus_map.get(&injection.bus)
+            {
+                demand[idx] -= injection.active_power_injection_mw;
             }
         }
         demand
@@ -2402,17 +2402,17 @@ impl Network {
     pub fn bus_load_q_mvar_with_map(&self, bus_map: &HashMap<u32, usize>) -> Vec<f64> {
         let mut demand = vec![0.0; self.buses.len()];
         for load in &self.loads {
-            if load.in_service {
-                if let Some(&idx) = bus_map.get(&load.bus) {
-                    demand[idx] += load.reactive_power_demand_mvar;
-                }
+            if load.in_service
+                && let Some(&idx) = bus_map.get(&load.bus)
+            {
+                demand[idx] += load.reactive_power_demand_mvar;
             }
         }
         for injection in &self.power_injections {
-            if injection.in_service {
-                if let Some(&idx) = bus_map.get(&injection.bus) {
-                    demand[idx] -= injection.reactive_power_injection_mvar;
-                }
+            if injection.in_service
+                && let Some(&idx) = bus_map.get(&injection.bus)
+            {
+                demand[idx] -= injection.reactive_power_injection_mvar;
             }
         }
         demand
@@ -2547,12 +2547,11 @@ impl Network {
     ) {
         let bus_area: Vec<u32> = self.buses.iter().map(|b| b.area).collect();
         for load in &mut self.loads {
-            if let Some(a) = area {
-                if let Some(&idx) = bus_map.get(&load.bus) {
-                    if bus_area.get(idx).copied() != Some(a) {
-                        continue;
-                    }
-                }
+            if let Some(a) = area
+                && let Some(&idx) = bus_map.get(&load.bus)
+                && bus_area.get(idx).copied() != Some(a)
+            {
+                continue;
             }
             load.active_power_demand_mw *= factor;
             load.reactive_power_demand_mvar *= factor;
@@ -2580,12 +2579,11 @@ impl Network {
             if !g.in_service {
                 continue;
             }
-            if let Some(a) = area {
-                if let Some(&idx) = bus_map.get(&g.bus) {
-                    if bus_area.get(idx).copied() != Some(a) {
-                        continue;
-                    }
-                }
+            if let Some(a) = area
+                && let Some(&idx) = bus_map.get(&g.bus)
+                && bus_area.get(idx).copied() != Some(a)
+            {
+                continue;
             }
             g.p = (g.p * factor).clamp(g.pmin, g.pmax);
         }

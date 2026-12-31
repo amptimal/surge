@@ -241,6 +241,7 @@ impl AcOpfMapping {
         enable_q_bus_balance_slacks: bool,
         enable_voltage_slacks: bool,
         enable_thermal_limit_slacks: bool,
+        shared_thermal_slack: bool,
         enable_angle_slacks: bool,
         enforce_flowgates: bool,
         enforce_capability_curves: bool,
@@ -263,10 +264,11 @@ impl AcOpfMapping {
         let mut tap_ctrl_branches: Vec<(usize, f64, f64)> = Vec::new();
         if optimize_taps {
             for (br_idx, br) in network.branches.iter().enumerate() {
-                if let Some(ctrl) = &br.opf_control {
-                    if br.in_service && ctrl.tap_mode == TapMode::Continuous {
-                        tap_ctrl_branches.push((br_idx, ctrl.tap_min, ctrl.tap_max));
-                    }
+                if let Some(ctrl) = &br.opf_control
+                    && br.in_service
+                    && ctrl.tap_mode == TapMode::Continuous
+                {
+                    tap_ctrl_branches.push((br_idx, ctrl.tap_min, ctrl.tap_max));
                 }
             }
         }
@@ -276,12 +278,13 @@ impl AcOpfMapping {
         let mut ps_ctrl_branches: Vec<(usize, f64, f64)> = Vec::new();
         if optimize_phase_shifters {
             for (br_idx, br) in network.branches.iter().enumerate() {
-                if let Some(ctrl) = &br.opf_control {
-                    if br.in_service && ctrl.phase_mode == PhaseMode::Continuous {
-                        let lo_rad = ctrl.phase_min_rad;
-                        let hi_rad = ctrl.phase_max_rad;
-                        ps_ctrl_branches.push((br_idx, lo_rad, hi_rad));
-                    }
+                if let Some(ctrl) = &br.opf_control
+                    && br.in_service
+                    && ctrl.phase_mode == PhaseMode::Continuous
+                {
+                    let lo_rad = ctrl.phase_min_rad;
+                    let hi_rad = ctrl.phase_max_rad;
+                    ps_ctrl_branches.push((br_idx, lo_rad, hi_rad));
                 }
             }
         }
@@ -484,7 +487,14 @@ impl AcOpfMapping {
             0
         };
         let thermal_slack_from_offset = vm_slack_low_offset + n_vm_slack;
-        let thermal_slack_to_offset = thermal_slack_from_offset + n_branch_thermal_slack;
+        // A joint dispatch prices the larger overload once. Refer both
+        // terminal inequalities to one epigraph variable per branch.
+        let thermal_slack_to_offset = thermal_slack_from_offset
+            + if shared_thermal_slack {
+                0
+            } else {
+                n_branch_thermal_slack
+            };
         let zone_q_reserve_up_shortfall_offset = thermal_slack_to_offset + n_branch_thermal_slack;
         let zone_q_reserve_down_shortfall_offset =
             zone_q_reserve_up_shortfall_offset + n_zone_q_reserve_up_shortfall;
@@ -976,6 +986,12 @@ impl AcOpfMapping {
     #[inline]
     pub(crate) fn vm_slack_low_var(&self, bus: usize) -> usize {
         self.vm_slack_low_offset + bus
+    }
+
+    #[inline]
+    pub(crate) fn shared_thermal_slack(&self) -> bool {
+        self.has_thermal_limit_slacks()
+            && self.thermal_slack_from_offset == self.thermal_slack_to_offset
     }
 
     #[inline]

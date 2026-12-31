@@ -75,9 +75,6 @@ pub(crate) fn compute_ac_atc_with_options(
         "computing AC-aware ATC"
     );
 
-    use surge_ac::FdpfFactors;
-    use surge_ac::matrix::ybus::build_ybus;
-
     let bus_map = network.bus_index_map();
     let n = network.n_buses();
     let base_mva = network.base_mva;
@@ -116,41 +113,43 @@ pub(crate) fn compute_ac_atc_with_options(
     let vm0 = &base_sol.voltage_magnitude_pu;
 
     let delta_p_pu = 0.01_f64;
-    let p_spec_base = network.bus_p_injection_pu();
-    let q_spec_base = network.bus_q_injection_pu();
-    let mut p_spec_perturbed = p_spec_base.clone();
-
+    let delta_p_mw = delta_p_pu * base_mva;
     let n_src = source_buses.len() as f64;
     let n_snk = sink_buses.len() as f64;
 
+    // Solve the perturbed operating point with the same full AC power-flow
+    // kernel and options as `base_sol` so Q-limit PV→PQ switches, discrete
+    // controls, and ZIP loads remain consistent between base and perturbed
+    // states (avoiding NR-vs-FDPF baseline drift and zeroed sensitivities at
+    // Q-limited PV buses).
+    let mut perturbed_net = network.clone();
+    for (i, bus) in perturbed_net.buses.iter_mut().enumerate() {
+        bus.voltage_magnitude_pu = vm0[i];
+        bus.voltage_angle_rad = base_sol.voltage_angle_rad[i];
+    }
     for &bus in source_buses {
-        let idx = bus_map[&bus];
-        p_spec_perturbed[idx] += delta_p_pu / n_src;
+        // Negative load = +ΔP active injection at source bus.
+        perturbed_net.loads.push(surge_network::network::Load::new(
+            bus,
+            -delta_p_mw / n_src,
+            0.0,
+        ));
     }
     for &bus in sink_buses {
-        let idx = bus_map[&bus];
-        p_spec_perturbed[idx] -= delta_p_pu / n_snk;
+        // Positive load = -ΔP active withdrawal at sink bus.
+        perturbed_net.loads.push(surge_network::network::Load::new(
+            bus,
+            delta_p_mw / n_snk,
+            0.0,
+        ));
     }
-
-    let ybus = build_ybus(network);
-    let mut fdpf = FdpfFactors::new(network)
-        .map_err(|_| TransferError::AcPowerFlow("FDPF matrix factorization failed".to_string()))?;
-
-    let vm_init = vm0.clone();
-    let va_init = base_sol.voltage_angle_rad.clone();
 
     let vm_perturbed = perturbed_voltage_magnitudes_or_error(
         &request.path.name,
-        fdpf.solve_from_ybus(
-            &ybus,
-            &p_spec_perturbed,
-            &q_spec_base,
-            &vm_init,
-            &va_init,
-            1e-6,
-            50,
-        )
-        .map(|r| r.vm),
+        solve_ac_pf_kernel(&perturbed_net, acpf_opts)
+            .ok()
+            .filter(|sol| sol.status == surge_solution::SolveStatus::Converged)
+            .map(|sol| sol.voltage_magnitude_pu),
     )?;
 
     let dv_dp: Vec<f64> = (0..n)
@@ -162,6 +161,13 @@ pub(crate) fn compute_ac_atc_with_options(
 
     for i in 0..n {
         let v0 = vm0[i];
+        if v0 < v_min_pu || v0 > v_max_pu {
+            // Base operating point already violates [v_min_pu, v_max_pu]: zero
+            // additional transfer headroom regardless of sensitivity sign.
+            voltage_limit_pu = 0.0;
+            limiting_bus = Some(i);
+            break;
+        }
         let sens = dv_dp[i];
 
         if sens.abs() < 1e-12 {
@@ -486,5 +492,17 @@ mod tests {
             err.to_string().contains("cannot be both source and sink"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_compute_ac_atc_base_voltage_violation_yields_zero_headroom() {
+        let net = load_case14();
+        // Bus 1 in case14 sits at 1.06 pu in base case -> already exceeds 1.05 pu.
+        let result = compute_ac_atc(&net, &ac_request(vec![1], vec![14], 0.95, 1.05))
+            .expect("AC-aware ATC should succeed");
+        assert_eq!(result.voltage_limit_mw, 0.0);
+        assert_eq!(result.atc_mw, 0.0);
+        assert_eq!(result.limiting_constraint, AcAtcLimitingConstraint::Voltage);
+        assert!(result.limiting_bus.is_some());
     }
 }

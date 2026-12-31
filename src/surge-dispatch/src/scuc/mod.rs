@@ -23,6 +23,7 @@ pub(super) mod security;
 pub(crate) mod snapshot;
 pub(super) mod solve;
 pub(super) mod types;
+mod unit_path;
 
 pub(crate) use solve::solve_scuc_with_problem_spec;
 

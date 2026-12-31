@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -95,16 +96,18 @@ def _goc3_bus_name_to_number(bus_uid: str) -> int | None:
     return (int(m.group(1)) + 1) if m else None
 
 
+_DECOMPRESS_LOCK = threading.Lock()
+
+
 def _decompress_goc3_problem(zst_path: Path) -> Path | None:
     """Decompress a ``.goc3-problem.json.zst`` to a stable cache path.
 
     The Rust :func:`surge_io.go_c3.load_problem` only consumes plain
     JSON; the dashboard ships ``.zst``-compressed problem files to
     keep the repo small. Cache the decompressed copy under
-    ``target/dashboards/rto/goc3-problems/`` and reuse it across
-    solves so we don't pay the (~50 ms) decompress on every solve.
-    Returns ``None`` if zstandard isn't installed or the source file
-    is missing.
+    ``SURGE_RTO_CACHE_DIR`` (or ``<repo>/target/dashboards/rto/goc3-problems/``,
+    falling back to the system temp directory if unwritable) and write
+    atomically under a lock so concurrent requests never observe partial files.
     """
     if not zst_path.is_file():
         return None
@@ -112,15 +115,39 @@ def _decompress_goc3_problem(zst_path: Path) -> Path | None:
         import zstandard as zstd  # type: ignore
     except ImportError:
         return None
-    cache_dir = Path("target/dashboards/rto/goc3-problems")
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    import os as _os
+    import tempfile as _tempfile
+
+    env_dir = _os.environ.get("SURGE_RTO_CACHE_DIR")
+    if env_dir:
+        cache_dir = Path(env_dir) / "goc3-problems"
+    else:
+        repo_target = Path(__file__).resolve().parents[2] / "target" / "dashboards" / "rto" / "goc3-problems"
+        cache_dir = repo_target
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        cache_dir = Path(_tempfile.gettempdir()) / "surge-rto-goc3-problems"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
     out = cache_dir / zst_path.name.removesuffix(".zst")
-    if out.is_file() and out.stat().st_mtime >= zst_path.stat().st_mtime:
+    with _DECOMPRESS_LOCK:
+        if out.is_file() and out.stat().st_mtime >= zst_path.stat().st_mtime:
+            return out
+        with open(zst_path, "rb") as fh:
+            raw = zstd.ZstdDecompressor().stream_reader(fh).read()
+        fd, tmp_name = _tempfile.mkstemp(dir=cache_dir, prefix=out.name + ".", suffix=".tmp")
+        try:
+            with _os.fdopen(fd, "wb") as tfh:
+                tfh.write(raw)
+            _os.replace(tmp_name, out)
+        except Exception:
+            try:
+                _os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         return out
-    with open(zst_path, "rb") as fh:
-        raw = zstd.ZstdDecompressor().stream_reader(fh).read()
-    out.write_bytes(raw)
-    return out
 
 
 def _load_goc3_context(
@@ -713,11 +740,20 @@ def build_scaffold(case_id: str | None = None, *, network: Any | None = None,
             # don't care about full LMP coverage.
             "solve_mode": "scuc_ac_sced",
             "commitment_mode": "optimize",  # "optimize" | "all_committed"
-            "lp_solver": "highs",
+            "lp_solver": "xepa",
             "nlp_solver": "ipopt",  # only consulted for scuc_ac_sced
-            "mip_gap": 0.001,
+            "mip_gap": 0.01,
             "time_limit_secs": None,
-            "run_pricing": True,
+            # ``run_pricing`` controls the SCUC repricing LP that
+            # surfaces per-bus duals as LMPs. AC SCED already produces
+            # full per-bus LMPs from the NLP duals on its own, so under
+            # the default ``"scuc_ac_sced"`` workflow the repricing pass
+            # is pure overhead — a second 16M-nonzero LP solve worth
+            # ~50-150s on 617-bus. Default off in two-stage mode; the
+            # SCUC-only path needs it ON to produce any LMPs at all,
+            # so flip it on when the user switches solve_mode to
+            # ``"scuc"`` (or via the UI toggle).
+            "run_pricing": False,
             "voll_per_mwh": 9000.0,
             "thermal_overload_per_mwh": 5000.0,
             "reserve_shortfall_per_mwh": 1000.0,
@@ -734,14 +770,18 @@ def build_scaffold(case_id: str | None = None, *, network: Any | None = None,
             "loss_rate": 0.02,
             "loss_max_iterations": 0,
             # SCUC iterative N-1 security screening. goc3 cases ship
-            # the canonical preseed=250 / max_iterations=10 /
-            # max_cuts_per_iteration=2500 from GoC3Policy. IEEE cases
-            # leave it off — their flowgate sets are too small to
-            # justify outer-loop screening.
+            # the canonical ``markets.go_c3.GoC3Policy`` defaults:
+            # max_iterations=10, max_cuts_per_iteration=250_000,
+            # preseed=0. The 250k cut cap is critical on 617-bus and
+            # 2000-bus cases — the surge-level MarketPolicy default of
+            # 2_500 starves the loop and forces 5 outer iterations to
+            # converge what 1-2 iters land at the canonical budget.
+            # IEEE cases leave it off — their flowgate sets are too
+            # small to justify outer-loop screening.
             "security_enabled": "goc3_problem_path" in source,
             "security_max_iterations": 10,
-            "security_max_cuts_per_iteration": 2500,
-            "security_preseed_count_per_period": 250,
+            "security_max_cuts_per_iteration": 250_000,
+            "security_preseed_count_per_period": 0,
             # AC SCED tuning — only consulted when the workflow
             # routes through the go_c3 native pipeline (i.e. the
             # case ships a goc3 problem archive).
@@ -953,19 +993,25 @@ def _policy_from_scenario(scenario: dict[str, Any]) -> RtoPolicy:
     p = scenario.get("policy") or {}
     return RtoPolicy(
         solve_mode=str(p.get("solve_mode") or "scuc_ac_sced"),
-        lp_solver=str(p.get("lp_solver") or "highs"),
+        lp_solver=str(p.get("lp_solver") or "xepa"),
         nlp_solver=str(p.get("nlp_solver") or "ipopt"),
-        mip_gap=float(p.get("mip_gap") or 1e-3),
+        mip_gap=float(p.get("mip_gap") or 1e-2),
         time_limit_secs=(float(p["time_limit_secs"]) if p.get("time_limit_secs") else None),
         commitment_mode=str(p.get("commitment_mode") or "optimize"),
-        run_pricing=bool(p.get("run_pricing", True)),
-        loss_mode=str(p.get("loss_mode") or "disabled"),
+        run_pricing=bool(p.get("run_pricing", False)),
+        loss_mode=str(p.get("loss_mode") or "load_pattern"),
         loss_rate=float(p.get("loss_rate") if p.get("loss_rate") is not None else 0.02),
         loss_max_iterations=int(p.get("loss_max_iterations") or 0),
-        security_enabled=bool(p.get("security_enabled", False)),
+        security_enabled=bool(p.get("security_enabled", True)),
         security_max_iterations=int(p.get("security_max_iterations") or 10),
-        security_max_cuts_per_iteration=int(p.get("security_max_cuts_per_iteration") or 2500),
-        security_preseed_count_per_period=int(p.get("security_preseed_count_per_period") or 250),
+        security_max_cuts_per_iteration=int(p.get("security_max_cuts_per_iteration") or 250_000),
+        # 0 is a valid canonical value (no preseeding) — `or` would
+        # silently fall back to a non-zero default, so guard explicitly.
+        security_preseed_count_per_period=int(
+            p["security_preseed_count_per_period"]
+            if p.get("security_preseed_count_per_period") is not None
+            else 0
+        ),
         reactive_support_pin_factor=float(p.get("reactive_support_pin_factor") or 0.0),
         sced_ac_opf_tolerance=(
             float(p["sced_ac_opf_tolerance"])
@@ -990,6 +1036,7 @@ def _lmp_source_label(policy: RtoPolicy) -> str:
     """
     return {
         "scuc": "DC SCUC",
+        "scuc_sced": "DC SCED",
         "scuc_ac_sced": "AC SCED",
     }.get(policy.solve_mode, policy.solve_mode)
 
@@ -1253,33 +1300,48 @@ def _run_solve_with_capture(
             }
         elapsed = time.perf_counter() - t0
 
-    solve_log = cap.text()
-    err = outcome.get("error")
-    if err:
-        return {
-            "status": "error",
-            "error": err,
-            "elapsed_secs": elapsed,
-            "settlement_summary": None,
-            "settlement": None,
-            "dispatch": None,
-            "violations": [],
-            "solve_log": solve_log,
-        }
+        err = outcome.get("error")
+        if err:
+            return {
+                "status": "error",
+                "error": err,
+                "elapsed_secs": elapsed,
+                "settlement_summary": None,
+                "settlement": None,
+                "dispatch": None,
+                "violations": [],
+                "solve_log": cap.text(),
+            }
 
-    final_solution = outcome["final_solution"]
-    settlement = extract_settlement(final_solution, inputs.period_durations_hours)
-    flat = _flatten_results(
-        native_result=outcome.get("native_result") or {},
-        elapsed_secs=elapsed,
-        settlement=settlement,
-        dispatch=final_solution,
-        scuc_dispatch=outcome.get("scuc_solution"),
-        inputs=inputs,
-        scenario=scenario,
-        policy=policy,
-    )
-    flat["solve_log"] = solve_log
+        final_solution = outcome["final_solution"]
+        t_settle = time.perf_counter()
+        settlement = extract_settlement(final_solution, inputs.period_durations_hours)
+        settle_secs = time.perf_counter() - t_settle
+        logger.info("RTO post-solve: extract_settlement done in %.2fs", settle_secs)
+
+        t_flat = time.perf_counter()
+        flat = _flatten_results(
+            elapsed_secs=elapsed,
+            settlement=settlement,
+            dispatch=final_solution,
+            scuc_dispatch=outcome.get("scuc_solution"),
+            inputs=inputs,
+            scenario=scenario,
+            policy=policy,
+        )
+        flat_secs = time.perf_counter() - t_flat
+        logger.info("RTO post-solve: _flatten_results done in %.2fs", flat_secs)
+        logger.info(
+            "RTO timings: solve=%.2fs settlement=%.2fs flatten=%.2fs (response JSON serialize + HTTP transfer follows)",
+            elapsed, settle_secs, flat_secs,
+        )
+
+    flat["solve_log"] = cap.text()
+    flat["post_solve_timings_secs"] = {
+        "solve": float(elapsed),
+        "settlement": float(settle_secs),
+        "flatten": float(flat_secs),
+    }
     return flat
 
 
@@ -1291,15 +1353,23 @@ def _solve_goc3(inputs: _SolveInputs, policy: RtoPolicy) -> dict[str, Any]:
         solve_workflow as goc3_solve_workflow,
     )
 
-    market_policy = policy.to_market_policy()
+    # Drive the workflow via ``markets.go_c3.GoC3Policy`` (the same
+    # canonical wrapper the benchmark uses). Passing
+    # ``GoC3Policy.to_dict()`` to ``build_workflow`` lands the full set
+    # of canonical knobs — security cut strategy, targeted-cut caps,
+    # loss treatment, etc. — that ``surge.market.go_c3.MarketPolicy``
+    # doesn't surface, so a dashboard solve and a benchmark solve
+    # produce the same Rust workflow build.
+    canonical_policy = policy.to_canonical_policy()
+    canonical_dict = canonical_policy.to_dict()
     stop_after = "scuc" if policy.solve_mode == "scuc" else None
 
     problem = GoC3Problem.load(str(inputs.goc3_problem_path))
-    workflow = goc3_build_workflow(problem, market_policy)
+    workflow = goc3_build_workflow(problem, canonical_dict)
     native_result = goc3_solve_workflow(
         workflow,
-        lp_solver=policy.lp_solver,
-        nlp_solver=policy.nlp_solver,
+        lp_solver=canonical_dict.get("lp_solver"),
+        nlp_solver=canonical_dict.get("nlp_solver"),
         stop_after_stage=stop_after,
     )
     err = native_result.get("error") if isinstance(native_result, dict) else None
@@ -1327,15 +1397,30 @@ def _solve_goc3(inputs: _SolveInputs, policy: RtoPolicy) -> dict[str, Any]:
     # dashboard's AS Pricing + Reserves tabs (and the per-gen
     # AS revenue split) work on two-stage runs. Mirrors the
     # ``dc_reserve_source`` argument of ``surge.market.go_c3.export``.
+    #
+    # Do not do this for ``scuc_sced``: that second-stage DC SCED is
+    # the market-clearing dispatch and must own its reserve awards and
+    # reserve prices. SCUC only supplies binary commitment there.
     scuc_solution: dict[str, Any] | None = None
     if len(stages) > 1:
         scuc_solution = stages[-2].get("solution")
-        if scuc_solution is not None:
+        if policy.solve_mode == "scuc_ac_sced" and scuc_solution is not None:
             _overlay_scuc_reserves_on_ac(final_solution, scuc_solution)
+    # Memory: drop the surrounding native_result dict before returning.
+    # On 617-bus the workflow-result holds 100+ MB of metadata
+    # (per-iter security telemetry, AC OPF stats, step timings,
+    # ac_sced_summary, etc.) that nothing downstream actually
+    # consumes — caller only reads ``final_solution`` and
+    # ``scuc_solution``. Keeping the full dict alive pushes peak RSS
+    # past Docker Desktop's default 7.65 GiB on Mac and OOM-kills the
+    # container; the benchmark gets away with this because
+    # ``markets.go_c3.solve`` writes everything to disk and the
+    # in-memory parent dict is GC'd before settlement extraction.
+    del native_result
+    del stages
     return {
         "final_solution": final_solution,
         "scuc_solution": scuc_solution,
-        "native_result": native_result,
     }
 
 
@@ -1389,8 +1474,26 @@ def _solve_ieee(
     )
     dc_dict = dc_result.to_dict()
 
-    if policy.solve_mode != "scuc_ac_sced":
+    if policy.solve_mode == "scuc":
         return {"final_solution": dc_dict}
+
+    from surge.market.reconcile import extract_fixed_commitment
+
+    fixed_resources = extract_fixed_commitment(dc_result, request)
+
+    if policy.solve_mode == "scuc_sced":
+        dc_sced_request = _build_ieee_dispatch_request(
+            inputs,
+            scenario,
+            policy,
+            formulation="dc",
+            coupling="period_by_period",
+            fixed_resources=fixed_resources,
+        )
+        dc_sced_result = surge.solve_dispatch(
+            inputs.network, dc_sced_request, lp_solver=policy.lp_solver
+        )
+        return {"final_solution": dc_sced_result.to_dict(), "scuc_solution": dc_dict}
 
     # AC SCED reconcile via the canonical Python wrapper. Goc3-native
     # tuning (reactive pin / anchor pinning / target tracking) isn't
@@ -1399,9 +1502,6 @@ def _solve_ieee(
     # the AC OPF pre-solve check; users who hit that should drop to
     # scuc-only or use a goc3 case.
     from surge.market import redispatch_with_ac
-    from surge.market.reconcile import extract_fixed_commitment
-
-    fixed_resources = extract_fixed_commitment(dc_result, request)
     config = _ieee_market_config(policy, getattr(inputs.network, "base_mva", 100.0))
     ac_result, _ac_request, _ac_report = redispatch_with_ac(
         network_builder=lambda: (inputs.network, {}),
@@ -1443,6 +1543,8 @@ def _build_ieee_dispatch_request(
     policy: RtoPolicy,
     *,
     formulation: str = "dc",
+    coupling: str | None = None,
+    fixed_resources: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble a canonical DispatchRequest for an IEEE-case solve.
 
@@ -1471,11 +1573,14 @@ def _build_ieee_dispatch_request(
     )
     builder.formulation(formulation)
     builder.coupling(
-        "period_by_period" if formulation == "ac" or n_periods == 1 else "time_coupled"
+        coupling
+        or ("period_by_period" if formulation == "ac" or n_periods == 1 else "time_coupled")
     )
     builder.run_pricing(bool(policy.run_pricing))
 
-    if policy.commitment_mode == "all_committed":
+    if fixed_resources is not None:
+        builder.commitment_fixed(resources=fixed_resources)
+    elif policy.commitment_mode == "all_committed":
         builder.commitment_all_committed()
     elif policy.commitment_mode == "fixed_initial":
         # Pin every in-service generator on for every period —
@@ -2057,7 +2162,6 @@ def _contingencies_summary(
 
 def _flatten_results(
     *,
-    native_result: dict[str, Any],
     elapsed_secs: float,
     settlement: dict[str, Any],
     dispatch: dict[str, Any],
@@ -2066,9 +2170,9 @@ def _flatten_results(
     scenario: dict[str, Any],
     policy: RtoPolicy | None = None,
 ) -> dict[str, Any]:
-    """Collapse the raw goc3 native result + settlement + dispatch-result
-    into a single frontend-shaped dict. Keeps the fields the dashboard
-    needs and drops the rest so the JSON payload stays small."""
+    """Collapse the settlement + dispatch-result into a single
+    frontend-shaped dict. Keeps the fields the dashboard needs and drops
+    the rest so the JSON payload stays small."""
     n_periods = int(settlement.get("periods") or 0)
     totals = settlement["totals"]
 

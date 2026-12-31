@@ -58,19 +58,7 @@ from surge.market import (
 )
 
 
-def _decouple_product(p: ReserveProductDef) -> ReserveProductDef:
-    """Strip ``balance_products`` and ``shared_limit_products`` from an
-    ISO-template reserve product.
-
-    The standard product templates assume ISO clearing semantics where
-    a higher-quality product (reg-up) can substitute for a lower one
-    (RRS, ECRS, non-spin) on the system requirement. In the price-taker
-    operator's model each cleared MW earns its own forecast price, so
-    the substitution ladder credits a single MW twice and biases the
-    LP toward the highest-priced product. Decouple to keep per-product
-    revenue accounting clean.
-    """
-    return dataclasses.replace(p, balance_products=(), shared_limit_products=())
+from markets._shared import decouple_reserve_product as _decouple_product
 
 
 # ---------------------------------------------------------------------------
@@ -415,9 +403,11 @@ class DataCenterProblem:
 
     def build_network(
         self,
+        policy: DataCenterPolicy | None = None,
         *,
         initial_soc_override_mwh: float | None = None,
     ) -> Any:
+        _ = policy  # accepted per surge.market.MarketProblem protocol
         import surge  # type: ignore
         from surge import StorageParams
 

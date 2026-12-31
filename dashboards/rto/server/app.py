@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -18,6 +20,12 @@ from dashboards.rto import api as rto_api
 logger = logging.getLogger("dashboards.rto.server")
 
 STATIC_DIR = Path(__file__).parent / "static"
+MAX_CONCURRENT_SOLVES = int(os.environ.get("SURGE_DASHBOARD_MAX_CONCURRENT_RTO", "4"))
+MAX_UPLOAD_BYTES = int(
+    os.environ.get("SURGE_DASHBOARD_MAX_UPLOAD_BYTES", str(25 * 1024 * 1024))
+)
+
+_solve_gate = threading.Semaphore(MAX_CONCURRENT_SOLVES)
 
 
 class SolveRequest(BaseModel):
@@ -58,7 +66,7 @@ def create_app() -> FastAPI:
             "profile_shapes": list(rto_api.LOAD_PROFILE_SHAPES.keys()),
             "renewable_shapes": list(rto_api.RENEWABLE_PROFILE_SHAPES.keys()),
             "commitment_modes": ["optimize", "all_committed", "fixed_initial"],
-            "lp_solvers": ["highs", "gurobi"],
+            "lp_solvers": ["xepa", "highs", "gurobi"],
             "reserve_products": ["reg_up", "reg_down", "syn", "nsyn"],
         }
 
@@ -68,9 +76,9 @@ def create_app() -> FastAPI:
             return rto_api.build_scaffold(case_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             logger.exception("scaffold failed for case %r", case_id)
-            raise HTTPException(status_code=500, detail=f"scaffold failed: {exc}")
+            raise HTTPException(status_code=500, detail="internal scaffold error")
 
     @app.post("/api/upload-network")
     def upload_network(body: NetworkUpload) -> dict[str, Any]:
@@ -80,6 +88,12 @@ def create_app() -> FastAPI:
         field so the subsequent ``/api/solve`` call can rebuild the network
         without the client holding the string.
         """
+        payload_bytes = len(body.payload.encode("utf-8"))
+        if payload_bytes > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"uploaded network exceeds {MAX_UPLOAD_BYTES} byte limit",
+            )
         import tempfile, surge  # type: ignore
         with tempfile.NamedTemporaryFile(mode="w", suffix=".surge.json", delete=False) as fh:
             fh.write(body.payload)
@@ -98,14 +112,36 @@ def create_app() -> FastAPI:
 
     @app.post("/api/solve")
     def solve(body: SolveRequest) -> JSONResponse:
+        import json as _json
+        import time as _time
+        if not _solve_gate.acquire(blocking=False):
+            raise HTTPException(
+                status_code=503,
+                detail="solver pool saturated; retry shortly",
+            )
+        t_handler = _time.perf_counter()
         try:
             result = rto_api.run_solve(body.model_dump())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             logger.exception("RTO solve failed")
-            raise HTTPException(status_code=500, detail=f"solve failed: {exc}")
-        return JSONResponse(result)
+            raise HTTPException(status_code=500, detail="internal solve error")
+        finally:
+            _solve_gate.release()
+        run_solve_secs = _time.perf_counter() - t_handler
+        # Pre-serialize so we can log size + timing; FastAPI's
+        # JSONResponse would do the same work but without giving us
+        # numbers to look at when the dashboard "feels slow" despite a
+        # short reported solve time.
+        t_ser = _time.perf_counter()
+        body_bytes = _json.dumps(result, default=str).encode("utf-8")
+        ser_secs = _time.perf_counter() - t_ser
+        logger.info(
+            "RTO /api/solve: run_solve=%.2fs json_dumps=%.2fs response_bytes=%d (%.1f MB)",
+            run_solve_secs, ser_secs, len(body_bytes), len(body_bytes) / 1_048_576.0,
+        )
+        return Response(content=body_bytes, media_type="application/json")
 
     @app.post("/api/solve/stream")
     def solve_stream(body: SolveRequest) -> StreamingResponse:
@@ -119,9 +155,21 @@ def create_app() -> FastAPI:
         ``event: error`` on failure. Heartbeat ``: ping`` comments
         keep idle connections alive across reverse proxies.
         """
+        if not _solve_gate.acquire(blocking=False):
+            raise HTTPException(
+                status_code=503,
+                detail="solver pool saturated; retry shortly",
+            )
         scenario = body.model_dump()
+
+        def _guarded_stream() -> Iterator[str]:
+            try:
+                yield from rto_api.run_solve_stream(scenario)
+            finally:
+                _solve_gate.release()
+
         return StreamingResponse(
-            rto_api.run_solve_stream(scenario),
+            _guarded_stream(),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",

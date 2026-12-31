@@ -65,9 +65,13 @@ pub fn dict_to_dataframe_with_index<'py>(
 // handle) and detaches via :func:`detach_log_listener`. No fd
 // manipulation, no pipe — log records flow through Rust channels.
 
+/// Maximum buffered log records per attached Python listener before oldest
+/// new records are dropped to prevent unbounded RAM growth on forgotten handles.
+const LOG_LISTENER_CHANNEL_CAPACITY: usize = 10_000;
+
 #[derive(Default)]
 struct ListenerRegistry {
-    senders: HashMap<u64, mpsc::Sender<String>>,
+    senders: HashMap<u64, mpsc::SyncSender<String>>,
 }
 
 fn listener_registry() -> &'static Mutex<ListenerRegistry> {
@@ -105,20 +109,13 @@ fn broadcast_to_listeners(buf: &[u8]) {
     if line.is_empty() {
         return;
     }
-    let mut to_remove: Vec<u64> = Vec::new();
-    if let Ok(reg) = listener_registry().lock() {
-        for (id, tx) in reg.senders.iter() {
-            if tx.send(line.clone()).is_err() {
-                to_remove.push(*id);
-            }
-        }
-    }
-    if !to_remove.is_empty() {
-        if let Ok(mut reg) = listener_registry().lock() {
-            for id in to_remove {
-                reg.senders.remove(&id);
-            }
-        }
+    if let Ok(mut reg) = listener_registry().lock() {
+        reg.senders.retain(|_, tx| {
+            !matches!(
+                tx.try_send(line.clone()),
+                Err(mpsc::TrySendError::Disconnected(_))
+            )
+        });
     }
 }
 
@@ -202,7 +199,7 @@ pub fn init_logging(level: &str, json: bool) -> PyResult<()> {
 /// for that instead of using the raw handle directly.
 #[pyfunction]
 pub fn attach_log_listener(py: Python<'_>) -> PyResult<(u64, Bound<'_, PyAny>)> {
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::sync_channel::<String>(LOG_LISTENER_CHANNEL_CAPACITY);
     let id = next_listener_id();
     listener_registry()
         .lock()

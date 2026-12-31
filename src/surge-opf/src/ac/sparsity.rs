@@ -810,13 +810,33 @@ pub(super) fn build_initial_point(
     } else {
         // Default: DC warm-start for angles, case data for Vm/Pg/Qg.
 
-        // Use DC-OPF angles when provided; otherwise fall back to DC power flow.
+        // Use DC-OPF angles when provided; otherwise fall back to DC power flow,
+        // rejecting unphysical angle spreads (e.g. unbalanced PGLib initial Pg
+        // dumping hundreds of GW onto the slack bus).
         let dc_angles_buf: Vec<f64>;
         let dc_angles: &[f64] = if let Some(angles) = dc_opf_angles {
             angles
         } else {
             dc_angles_buf = match surge_dc::solve_dc(network) {
-                Ok(r) => r.theta,
+                Ok(r) => {
+                    let max_abs_angle = r.theta.iter().copied().fold(0.0_f64, |acc, a| {
+                        if a.is_finite() {
+                            acc.max(a.abs())
+                        } else {
+                            f64::INFINITY
+                        }
+                    });
+                    if max_abs_angle > 2.0 {
+                        tracing::warn!(
+                            max_abs_angle_rad = max_abs_angle,
+                            "DC power flow warm-start produced unphysical angles; \
+                             AC-OPF will start from flat (zero-angle) initial point"
+                        );
+                        vec![0.0; m.n_bus]
+                    } else {
+                        r.theta
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(
                         "DC power flow warm-start failed ({}); \
@@ -1002,7 +1022,11 @@ pub(super) fn build_initial_point(
 
             let (pt, qt) = branch_flow_to(ba, &vm, &va);
             let overflow_to = (pt.hypot(qt) - ba.s_max_pu()).max(0.0);
-            x0[m.thermal_slack_to_var(ci)] = overflow_to;
+            x0[m.thermal_slack_to_var(ci)] = if m.shared_thermal_slack() {
+                overflow_from.max(overflow_to)
+            } else {
+                overflow_to
+            };
         }
     }
 
@@ -1060,6 +1084,7 @@ mod tests {
             false,
             false,
             false,
+            false, // separate terminal prices
             false,
             false,
             false,
@@ -1140,6 +1165,7 @@ mod tests {
             false,
             false,
             true,
+            false, // separate terminal prices
             false,
             false,
             false,
@@ -1215,6 +1241,7 @@ mod tests {
             false,
             false,
             false,
+            false, // separate terminal prices
             false,
             false,
             false,

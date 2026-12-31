@@ -34,12 +34,12 @@ pub(super) fn prepare_network(base_network: &Network) -> Network {
 
     // In SCED, only quick-start units can provide non-spin reserve.
     for generator in &mut network.generators {
-        if !generator.quick_start {
-            if let Some(ref mut market) = generator.market {
-                market
-                    .reserve_offers
-                    .retain(|offer| offer.product_id != "nspin");
-            }
+        if !generator.quick_start
+            && let Some(ref mut market) = generator.market
+        {
+            market
+                .reserve_offers
+                .retain(|offer| offer.product_id != "nspin");
         }
     }
 

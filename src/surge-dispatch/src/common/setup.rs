@@ -80,10 +80,21 @@ impl DispatchBranchLookup {
         to_bus: u32,
         circuit: &str,
     ) -> Option<&'a Branch> {
+        self.dc_branch_with_idx(network, from_bus, to_bus, circuit)
+            .map(|(_, branch)| branch)
+    }
+
+    pub fn dc_branch_with_idx<'a>(
+        &self,
+        network: &'a Network,
+        from_bus: u32,
+        to_bus: u32,
+        circuit: &str,
+    ) -> Option<(usize, &'a Branch)> {
         self.dc_active
             .get(&(from_bus, to_bus))
             .and_then(|circuits| circuits.get(circuit))
-            .map(|&branch_idx| &network.branches[branch_idx])
+            .map(|&branch_idx| (branch_idx, &network.branches[branch_idx]))
     }
 }
 
@@ -93,6 +104,11 @@ pub(crate) struct MonitoredBranchTerm {
     pub to_bus_idx: usize,
     /// Includes both the monitored-element coefficient and branch susceptance.
     pub theta_coeff: f64,
+    /// Branch index in `network.branches`. Lets downstream code (e.g.
+    /// system-row LMP synthesis in `scuc::pricing`) walk a flowgate /
+    /// interface row's terms back to the PTDF rows of their underlying
+    /// branches when computing congestion contributions.
+    pub branch_idx: usize,
 }
 
 /// Resolved monitored-element representation for flowgates and interfaces.
@@ -112,7 +128,7 @@ fn resolve_monitored_element(
 
     for wbr in members {
         let coeff = wbr.coefficient;
-        let Some(branch) = branch_lookup.dc_branch(
+        let Some((branch_idx, branch)) = branch_lookup.dc_branch_with_idx(
             network,
             wbr.branch.from_bus,
             wbr.branch.to_bus,
@@ -125,6 +141,7 @@ fn resolve_monitored_element(
             from_bus_idx: bus_map[&branch.from_bus],
             to_bus_idx: bus_map[&branch.to_bus],
             theta_coeff,
+            branch_idx,
         });
         if branch.phase_shift_rad.abs() > 1e-12 {
             shift_offset += theta_coeff * branch.phase_shift_rad;

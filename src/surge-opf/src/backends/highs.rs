@@ -2,12 +2,13 @@
 //! HiGHS LP/QP/MIP backend.
 //!
 //! Uses the HiGHS C API via runtime `libloading` — no link-time dependency.
-//! Install HiGHS as a system package (`brew install highs`, `apt install
-//! libhighs-dev`) or set `HIGHS_LIB_DIR` to the directory containing
-//! `libhighs.{so,dylib}`.
+//! Build HiGHS locally from source or set `HIGHS_LIB_DIR` to the directory
+//! containing `libhighs.{so,dylib}`.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
+use std::io::Write;
 use std::os::raw::c_char;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -16,8 +17,8 @@ use libloading::Library;
 use tracing::{debug, info, warn};
 
 use super::{
-    LpAlgorithm, LpOptions, LpPrimalStart, LpResult, LpSolveStatus, LpSolver, SparseProblem,
-    VariableDomain,
+    LpAlgorithm, LpOptions, LpPrimalStart, LpResult, LpSolveStatus, LpSolver, MipGapSchedule,
+    MipProgressMonitor, SparseProblem, VariableDomain,
 };
 
 fn log_highs_mip_trace(message: impl AsRef<str>) {
@@ -46,6 +47,10 @@ const CALLBACK_MIP_IMPROVING_SOLUTION: HighsInt = 4;
 const CALLBACK_MIP_LOGGING: HighsInt = 5;
 const CALLBACK_MIP_INTERRUPT: HighsInt = 6;
 const MODEL_STATUS_INTERRUPT: HighsInt = 17;
+const OPTION_TYPE_BOOL: HighsInt = 0;
+const OPTION_TYPE_INT: HighsInt = 1;
+const OPTION_TYPE_DOUBLE: HighsInt = 2;
+const OPTION_TYPE_STRING: HighsInt = 3;
 
 fn is_integer_domain(domain: VariableDomain) -> bool {
     !matches!(domain, VariableDomain::Continuous)
@@ -96,7 +101,10 @@ type HighsCCallbackType = unsafe extern "C" fn(
 struct MipIncumbentCapture {
     best_solution: Mutex<Option<Vec<f64>>>,
     interrupt_after_secs: Option<f64>,
+    progress_monitor: Mutex<Option<MipProgressMonitor>>,
+    objective_scale: f64,
     interrupt_requested: AtomicBool,
+    schedule_interrupt_requested: AtomicBool,
 }
 
 unsafe extern "C" fn capture_highs_mip_solution_callback(
@@ -106,36 +114,66 @@ unsafe extern "C" fn capture_highs_mip_solution_callback(
     data_in: *mut HighsCallbackDataIn,
     user_data: *mut std::ffi::c_void,
 ) {
-    if data_out.is_null() || user_data.is_null() {
-        return;
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data_out.is_null() || user_data.is_null() {
+            return;
+        }
 
-    let capture = unsafe { &*(user_data as *const MipIncumbentCapture) };
-    let data_out = unsafe { &*data_out };
-    if !data_out.mip_solution.is_null() && data_out.mip_solution_size > 0 {
-        let values = unsafe {
-            std::slice::from_raw_parts(data_out.mip_solution, data_out.mip_solution_size as usize)
+        let capture = unsafe { &*(user_data as *const MipIncumbentCapture) };
+        let data_out = unsafe { &*data_out };
+        if !data_out.mip_solution.is_null() && data_out.mip_solution_size > 0 {
+            let values = unsafe {
+                std::slice::from_raw_parts(
+                    data_out.mip_solution,
+                    data_out.mip_solution_size as usize,
+                )
                 .to_vec()
-        };
-        if let Ok(mut slot) = capture.best_solution.lock() {
-            *slot = Some(values);
+            };
+            if let Ok(mut slot) = capture.best_solution.lock() {
+                *slot = Some(values);
+            }
         }
-    }
-    if let Some(limit) = capture.interrupt_after_secs
-        && data_out.running_time + 1e-9 >= limit
-        && !data_in.is_null()
-        && capture
-            .best_solution
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(Vec::len))
-            .is_some()
-    {
-        unsafe {
-            (*data_in).user_interrupt = 1;
+
+        if !data_in.is_null()
+            && let Ok(mut guard) = capture.progress_monitor.lock()
+            && let Some(monitor) = guard.as_mut()
+        {
+            let incumbent = (if data_out.mip_primal_bound.is_finite() {
+                data_out.mip_primal_bound
+            } else {
+                data_out.objective_function_value
+            }) * capture.objective_scale;
+            let best_bound = data_out.mip_dual_bound * capture.objective_scale;
+            if incumbent.is_finite()
+                && best_bound.is_finite()
+                && monitor.tick(data_out.running_time, incumbent, best_bound)
+            {
+                unsafe {
+                    (*data_in).user_interrupt = 1;
+                }
+                capture
+                    .schedule_interrupt_requested
+                    .store(true, Ordering::Relaxed);
+                return;
+            }
         }
-        capture.interrupt_requested.store(true, Ordering::Relaxed);
-    }
+
+        if let Some(limit) = capture.interrupt_after_secs
+            && data_out.running_time + 1e-9 >= limit
+            && !data_in.is_null()
+            && capture
+                .best_solution
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(Vec::len))
+                .is_some()
+        {
+            unsafe {
+                (*data_in).user_interrupt = 1;
+            }
+            capture.interrupt_requested.store(true, Ordering::Relaxed);
+        }
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +187,8 @@ unsafe extern "C" fn capture_highs_mip_solution_callback(
 #[allow(non_snake_case)]
 struct HighsLib {
     _lib: Library,
+    path: PathBuf,
+    Highs_version: unsafe extern "C" fn() -> *const c_char,
     Highs_create: unsafe extern "C" fn() -> *mut std::ffi::c_void,
     Highs_destroy: unsafe extern "C" fn(*mut std::ffi::c_void),
     Highs_passLp: unsafe extern "C" fn(
@@ -243,10 +283,20 @@ struct HighsLib {
         unsafe extern "C" fn(*mut std::ffi::c_void, *const c_char, f64) -> HighsInt,
     Highs_setStringOptionValue:
         unsafe extern "C" fn(*mut std::ffi::c_void, *const c_char, *const c_char) -> HighsInt,
+    Highs_readOptions: unsafe extern "C" fn(*const std::ffi::c_void, *const c_char) -> HighsInt,
+    Highs_getOptionType:
+        unsafe extern "C" fn(*const std::ffi::c_void, *const c_char, *mut HighsInt) -> HighsInt,
+    Highs_writeOptions: unsafe extern "C" fn(*const std::ffi::c_void, *const c_char) -> HighsInt,
+    Highs_writeOptionsDeviations:
+        unsafe extern "C" fn(*const std::ffi::c_void, *const c_char) -> HighsInt,
+    Highs_writeModel:
+        Option<unsafe extern "C" fn(*const std::ffi::c_void, *const c_char) -> HighsInt>,
     Highs_getDoubleInfoValue:
         unsafe extern "C" fn(*mut std::ffi::c_void, *const c_char, *mut f64) -> HighsInt,
     Highs_getIntInfoValue:
         unsafe extern "C" fn(*mut std::ffi::c_void, *const c_char, *mut HighsInt) -> HighsInt,
+    Highs_getInt64InfoValue:
+        Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const c_char, *mut i64) -> HighsInt>,
     Highs_setCallback: Option<
         unsafe extern "C" fn(
             *mut std::ffi::c_void,
@@ -274,6 +324,19 @@ struct HighsLib {
 unsafe impl Send for HighsLib {}
 unsafe impl Sync for HighsLib {}
 
+impl HighsLib {
+    fn version_string(&self) -> String {
+        let ptr = unsafe { (self.Highs_version)() };
+        if ptr.is_null() {
+            "unknown".to_string()
+        } else {
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+}
+
 static HIGHS: OnceLock<Result<Arc<HighsLib>, String>> = OnceLock::new();
 
 /// Load (and cache) the HiGHS shared library.  Returns `Err` if not found.
@@ -282,18 +345,25 @@ fn get_highs() -> Result<&'static Arc<HighsLib>, String> {
         .get_or_init(|| {
             for path in highs_lib_paths() {
                 if let Ok(lib) = unsafe { Library::new(&path) } {
-                    match unsafe { load_highs_symbols(lib) } {
-                        Ok(hlib) => return Ok(Arc::new(hlib)),
+                    match unsafe { load_highs_symbols(lib, path.clone()) } {
+                        Ok(hlib) => {
+                            info!(
+                                "loaded HiGHS {} from {}",
+                                hlib.version_string(),
+                                hlib.path.display()
+                            );
+                            return Ok(Arc::new(hlib));
+                        }
                         Err(e) => return Err(e),
                     }
                 }
             }
             Err(
                 "HiGHS not found — Surge requires the HiGHS C library (libhighs.so / \
-                 libhighs.dylib), not the Python package. Install via your system package \
-                 manager (brew install highs / apt install libhighs-dev) or build from \
-                 source. `pip install highspy` does NOT provide the shared library. \
-                 Set HIGHS_LIB_DIR to override the search path."
+                 libhighs.dylib), not the Python package. Build HiGHS from source next \
+                 to the Surge checkout or set HIGHS_LIB_DIR to the directory containing \
+                 the local libhighs build. `pip install highspy` does NOT provide the \
+                 shared library."
                     .to_string(),
             )
         })
@@ -301,28 +371,47 @@ fn get_highs() -> Result<&'static Arc<HighsLib>, String> {
         .map_err(|e| e.clone())
 }
 
-fn highs_lib_paths() -> Vec<std::path::PathBuf> {
-    let mut paths = Vec::new();
-    if let Ok(dir) = std::env::var("HIGHS_LIB_DIR") {
-        paths.push(std::path::PathBuf::from(format!("{dir}/libhighs.so")));
-        paths.push(std::path::PathBuf::from(format!("{dir}/libhighs.dylib")));
-        paths.push(std::path::PathBuf::from(format!("{dir}/highs.dll")));
+fn push_highs_lib_dir(paths: &mut Vec<PathBuf>, dir: impl AsRef<Path>) {
+    let dir = dir.as_ref();
+    for filename in ["libhighs.so", "libhighs.dylib", "highs.dll"] {
+        let path = dir.join(filename);
+        if !paths.iter().any(|existing| existing == &path) {
+            paths.push(path);
+        }
     }
-    for prefix in &["/opt/homebrew", "/usr/local", "/usr", "/opt/highs"] {
-        paths.push(std::path::PathBuf::from(format!(
-            "{prefix}/lib/libhighs.so"
-        )));
-        paths.push(std::path::PathBuf::from(format!(
-            "{prefix}/lib/libhighs.dylib"
-        )));
+}
+
+fn push_local_highs_build_dirs(paths: &mut Vec<PathBuf>, base: &Path) {
+    for ancestor in base.ancestors() {
+        push_highs_lib_dir(paths, ancestor.join("HiGHS/build/lib"));
+        if let Some(parent) = ancestor.parent() {
+            push_highs_lib_dir(paths, parent.join("HiGHS/build/lib"));
+        }
+    }
+}
+
+fn highs_lib_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(dir) = std::env::var("SURGE_HIGHS_LIB_DIR") {
+        push_highs_lib_dir(&mut paths, dir);
+    }
+    if let Ok(dir) = std::env::var("HIGHS_LIB_DIR") {
+        push_highs_lib_dir(&mut paths, dir);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_local_highs_build_dirs(&mut paths, &cwd);
+    }
+    push_local_highs_build_dirs(&mut paths, Path::new(env!("CARGO_MANIFEST_DIR")));
+    for prefix in &["/opt/highs", "/usr/local", "/usr", "/opt/homebrew"] {
+        push_highs_lib_dir(&mut paths, format!("{prefix}/lib"));
     }
     // System / LD_LIBRARY_PATH / DYLD_LIBRARY_PATH
-    paths.push(std::path::PathBuf::from("libhighs.so"));
-    paths.push(std::path::PathBuf::from("libhighs.dylib"));
+    paths.push(PathBuf::from("libhighs.so"));
+    paths.push(PathBuf::from("libhighs.dylib"));
     paths
 }
 
-unsafe fn load_highs_symbols(lib: Library) -> Result<HighsLib, String> {
+unsafe fn load_highs_symbols(lib: Library, path: PathBuf) -> Result<HighsLib, String> {
     macro_rules! sym {
         ($name:literal, $ty:ty) => {
             *unsafe { lib.get::<$ty>($name) }
@@ -335,6 +424,8 @@ unsafe fn load_highs_symbols(lib: Library) -> Result<HighsLib, String> {
         };
     }
     Ok(HighsLib {
+        path,
+        Highs_version: sym!(b"Highs_version\0", unsafe extern "C" fn() -> *const c_char),
         Highs_create: sym!(
             b"Highs_create\0",
             unsafe extern "C" fn() -> *mut std::ffi::c_void
@@ -475,6 +566,26 @@ unsafe fn load_highs_symbols(lib: Library) -> Result<HighsLib, String> {
             b"Highs_setStringOptionValue\0",
             unsafe extern "C" fn(*mut std::ffi::c_void, *const c_char, *const c_char) -> HighsInt
         ),
+        Highs_readOptions: sym!(
+            b"Highs_readOptions\0",
+            unsafe extern "C" fn(*const std::ffi::c_void, *const c_char) -> HighsInt
+        ),
+        Highs_getOptionType: sym!(
+            b"Highs_getOptionType\0",
+            unsafe extern "C" fn(*const std::ffi::c_void, *const c_char, *mut HighsInt) -> HighsInt
+        ),
+        Highs_writeOptions: sym!(
+            b"Highs_writeOptions\0",
+            unsafe extern "C" fn(*const std::ffi::c_void, *const c_char) -> HighsInt
+        ),
+        Highs_writeOptionsDeviations: sym!(
+            b"Highs_writeOptionsDeviations\0",
+            unsafe extern "C" fn(*const std::ffi::c_void, *const c_char) -> HighsInt
+        ),
+        Highs_writeModel: optional_sym!(
+            b"Highs_writeModel\0",
+            unsafe extern "C" fn(*const std::ffi::c_void, *const c_char) -> HighsInt
+        ),
         Highs_getDoubleInfoValue: sym!(
             b"Highs_getDoubleInfoValue\0",
             unsafe extern "C" fn(*mut std::ffi::c_void, *const c_char, *mut f64) -> HighsInt
@@ -482,6 +593,10 @@ unsafe fn load_highs_symbols(lib: Library) -> Result<HighsLib, String> {
         Highs_getIntInfoValue: sym!(
             b"Highs_getIntInfoValue\0",
             unsafe extern "C" fn(*mut std::ffi::c_void, *const c_char, *mut HighsInt) -> HighsInt
+        ),
+        Highs_getInt64InfoValue: optional_sym!(
+            b"Highs_getInt64InfoValue\0",
+            unsafe extern "C" fn(*mut std::ffi::c_void, *const c_char, *mut i64) -> HighsInt
         ),
         Highs_setCallback: optional_sym!(
             b"Highs_setCallback\0",
@@ -567,6 +682,114 @@ fn set_bool_option(lib: &HighsLib, highs: *mut std::ffi::c_void, option_name: &s
     }
 }
 
+fn option_cstring(value: &str, source: &str) -> Option<CString> {
+    match CString::new(value) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            warn!(
+                source,
+                "Ignoring HiGHS option value containing an embedded NUL"
+            );
+            None
+        }
+    }
+}
+
+fn set_highs_option_from_str(
+    lib: &HighsLib,
+    highs: *mut std::ffi::c_void,
+    option_name: &str,
+    raw_value: &str,
+    source: &str,
+) {
+    let Some(option) = option_cstring(option_name, source) else {
+        return;
+    };
+    let mut option_type: HighsInt = -1;
+    let type_status =
+        unsafe { (lib.Highs_getOptionType)(highs.cast_const(), option.as_ptr(), &mut option_type) };
+    if type_status != STATUS_OK {
+        warn!(
+            option = option_name,
+            status = type_status,
+            source,
+            "Ignoring unknown or unavailable HiGHS option"
+        );
+        return;
+    }
+
+    let status = match option_type {
+        OPTION_TYPE_BOOL => {
+            let Some(value) = parse_bool_flag(raw_value) else {
+                warn!(
+                    option = option_name,
+                    value = raw_value,
+                    source,
+                    "Ignoring HiGHS bool option with invalid value"
+                );
+                return;
+            };
+            unsafe {
+                (lib.Highs_setBoolOptionValue)(highs, option.as_ptr(), if value { 1 } else { 0 })
+            }
+        }
+        OPTION_TYPE_INT => {
+            let Ok(value) = raw_value.parse::<HighsInt>() else {
+                warn!(
+                    option = option_name,
+                    value = raw_value,
+                    source,
+                    "Ignoring HiGHS integer option with invalid value"
+                );
+                return;
+            };
+            unsafe { (lib.Highs_setIntOptionValue)(highs, option.as_ptr(), value) }
+        }
+        OPTION_TYPE_DOUBLE => {
+            let Ok(value) = raw_value.parse::<f64>() else {
+                warn!(
+                    option = option_name,
+                    value = raw_value,
+                    source,
+                    "Ignoring HiGHS double option with invalid value"
+                );
+                return;
+            };
+            unsafe { (lib.Highs_setDoubleOptionValue)(highs, option.as_ptr(), value) }
+        }
+        OPTION_TYPE_STRING => {
+            let Some(value) = option_cstring(raw_value, source) else {
+                return;
+            };
+            unsafe { (lib.Highs_setStringOptionValue)(highs, option.as_ptr(), value.as_ptr()) }
+        }
+        _ => {
+            warn!(
+                option = option_name,
+                option_type, source, "Ignoring HiGHS option with unsupported type"
+            );
+            return;
+        }
+    };
+
+    if status != STATUS_OK {
+        warn!(
+            option = option_name,
+            value = raw_value,
+            status,
+            source,
+            "HiGHS rejected option override"
+        );
+    } else if std::env::var("SURGE_DEBUG_HIGHS_OPTIONS").is_ok() {
+        debug!(
+            option = option_name,
+            value = raw_value,
+            source,
+            "Applied HiGHS option"
+        );
+    }
+}
+
 fn env_trimmed(name: &str) -> Option<String> {
     std::env::var(name).ok().and_then(|s| {
         let t = s.trim();
@@ -586,6 +809,189 @@ fn parse_bool_flag(raw: &str) -> Option<bool> {
     }
 }
 
+fn apply_highs_options_file(lib: &HighsLib, highs: *mut std::ffi::c_void) {
+    let Some(path) =
+        env_trimmed("SURGE_HIGHS_OPTIONS_FILE").or_else(|| env_trimmed("HIGHS_OPTIONS_FILE"))
+    else {
+        return;
+    };
+    let Some(path_cstr) = option_cstring(&path, "SURGE_HIGHS_OPTIONS_FILE") else {
+        return;
+    };
+    let status = unsafe { (lib.Highs_readOptions)(highs.cast_const(), path_cstr.as_ptr()) };
+    if status != STATUS_OK {
+        warn!(
+            path,
+            status, "HiGHS failed to read options file from SURGE_HIGHS_OPTIONS_FILE"
+        );
+    }
+}
+
+fn apply_highs_inline_options(lib: &HighsLib, highs: *mut std::ffi::c_void) {
+    let Some(raw) = env_trimmed("SURGE_HIGHS_OPTIONS") else {
+        return;
+    };
+    for assignment in raw.split([',', ';', '\n']) {
+        let assignment = assignment.trim();
+        if assignment.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = assignment
+            .split_once('=')
+            .or_else(|| assignment.split_once(':'))
+        else {
+            warn!(
+                assignment,
+                "Ignoring HiGHS option override without name=value syntax"
+            );
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() {
+            warn!(
+                assignment,
+                "Ignoring HiGHS option override with empty name or value"
+            );
+            continue;
+        }
+        set_highs_option_from_str(lib, highs, name, value, "SURGE_HIGHS_OPTIONS");
+    }
+}
+
+fn write_highs_options_if_requested(lib: &HighsLib, highs: *mut std::ffi::c_void) {
+    if let Some(path) = env_trimmed("SURGE_HIGHS_WRITE_OPTIONS_FILE")
+        && let Some(path_cstr) = option_cstring(&path, "SURGE_HIGHS_WRITE_OPTIONS_FILE")
+    {
+        let status = unsafe { (lib.Highs_writeOptions)(highs.cast_const(), path_cstr.as_ptr()) };
+        if status != STATUS_OK {
+            warn!(path, status, "HiGHS failed to write effective options file");
+        }
+    }
+    if let Some(path) = env_trimmed("SURGE_HIGHS_WRITE_OPTION_DEVIATIONS_FILE")
+        && let Some(path_cstr) = option_cstring(&path, "SURGE_HIGHS_WRITE_OPTION_DEVIATIONS_FILE")
+    {
+        let status =
+            unsafe { (lib.Highs_writeOptionsDeviations)(highs.cast_const(), path_cstr.as_ptr()) };
+        if status != STATUS_OK {
+            warn!(path, status, "HiGHS failed to write option deviations file");
+        }
+    }
+}
+
+fn write_highs_model_if_requested(lib: &HighsLib, highs: *mut std::ffi::c_void) {
+    let Some(path) = env_trimmed("SURGE_HIGHS_WRITE_MODEL_FILE") else {
+        return;
+    };
+    let Some(write_model) = lib.Highs_writeModel else {
+        warn!("HiGHS library does not expose Highs_writeModel; cannot export model");
+        return;
+    };
+    let path_buf = PathBuf::from(&path);
+    if let Some(parent) = path_buf.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        warn!(path, %error, "HiGHS model export parent directory could not be created");
+        return;
+    }
+    let Some(path_cstr) = option_cstring(&path, "SURGE_HIGHS_WRITE_MODEL_FILE") else {
+        return;
+    };
+    let status = unsafe { write_model(highs.cast_const(), path_cstr.as_ptr()) };
+    if status != STATUS_OK {
+        warn!(path, status, "HiGHS failed to write model file");
+    } else {
+        info!(path, "HiGHS wrote model file");
+    }
+}
+
+fn write_primal_start_if_requested(primal_start: Option<&LpPrimalStart>, expected_n_col: usize) {
+    let Some(start) = primal_start else {
+        return;
+    };
+    let Some(path) = env_trimmed("SURGE_HIGHS_WRITE_PRIMAL_START_FILE") else {
+        return;
+    };
+    let path_buf = PathBuf::from(&path);
+    if let Some(parent) = path_buf.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        warn!(path, %error, "HiGHS primal-start export parent directory could not be created");
+        return;
+    }
+    let file = match std::fs::File::create(&path_buf) {
+        Ok(file) => file,
+        Err(error) => {
+            warn!(path, %error, "HiGHS primal-start export file could not be created");
+            return;
+        }
+    };
+    let mut writer = std::io::BufWriter::new(file);
+    if let Err(error) = writeln!(writer, "index,name,value") {
+        warn!(path, %error, "HiGHS primal-start export failed");
+        return;
+    }
+    let write_result = match start {
+        LpPrimalStart::Dense(values) => {
+            if values.len() != expected_n_col {
+                warn!(
+                    expected = expected_n_col,
+                    actual = values.len(),
+                    "Ignoring HiGHS dense primal-start export with mismatched column count"
+                );
+                return;
+            }
+            let mut result = Ok(());
+            for (idx, value) in values.iter().enumerate() {
+                if let Err(error) = writeln!(writer, "{idx},c{idx},{value:.17e}") {
+                    result = Err(error);
+                    break;
+                }
+            }
+            result
+        }
+        LpPrimalStart::Sparse { indices, values } => {
+            if indices.len() != values.len() {
+                warn!(
+                    indices = indices.len(),
+                    values = values.len(),
+                    "Ignoring HiGHS sparse primal-start export with mismatched arrays"
+                );
+                return;
+            }
+            let mut result = Ok(());
+            for (&idx, value) in indices.iter().zip(values.iter()) {
+                if idx >= expected_n_col {
+                    warn!(
+                        idx,
+                        expected = expected_n_col,
+                        "Ignoring HiGHS sparse primal-start export with out-of-range index"
+                    );
+                    return;
+                }
+                if let Err(error) = writeln!(writer, "{idx},c{idx},{value:.17e}") {
+                    result = Err(error);
+                    break;
+                }
+            }
+            result
+        }
+    };
+    if let Err(error) = write_result.and_then(|_| writer.flush()) {
+        warn!(path, %error, "HiGHS primal-start export failed");
+    } else {
+        info!(path, "HiGHS wrote primal-start file");
+    }
+}
+
+fn apply_highs_passthrough_options(lib: &HighsLib, highs: *mut std::ffi::c_void) {
+    apply_highs_options_file(lib, highs);
+    apply_highs_inline_options(lib, highs);
+    write_highs_options_if_requested(lib, highs);
+}
+
 /// Apply env-var overrides that affect both LP and MIP solves.
 ///
 /// Recognized variables:
@@ -598,51 +1004,54 @@ fn parse_bool_flag(raw: &str) -> Option<bool> {
 /// * `SURGE_HIGHS_PRIMAL_FEAS_TOL` (float)  → overrides `primal_feasibility_tolerance`
 /// * `SURGE_HIGHS_DUAL_FEAS_TOL` (float)    → overrides `dual_feasibility_tolerance`
 /// * `SURGE_HIGHS_CROSSOVER` (on/off)       → `run_crossover` (IPM)
+/// * `SURGE_HIGHS_OPTIONS_FILE`             → native HiGHS options file
+/// * `SURGE_HIGHS_OPTIONS`                  → any HiGHS option as `name=value;...`
 fn apply_env_overrides_common(lib: &HighsLib, highs: *mut std::ffi::c_void) {
-    if let Some(v) = env_trimmed("SURGE_HIGHS_THREADS") {
-        if let Ok(n) = v.parse::<HighsInt>() {
-            set_int_option(lib, highs, "threads", n);
-        }
+    if let Some(v) = env_trimmed("SURGE_HIGHS_THREADS")
+        && let Ok(n) = v.parse::<HighsInt>()
+    {
+        set_int_option(lib, highs, "threads", n);
     }
     if let Some(v) = env_trimmed("SURGE_HIGHS_PARALLEL") {
         let normalized = v.to_ascii_lowercase();
-        let mapped = match normalized.as_str() {
-            "0" | "off" | "false" | "no" => "off",
-            "1" | "on" | "true" | "yes" => "on",
-            "choose" => "choose",
-            _ => return,
-        };
-        set_string_option(lib, highs, "parallel", mapped);
-    }
-    if let Some(v) = env_trimmed("SURGE_HIGHS_RANDOM_SEED") {
-        if let Ok(n) = v.parse::<HighsInt>() {
-            set_int_option(lib, highs, "random_seed", n);
+        if let Some(mapped) = match normalized.as_str() {
+            "0" | "off" | "false" | "no" => Some("off"),
+            "1" | "on" | "true" | "yes" => Some("on"),
+            "choose" => Some("choose"),
+            _ => None,
+        } {
+            set_string_option(lib, highs, "parallel", mapped);
         }
     }
-    if let Some(v) = env_trimmed("SURGE_HIGHS_SIMPLEX_STRAT") {
-        if let Ok(n) = v.parse::<HighsInt>() {
-            set_int_option(lib, highs, "simplex_strategy", n);
-        }
+    if let Some(v) = env_trimmed("SURGE_HIGHS_RANDOM_SEED")
+        && let Ok(n) = v.parse::<HighsInt>()
+    {
+        set_int_option(lib, highs, "random_seed", n);
     }
-    if let Some(v) = env_trimmed("SURGE_HIGHS_SCALE_STRAT") {
-        if let Ok(n) = v.parse::<HighsInt>() {
-            set_int_option(lib, highs, "simplex_scale_strategy", n);
-        }
+    if let Some(v) = env_trimmed("SURGE_HIGHS_SIMPLEX_STRAT")
+        && let Ok(n) = v.parse::<HighsInt>()
+    {
+        set_int_option(lib, highs, "simplex_strategy", n);
     }
-    if let Some(v) = env_trimmed("SURGE_HIGHS_PRIMAL_FEAS_TOL") {
-        if let Ok(f) = v.parse::<f64>() {
-            set_double_option(lib, highs, "primal_feasibility_tolerance", f);
-        }
+    if let Some(v) = env_trimmed("SURGE_HIGHS_SCALE_STRAT")
+        && let Ok(n) = v.parse::<HighsInt>()
+    {
+        set_int_option(lib, highs, "simplex_scale_strategy", n);
     }
-    if let Some(v) = env_trimmed("SURGE_HIGHS_DUAL_FEAS_TOL") {
-        if let Ok(f) = v.parse::<f64>() {
-            set_double_option(lib, highs, "dual_feasibility_tolerance", f);
-        }
+    if let Some(v) = env_trimmed("SURGE_HIGHS_PRIMAL_FEAS_TOL")
+        && let Ok(f) = v.parse::<f64>()
+    {
+        set_double_option(lib, highs, "primal_feasibility_tolerance", f);
     }
-    if let Some(v) = env_trimmed("SURGE_HIGHS_CROSSOVER") {
-        if let Some(flag) = parse_bool_flag(&v) {
-            set_string_option(lib, highs, "run_crossover", if flag { "on" } else { "off" });
-        }
+    if let Some(v) = env_trimmed("SURGE_HIGHS_DUAL_FEAS_TOL")
+        && let Ok(f) = v.parse::<f64>()
+    {
+        set_double_option(lib, highs, "dual_feasibility_tolerance", f);
+    }
+    if let Some(v) = env_trimmed("SURGE_HIGHS_CROSSOVER")
+        && let Some(flag) = parse_bool_flag(&v)
+    {
+        set_string_option(lib, highs, "run_crossover", if flag { "on" } else { "off" });
     }
 }
 
@@ -656,36 +1065,35 @@ fn apply_env_overrides_common(lib: &HighsLib, highs: *mut std::ffi::c_void) {
 /// * `SURGE_HIGHS_MIP_FEAS_TOL` (float)       → `mip_feasibility_tolerance`
 /// * `SURGE_HIGHS_MIP_REL_GAP` (float)        → `mip_rel_gap` (overrides caller)
 fn apply_env_overrides_mip(lib: &HighsLib, highs: *mut std::ffi::c_void) {
-    if let Some(v) = env_trimmed("SURGE_HIGHS_MIP_HEURISTIC") {
-        if let Ok(f) = v.parse::<f64>() {
-            set_double_option(lib, highs, "mip_heuristic_effort", f);
-        }
+    if let Some(v) = env_trimmed("SURGE_HIGHS_MIP_HEURISTIC")
+        && let Ok(f) = v.parse::<f64>()
+    {
+        set_double_option(lib, highs, "mip_heuristic_effort", f);
     }
-    if let Some(v) = env_trimmed("SURGE_HIGHS_MIP_DETECT_SYM") {
-        if let Some(flag) = parse_bool_flag(&v) {
-            set_bool_option(lib, highs, "mip_detect_symmetry", flag);
-        }
+    if let Some(v) = env_trimmed("SURGE_HIGHS_MIP_DETECT_SYM")
+        && let Some(flag) = parse_bool_flag(&v)
+    {
+        set_bool_option(lib, highs, "mip_detect_symmetry", flag);
     }
-    if let Some(v) = env_trimmed("SURGE_HIGHS_MIP_FEAS_TOL") {
-        if let Ok(f) = v.parse::<f64>() {
-            set_double_option(lib, highs, "mip_feasibility_tolerance", f);
-        }
+    if let Some(v) = env_trimmed("SURGE_HIGHS_MIP_FEAS_TOL")
+        && let Ok(f) = v.parse::<f64>()
+    {
+        set_double_option(lib, highs, "mip_feasibility_tolerance", f);
     }
-    if let Some(v) = env_trimmed("SURGE_HIGHS_MIP_REL_GAP") {
-        if let Ok(f) = v.parse::<f64>() {
-            set_double_option(lib, highs, "mip_rel_gap", f);
-        }
+    if let Some(v) = env_trimmed("SURGE_HIGHS_MIP_REL_GAP")
+        && let Ok(f) = v.parse::<f64>()
+    {
+        set_double_option(lib, highs, "mip_rel_gap", f);
     }
 }
 
 fn configure_presolve(lib: &HighsLib, highs: *mut std::ffi::c_void, _preserve_primal_start: bool) {
-    // Default: leave presolve at HiGHS's default ("choose", effectively on).
-    //
     // Historically surge forced presolve off whenever a primal_start was
     // provided because we worried the hint would be invalidated by presolve.
     // Empirically HiGHS postsolves the user-supplied MIP start correctly and
     // presolve is a massive win (8x+ on 73-bus SCUC: 139s → 17s), so we
-    // leave it on by default and only override when the env var says so.
+    // force it on by default and only override when the env var says so.
+    set_presolve_option(lib, highs, "on");
     if let Ok(value) = std::env::var("SURGE_HIGHS_PRESOLVE") {
         let normalized = value.trim().to_ascii_lowercase();
         let override_value = match normalized.as_str() {
@@ -724,6 +1132,34 @@ fn configure_mip_lp_solver(lib: &HighsLib, highs: *mut std::ffi::c_void) {
     // measured.  SURGE_HIGHS_SCALE_STRAT (applied later via
     // apply_env_overrides_common) still takes precedence.
     set_int_option(lib, highs, "simplex_scale_strategy", 4);
+}
+
+fn configure_large_mip_defaults(
+    lib: &HighsLib,
+    highs: *mut std::ffi::c_void,
+    n_col: usize,
+    n_row: usize,
+    integrality: &[HighsInt],
+) {
+    if env_trimmed("SURGE_HIGHS_LARGE_MIP_DEFAULTS")
+        .and_then(|value| parse_bool_flag(&value))
+        .is_some_and(|enabled| !enabled)
+    {
+        return;
+    }
+
+    let n_int = integrality.iter().filter(|&&value| value != 0).count();
+    if n_col < 100_000 || n_row < 100_000 || n_int < 1_000 {
+        return;
+    }
+
+    // Large SCUC-style MIPs solve at the root and spend most of their time in
+    // root presolve/LP work. HiGHS probing lifting is expensive on these models;
+    // disabling it improved the 2000-bus D1/D2 SCUC cases without objective
+    // degradation. Generic SURGE_HIGHS_OPTIONS overrides are applied later.
+    set_int_option(lib, highs, "mip_lifting_for_probing", 0);
+    set_double_option(lib, highs, "mip_heuristic_effort", 0.0);
+    set_bool_option(lib, highs, "mip_detect_symmetry", false);
 }
 
 fn apply_primal_start_hint(
@@ -1128,6 +1564,7 @@ unsafe fn solve_sparse_qp_inner(
     }
 
     apply_env_overrides_common(lib, highs);
+    apply_highs_passthrough_options(lib, highs);
 
     // Load the model.  For QP problems we use Highs_passModel, which passes
     // the LP and Hessian atomically so HiGHS knows from the start that it is
@@ -1257,7 +1694,9 @@ unsafe fn solve_sparse_qp_inner(
             } else {
                 None
             };
-            unsafe { (lib.Highs_destroy)(lp_highs) };
+            if !lp_highs.is_null() {
+                unsafe { (lib.Highs_destroy)(lp_highs) };
+            }
             ws
         } else {
             None
@@ -1352,7 +1791,7 @@ unsafe fn solve_sparse_qp_inner(
     //   by equality constraints, so their Hessian curvature does not affect the
     //   primal solution.
     //
-    // NOTE: `solver=ipm` is a no-op for QP — HiGHS 1.13.1 unconditionally routes
+    // NOTE: `solver=ipm` is a no-op for QP — HiGHS currently routes
     //   QP models to callSolveQp() (ASM) regardless of the solver option.
     if let Some((_, _, qv)) = qp_arrays {
         let q_min = qv
@@ -1581,6 +2020,7 @@ fn solve_sparse_mip_with_limit(
     tolerance: f64,
     time_limit_secs: Option<f64>,
     mip_rel_gap: Option<f64>,
+    mip_gap_schedule: Option<MipGapSchedule>,
     primal_start: Option<&LpPrimalStart>,
 ) -> Result<(SparseQpSolution, super::MipTrace), String> {
     let n_integer = integrality.iter().filter(|&&v| v != 0).count();
@@ -1646,6 +2086,7 @@ fn solve_sparse_mip_with_limit(
             tolerance,
             time_limit_secs,
             mip_rel_gap,
+            mip_gap_schedule,
             primal_start,
         );
 
@@ -1672,6 +2113,7 @@ unsafe fn solve_sparse_mip_inner(
     tolerance: f64,
     time_limit_secs: Option<f64>,
     mip_rel_gap: Option<f64>,
+    mip_gap_schedule: Option<MipGapSchedule>,
     primal_start: Option<&LpPrimalStart>,
 ) -> Result<(SparseQpSolution, super::MipTrace), String> {
     let solve_start = Instant::now();
@@ -1683,6 +2125,7 @@ unsafe fn solve_sparse_mip_inner(
     };
     configure_presolve(lib, highs, primal_start.is_some());
     configure_mip_lp_solver(lib, highs);
+    configure_large_mip_defaults(lib, highs, n_col, n_row, integrality);
 
     let objective_scale = objective_scale_factor(col_cost, None);
     let scaled_col_cost_storage = if objective_scale != 1.0 {
@@ -1717,18 +2160,33 @@ unsafe fn solve_sparse_mip_inner(
         unsafe { (lib.Highs_setDoubleOptionValue)(highs, time_opt.as_ptr(), limit) };
     }
 
-    // Set MIP relative gap.  When the caller provides an explicit target, use
-    // that.  Otherwise, for large warm-started UC models the HiGHS default
-    // 0.01% gap can spend a long time in root-node cut separation; fall back
-    // to a 2% gap in that case.
+    // Set MIP relative gap. When a schedule is supplied, the callback owns
+    // early termination, so the native gap must not be looser than any gap
+    // the schedule currently permits. If the schedule starts after t=0, use
+    // an exact native gap so HiGHS cannot auto-stop before the first scheduled
+    // breakpoint. Otherwise, caller `mip_rel_gap` wins; for large warm-started
+    // UC models with no explicit gap, fall back to 2%.
     {
-        let effective_gap = mip_rel_gap.or(
-            if matches!(primal_start, Some(LpPrimalStart::Dense(_))) && n_col >= 100_000 {
-                Some(0.02)
+        let effective_gap = if let Some(schedule) = mip_gap_schedule.as_ref() {
+            let schedule_floor = if schedule.target_at(0.0).is_some() {
+                schedule.min_gap()
             } else {
-                None
-            },
-        );
+                0.0
+            };
+            Some(
+                mip_rel_gap
+                    .map(|gap| gap.min(schedule_floor))
+                    .unwrap_or(schedule_floor),
+            )
+        } else {
+            mip_rel_gap.or(
+                if matches!(primal_start, Some(LpPrimalStart::Dense(_))) && n_col >= 100_000 {
+                    Some(0.02)
+                } else {
+                    None
+                },
+            )
+        };
         if let Some(gap) = effective_gap {
             let rel_gap_opt =
                 CString::new("mip_rel_gap").expect("static string contains no null bytes");
@@ -1746,6 +2204,7 @@ unsafe fn solve_sparse_mip_inner(
 
     apply_env_overrides_common(lib, highs);
     apply_env_overrides_mip(lib, highs);
+    apply_highs_passthrough_options(lib, highs);
 
     // Pass MIP model in one call (CSC format)
     let a_num_nz = a_value.len();
@@ -1772,13 +2231,18 @@ unsafe fn solve_sparse_mip_inner(
     if status < 0 {
         return Err(format!("Highs_passMip failed: status {status}"));
     }
+    write_highs_model_if_requested(lib, highs);
+    write_primal_start_if_requested(primal_start, n_col);
 
     apply_primal_start_hint(lib, highs, primal_start, n_col, "highs_mip_trace");
 
     let incumbent_capture = MipIncumbentCapture {
         best_solution: Mutex::new(None),
         interrupt_after_secs: time_limit_secs.filter(|limit| limit.is_finite() && *limit > 0.0),
+        progress_monitor: Mutex::new(mip_gap_schedule.map(MipProgressMonitor::new)),
+        objective_scale,
         interrupt_requested: AtomicBool::new(false),
+        schedule_interrupt_requested: AtomicBool::new(false),
     };
     let callback_registered = if let (Some(set_callback), Some(start_callback)) =
         (lib.Highs_setCallback, lib.Highs_startCallback)
@@ -1807,8 +2271,36 @@ unsafe fn solve_sparse_mip_inner(
         false
     };
 
+    struct HighsCallbackGuard<'a> {
+        lib: &'a HighsLib,
+        highs: *mut std::ffi::c_void,
+        active: bool,
+    }
+    impl Drop for HighsCallbackGuard<'_> {
+        fn drop(&mut self) {
+            if self.active
+                && let Some(stop_callback) = self.lib.Highs_stopCallback
+            {
+                unsafe {
+                    stop_callback(self.highs, CALLBACK_MIP_SOLUTION);
+                    stop_callback(self.highs, CALLBACK_MIP_IMPROVING_SOLUTION);
+                    stop_callback(self.highs, CALLBACK_MIP_LOGGING);
+                    stop_callback(self.highs, CALLBACK_MIP_INTERRUPT);
+                }
+            }
+        }
+    }
+    let _callback_guard = HighsCallbackGuard {
+        lib,
+        highs,
+        active: callback_registered,
+    };
+
     // Solve
     let run_status = unsafe { (lib.Highs_run)(highs) };
+    // Stop callbacks immediately after Highs_run so subsequent calls
+    // (extract_iis_detail, Highs_destroy) cannot fire into `incumbent_capture`.
+    drop(_callback_guard);
     if run_status == -1 {
         return Err("HiGHS MIP solver returned error status".into());
     }
@@ -1892,14 +2384,12 @@ unsafe fn solve_sparse_mip_inner(
         );
     }
 
-    if callback_registered {
-        if let Some(stop_callback) = lib.Highs_stopCallback {
-            unsafe {
-                stop_callback(highs, CALLBACK_MIP_SOLUTION);
-                stop_callback(highs, CALLBACK_MIP_IMPROVING_SOLUTION);
-                stop_callback(highs, CALLBACK_MIP_LOGGING);
-                stop_callback(highs, CALLBACK_MIP_INTERRUPT);
-            }
+    if callback_registered && let Some(stop_callback) = lib.Highs_stopCallback {
+        unsafe {
+            stop_callback(highs, CALLBACK_MIP_SOLUTION);
+            stop_callback(highs, CALLBACK_MIP_IMPROVING_SOLUTION);
+            stop_callback(highs, CALLBACK_MIP_LOGGING);
+            stop_callback(highs, CALLBACK_MIP_INTERRUPT);
         }
     }
 
@@ -1913,11 +2403,23 @@ unsafe fn solve_sparse_mip_inner(
         .is_some_and(|best_solution| best_solution.len() == n_col);
     let has_feasible_incumbent = mip_primal_bound.is_finite() || has_callback_incumbent;
 
-    if (time_limit_feasible || interrupted) && !has_feasible_incumbent {
-        let mut node_count: HighsInt = 0;
+    let read_mip_node_count = |highs_ptr: *mut std::ffi::c_void| -> u64 {
         let node_info =
             CString::new("mip_node_count").expect("static string contains no null bytes");
-        unsafe { (lib.Highs_getIntInfoValue)(highs, node_info.as_ptr(), &mut node_count) };
+        if let Some(get_i64) = lib.Highs_getInt64InfoValue {
+            let mut count64: i64 = 0;
+            let rc = unsafe { get_i64(highs_ptr, node_info.as_ptr(), &mut count64) };
+            if rc == STATUS_OK {
+                return count64.max(0) as u64;
+            }
+        }
+        let mut count32: HighsInt = 0;
+        unsafe { (lib.Highs_getIntInfoValue)(highs_ptr, node_info.as_ptr(), &mut count32) };
+        count32.max(0) as u64
+    };
+
+    if (time_limit_feasible || interrupted) && !has_feasible_incumbent {
+        let node_count = read_mip_node_count(highs);
         let cause = if interrupted {
             "interrupt"
         } else {
@@ -1977,9 +2479,7 @@ unsafe fn solve_sparse_mip_inner(
     let iter_info =
         CString::new("simplex_iteration_count").expect("static string contains no null bytes");
     unsafe { (lib.Highs_getIntInfoValue)(highs, iter_info.as_ptr(), &mut iters) };
-    let mut mip_node_count: HighsInt = 0;
-    let mip_info = CString::new("mip_node_count").expect("static string contains no null bytes");
-    unsafe { (lib.Highs_getIntInfoValue)(highs, mip_info.as_ptr(), &mut mip_node_count) };
+    let mip_node_count = read_mip_node_count(highs);
 
     // Pre-presolve model-size stats. HiGHS's integrality flag doesn't
     // distinguish Binary from Integer, so we treat any integer variable
@@ -2007,9 +2507,30 @@ unsafe fn solve_sparse_mip_inner(
         }
     }
 
-    let terminated_by = if model_status == MODEL_STATUS_OPTIMAL {
+    let final_gap = mip_gap.is_finite().then_some(mip_gap);
+    let final_time_secs = solve_start.elapsed().as_secs_f64();
+    let progress_monitor = incumbent_capture
+        .progress_monitor
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    let schedule_requested_interrupt = incumbent_capture
+        .schedule_interrupt_requested
+        .load(Ordering::Relaxed);
+    let schedule_terminated = schedule_requested_interrupt
+        || progress_monitor
+            .as_ref()
+            .is_some_and(MipProgressMonitor::has_terminated);
+    let time_limit_requested_interrupt = interrupted
+        && incumbent_capture
+            .interrupt_requested
+            .load(Ordering::Relaxed);
+
+    let terminated_by = if schedule_terminated {
+        super::MipTerminationReason::ScheduleGap
+    } else if model_status == MODEL_STATUS_OPTIMAL {
         super::MipTerminationReason::Optimal
-    } else if time_limit_feasible {
+    } else if time_limit_feasible || time_limit_requested_interrupt {
         super::MipTerminationReason::TimeLimit
     } else if model_status == MODEL_STATUS_INFEASIBLE {
         super::MipTerminationReason::Infeasible
@@ -2017,20 +2538,28 @@ unsafe fn solve_sparse_mip_inner(
         super::MipTerminationReason::Other
     };
 
+    let (schedule, events) = if let Some(monitor) = progress_monitor {
+        let monitor_trace =
+            monitor.into_trace(time_limit_secs, terminated_by, final_time_secs, final_gap);
+        (monitor_trace.schedule, monitor_trace.events)
+    } else {
+        (None, Vec::new())
+    };
+
     let trace = super::MipTrace {
-        schedule: None,
+        schedule,
         time_limit_secs,
-        final_gap: mip_gap.is_finite().then_some(mip_gap),
-        final_time_secs: solve_start.elapsed().as_secs_f64(),
+        final_gap,
+        final_time_secs,
         terminated_by,
-        events: Vec::new(),
+        events,
         n_vars: Some(n_col as u64),
         n_bin_vars: Some(n_bin_count),
         pre_fixed_bin_vars: Some(pre_fixed_bin_count),
         n_int_vars: Some(n_int_count),
         n_rows: Some(n_row as u64),
         n_nonzeros: Some(a_value.len() as u64),
-        node_count: Some(mip_node_count.max(0) as u64),
+        node_count: Some(mip_node_count),
         iter_count: Some(iters.max(0) as u64),
         // Prefer the MIP-tracker primal bound (B&B incumbent). Fall back
         // to `obj_val` (Highs_getInfoValue "objective_function_value") when
@@ -2055,7 +2584,7 @@ unsafe fn solve_sparse_mip_inner(
             row_dual: row_dual_out,
             col_dual: col_dual_out,
             objective: obj_val,
-            iterations: (iters.max(mip_node_count)) as u32,
+            iterations: (iters.max(0) as u64).max(mip_node_count) as u32,
             converged,
         },
         trace,
@@ -2068,8 +2597,8 @@ unsafe fn solve_sparse_mip_inner(
 
 /// HiGHS LP/QP/MIP solver (open-source, MIT license).
 ///
-/// Loaded at runtime via `libloading`. Install HiGHS as a system package
-/// (`brew install highs` / `apt install libhighs-dev`) or set `HIGHS_LIB_DIR`.
+/// Loaded at runtime via `libloading`. Surge first checks explicit env vars and
+/// a sibling local HiGHS source build before falling back to generic system paths.
 #[derive(Debug)]
 pub struct HiGHSLpSolver {
     lib: Arc<HighsLib>,
@@ -2127,6 +2656,7 @@ impl LpSolver for HiGHSLpSolver {
                 opts.tolerance,
                 opts.time_limit_secs,
                 opts.mip_rel_gap,
+                opts.mip_gap_schedule.clone(),
                 opts.primal_start.as_ref(),
             )?;
 

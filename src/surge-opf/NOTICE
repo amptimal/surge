@@ -30,3 +30,10 @@ KLU is a sparse LU factorization algorithm for circuit simulation problems.
 rayon (https://github.com/rayon-rs/rayon)
 Copyright (C) 2010 The Rust Project Developers
 Licensed under the MIT License and Apache License, Version 2.0.
+
+--------------------------------------------------------------------------------
+Xepa 0.1.0 (https://github.com/amptimal/xepa)
+Copyright (C) 2026 Amptimal LLC
+Required Notice: Copyright Amptimal LLC (https://amptimal.com)
+PolyForm Noncommercial 1.0.0 (https://polyformproject.org/licenses/noncommercial/1.0.0)
+Commercial licensing inquiries go to licensing@amptimal.com.

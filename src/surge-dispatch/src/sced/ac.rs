@@ -74,6 +74,7 @@ use crate::legacy::DispatchOptions;
 
 /// Result of a single AC-SCED period.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Default))]
 pub struct AcScedPeriodSolution {
     /// Generator real-power dispatch (MW), one per in-service generator in the
     /// original input network order.
@@ -205,6 +206,9 @@ pub struct AcScedPeriodSolution {
 /// NLP construction, PF warm-start, solution extraction) dominates.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AcScedPeriodTimings {
+    /// Accepted consumer ramp re-solves of this interval after the parallel pass.
+    #[serde(default)]
+    pub consumer_ramp_resolves: u32,
     /// `apply_period_operating_constraints` + target-tracking setup +
     /// warm-start injection — all network mutations before the OPF call.
     pub constraints_setup_secs: f64,
@@ -260,6 +264,29 @@ pub struct AcScedPeriodTimings {
     pub extract_secs: f64,
     /// Total wall-clock for the entire period (entry to return).
     pub period_total_secs: f64,
+}
+
+impl AcScedPeriodTimings {
+    /// Count work on the discarded parallel solution as well as the repair.
+    pub(crate) fn include_prior(&mut self, prior: &Self) {
+        self.consumer_ramp_resolves += prior.consumer_ramp_resolves + 1;
+        self.constraints_setup_secs += prior.constraints_setup_secs;
+        self.pf_warmstart_secs += prior.pf_warmstart_secs;
+        self.pf_attempts += prior.pf_attempts;
+        self.opf_total_secs += prior.opf_total_secs;
+        self.network_prep_secs += prior.network_prep_secs;
+        self.solve_setup_secs += prior.solve_setup_secs;
+        self.nlp_build_secs += prior.nlp_build_secs;
+        self.nlp_solve_secs += prior.nlp_solve_secs;
+        self.opf_extract_secs += prior.opf_extract_secs;
+        self.nlp_attempts += prior.nlp_attempts;
+        self.total_opf_calls += prior.total_opf_calls;
+        self.runtime_attempts += prior.runtime_attempts;
+        self.opf_inner_secs += prior.opf_inner_secs;
+        self.fallback_wall_secs += prior.fallback_wall_secs;
+        self.extract_secs += prior.extract_secs;
+        self.period_total_secs += prior.period_total_secs;
+    }
 }
 
 /// Per-period AC OPF solver stats: problem size, termination status,
@@ -642,7 +669,10 @@ fn fixed_off_generator_active_target_mw(
     period: usize,
     local_gen_idx: usize,
 ) -> Option<f64> {
-    const EPS_MW: f64 = 1e-9;
+    // Ignore roundoff from the commitment solve. A fixed-off generator
+    // must not receive its full Q range for a tiny numerical residual.
+    // Keep real startup and shutdown trajectory targets in service.
+    const EPS_MW: f64 = 1e-5;
     if problem_spec.period(period).is_committed(local_gen_idx) {
         return None;
     }
@@ -823,10 +853,9 @@ fn reclassify_period_local_bus_types(network: &mut Network) {
                     .buses
                     .iter_mut()
                     .find(|bus| bus.number == bus_number)
+                    && bus.bus_type != BusType::Isolated
                 {
-                    if bus.bus_type != BusType::Isolated {
-                        bus.bus_type = BusType::PQ;
-                    }
+                    bus.bus_type = BusType::PQ;
                 }
             }
             continue;
@@ -1112,9 +1141,17 @@ fn apply_ac_hvdc_warm_start_targets(
                 // collapsing to zero width would trigger the legacy
                 // `apply_request_hvdc_terminal_injections` Load path,
                 // which then double-counts with the synth Q generators.
-                let eps = 1e-6 * target_p_mw.abs().max(1.0);
-                lcc.p_dc_min_mw = target_p_mw - eps;
-                lcc.p_dc_max_mw = target_p_mw + eps;
+                // Keep the retry interval inside the original converter limits,
+                // including when an earlier retry supplied the target.
+                let lo = lcc.p_dc_min_mw;
+                let hi = lcc.p_dc_max_mw;
+                if lo <= hi {
+                    let pin = target_p_mw.clamp(lo, hi);
+                    let eps = 1e-6 * pin.abs().max(1.0);
+                    lcc.scheduled_setpoint = pin;
+                    lcc.p_dc_min_mw = (pin - eps).max(lo);
+                    lcc.p_dc_max_mw = (pin + eps).min(hi);
+                }
             }
         } else if let Some(vsc) = link.as_vsc_mut() {
             vsc.converter1.dc_setpoint = target_p_mw;
@@ -1246,7 +1283,7 @@ fn extract_ac_hvdc_dispatch_mw(
         .collect()
 }
 
-fn request_hvdc_uses_terminal_injections(problem_spec: DispatchProblemSpec<'_>) -> bool {
+pub(crate) fn request_hvdc_uses_terminal_injections(problem_spec: DispatchProblemSpec<'_>) -> bool {
     !problem_spec.hvdc_links.is_empty()
         && (!problem_spec.ac_hvdc_warm_start_p_mw.is_empty()
             || !problem_spec.fixed_hvdc_dispatch_mw.is_empty())
@@ -1395,6 +1432,11 @@ fn apply_period_dispatchable_load_economics(
             );
         dispatchable_load.p_sched_pu = p_sched_pu;
         dispatchable_load.p_max_pu = p_max_pu;
+        // Keep the original scheduled baseline for curtailment costs.
+        if let Some(&Some([lo, hi])) = problem_spec.ac_load_bounds.get(dl_index) {
+            dispatchable_load.p_min_pu = lo;
+            dispatchable_load.p_max_pu = hi;
+        }
         dispatchable_load.q_sched_pu = q_sched_pu;
         dispatchable_load.q_min_pu = q_min_pu;
         dispatchable_load.q_max_pu = q_max_pu;
@@ -2562,26 +2604,26 @@ pub(crate) fn solve_ac_sced_with_problem_spec(
     .period_solution)
 }
 
-pub(crate) fn solve_ac_sced_with_problem_spec_artifacts(
+pub(crate) fn prepare_ac_interval(
     network: &Network,
     problem_spec: DispatchProblemSpec<'_>,
-    ac_opf: &AcOpfOptions,
     base_runtime: &AcOpfRuntime,
     context: DispatchPeriodContext<'_>,
-    previous_solution: Option<&OpfSolution>,
-) -> Result<AcScedPeriodArtifacts, ScedError> {
-    let start = Instant::now();
-    let period_spec = problem_spec.period(context.period);
-    let original_in_service_generator_indices: Vec<usize> = network
-        .generators
-        .iter()
-        .enumerate()
-        .filter(|(_, generator)| generator.in_service)
-        .map(|(index, _)| index)
-        .collect();
-
+) -> Result<(Network, AcOpfRuntime), ScedError> {
     let mut net = network.clone();
     let local_gen_index_by_global = original_local_gen_index_by_global(network);
+    if !problem_spec.cleared_branch_states.is_empty() {
+        let states = problem_spec
+            .cleared_branch_states
+            .get(context.period)
+            .filter(|s| s.len() == net.branches.len())
+            .ok_or_else(|| {
+                ScedError::InvalidInput("invalid AC branch schedule dimensions".into())
+            })?;
+        for (branch, &on) in net.branches.iter_mut().zip(states) {
+            branch.in_service = on;
+        }
+    }
     apply_period_operating_constraints(&mut net, network, problem_spec, context);
     if let Some(summary) =
         invalid_generator_bounds_summary(&net, context, &local_gen_index_by_global)
@@ -2606,6 +2648,28 @@ pub(crate) fn solve_ac_sced_with_problem_spec_artifacts(
         context.period,
         &local_gen_index_by_global,
     );
+    Ok((net, base_runtime))
+}
+
+pub(crate) fn solve_ac_sced_with_problem_spec_artifacts(
+    network: &Network,
+    problem_spec: DispatchProblemSpec<'_>,
+    ac_opf: &AcOpfOptions,
+    base_runtime: &AcOpfRuntime,
+    context: DispatchPeriodContext<'_>,
+    previous_solution: Option<&OpfSolution>,
+) -> Result<AcScedPeriodArtifacts, ScedError> {
+    let start = Instant::now();
+    let period_spec = problem_spec.period(context.period);
+    let original_in_service_generator_indices: Vec<usize> = network
+        .generators
+        .iter()
+        .enumerate()
+        .filter(|(_, generator)| generator.in_service)
+        .map(|(index, _)| index)
+        .collect();
+
+    let (net, base_runtime) = prepare_ac_interval(network, problem_spec, base_runtime, context)?;
     let constraints_setup_secs = start.elapsed().as_secs_f64();
 
     // Build list of in-service storage generators: (global_gen_index, &Generator)
@@ -2676,6 +2740,35 @@ pub(crate) fn solve_ac_sced_with_problem_spec_artifacts(
                 .unwrap_or(false)
         })
     };
+    // Adaptive native horizon starts already have a scheduled
+    // dispatch and a second AC projection phase. Do not run up to
+    // four independent PF searches before each speculative start.
+    // Keep caller-provided warm starts and all ordinary SCED paths.
+    let candidates = |network: &Network| {
+        let native = || {
+            base_runtime.nlp_solver.as_ref().map_or_else(
+                || {
+                    matches!(
+                        std::env::var("SURGE_NLP_SOLVER")
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "" | "auto" | "default" | "native" | "ipm" | "surge-ipm"
+                    )
+                },
+                |s| s.name() == "Surge-IPM",
+            )
+        };
+        if previous_solution.is_none()
+            && ac_opf.piecewise_linear_epigraph
+            && std::env::var("SURGE_AC_ADAPTIVE_SEEDS").as_deref() == Ok("1")
+            && native()
+        {
+            vec![base_runtime.clone()]
+        } else {
+            sequential_ac_runtime_candidates(&base_runtime, network, previous_solution)
+        }
+    };
     let (
         solve_net,
         solve_opts,
@@ -2705,7 +2798,7 @@ pub(crate) fn solve_ac_sced_with_problem_spec_artifacts(
         }
         validate_ac_period_generator_economics(&net, problem_spec, context.period)?;
         let t_pf = Instant::now();
-        let runtimes = sequential_ac_runtime_candidates(&base_runtime, &net, previous_solution);
+        let runtimes = candidates(&net);
         let n_pf = runtimes.len() as u32;
         let pf_ws = t_pf.elapsed().as_secs_f64();
         let t_opf = Instant::now();
@@ -2732,8 +2825,7 @@ pub(crate) fn solve_ac_sced_with_problem_spec_artifacts(
         }
         validate_ac_period_generator_economics(&net_pass, problem_spec, context.period)?;
         let t_pf = Instant::now();
-        let runtimes =
-            sequential_ac_runtime_candidates(&base_runtime, &net_pass, previous_solution);
+        let runtimes = candidates(&net_pass);
         let n_pf = runtimes.len() as u32;
         let pf_ws = t_pf.elapsed().as_secs_f64();
         let t_opf = Instant::now();
@@ -2758,6 +2850,57 @@ pub(crate) fn solve_ac_sced_with_problem_spec_artifacts(
 
     // Update SoC
     let new_soc = update_soc(&units, &soc_mwh, &net_mw, dt);
+
+    // Drill into the OpfSolution's per-solve timings for NLP build/solve
+    // breakdown. The fallback path through `solve_ac_opf_with_runtime_fallbacks`
+    // may have tried multiple runtimes; only the successful one's timings
+    // are carried on the final `OpfSolution`.
+    let opf_timings = sol.ac_opf_timings.as_ref();
+    let timings = AcScedPeriodTimings {
+        consumer_ramp_resolves: 0,
+        constraints_setup_secs,
+        pf_warmstart_secs,
+        pf_attempts,
+        opf_total_secs,
+        network_prep_secs: opf_timings.map(|t| t.network_prep_secs).unwrap_or(0.0),
+        solve_setup_secs: opf_timings.map(|t| t.solve_setup_secs).unwrap_or(0.0),
+        nlp_build_secs: opf_timings.map(|t| t.nlp_build_secs).unwrap_or(0.0),
+        nlp_solve_secs: opf_timings.map(|t| t.nlp_solve_secs).unwrap_or(0.0),
+        opf_extract_secs: opf_timings.map(|t| t.extract_secs).unwrap_or(0.0),
+        nlp_attempts: opf_timings.map(|t| t.nlp_attempts).unwrap_or(1),
+        total_opf_calls: fallback_stats.total_opf_calls,
+        runtime_attempts: fallback_stats.runtime_attempts,
+        winning_attempt: fallback_stats.winning_attempt,
+        opf_inner_secs: sol.solve_time_secs,
+        fallback_wall_secs: fallback_stats.total_opf_wall_secs,
+        extract_secs: 0.,
+        period_total_secs: start.elapsed().as_secs_f64(),
+    };
+
+    Ok(extract_ac_interval(
+        &solve_net,
+        problem_spec,
+        context.period,
+        &original_in_service_generator_indices,
+        sol,
+        net_mw,
+        new_soc,
+        timings,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_ac_interval(
+    solve_net: &Network,
+    problem_spec: DispatchProblemSpec<'_>,
+    period: usize,
+    original_in_service_generator_indices: &[usize],
+    sol: OpfSolution,
+    net_mw: Vec<f64>,
+    new_soc: Vec<f64>,
+    mut timings: AcScedPeriodTimings,
+) -> AcScedPeriodArtifacts {
+    let elapsed = timings.period_total_secs;
     let t_extract = Instant::now();
     let solve_in_service_generator_indices: Vec<usize> = solve_net
         .generators
@@ -2835,13 +2978,8 @@ pub(crate) fn solve_ac_sced_with_problem_spec_artifacts(
         bus_angle_rad: sol.power_flow.voltage_angle_rad.clone(),
         storage_soc_mwh: new_soc,
         storage_net_mw: net_mw,
-        dr_results: extract_ac_dispatchable_load_results(&solve_net, &sol),
-        hvdc_dispatch_mw: extract_ac_hvdc_dispatch_mw(
-            &solve_net,
-            problem_spec,
-            context.period,
-            Some(&sol),
-        ),
+        dr_results: extract_ac_dispatchable_load_results(solve_net, &sol),
+        hvdc_dispatch_mw: extract_ac_hvdc_dispatch_mw(solve_net, problem_spec, period, Some(&sol)),
         hvdc_band_dispatch_mw: problem_spec.hvdc_links.iter().map(|_| Vec::new()).collect(),
         tap_dispatch: sol.devices.tap_dispatch.clone(),
         phase_dispatch: sol.devices.phase_dispatch.clone(),
@@ -2861,45 +2999,20 @@ pub(crate) fn solve_ac_sced_with_problem_spec_artifacts(
         vm_slack_low_pu: sol.vm_slack_low_pu.clone(),
         angle_diff_slack_high_rad: sol.angle_diff_slack_high_rad.clone(),
         angle_diff_slack_low_rad: sol.angle_diff_slack_low_rad.clone(),
-        solve_time_secs: start.elapsed().as_secs_f64(),
+        solve_time_secs: elapsed + t_extract.elapsed().as_secs_f64(),
         iterations: sol.iterations.unwrap_or(0),
     };
 
-    let extract_secs = t_extract.elapsed().as_secs_f64();
+    timings.extract_secs += t_extract.elapsed().as_secs_f64();
+    timings.period_total_secs += t_extract.elapsed().as_secs_f64();
+    let opf_stats = AcOpfStats::from_opf_solution(&sol, period as u32, None);
 
-    // Drill into the OpfSolution's per-solve timings for NLP build/solve
-    // breakdown. The fallback path through `solve_ac_opf_with_runtime_fallbacks`
-    // may have tried multiple runtimes; only the successful one's timings
-    // are carried on the final `OpfSolution`.
-    let opf_timings = sol.ac_opf_timings.as_ref();
-    let timings = AcScedPeriodTimings {
-        constraints_setup_secs,
-        pf_warmstart_secs,
-        pf_attempts,
-        opf_total_secs,
-        network_prep_secs: opf_timings.map(|t| t.network_prep_secs).unwrap_or(0.0),
-        solve_setup_secs: opf_timings.map(|t| t.solve_setup_secs).unwrap_or(0.0),
-        nlp_build_secs: opf_timings.map(|t| t.nlp_build_secs).unwrap_or(0.0),
-        nlp_solve_secs: opf_timings.map(|t| t.nlp_solve_secs).unwrap_or(0.0),
-        opf_extract_secs: opf_timings.map(|t| t.extract_secs).unwrap_or(0.0),
-        nlp_attempts: opf_timings.map(|t| t.nlp_attempts).unwrap_or(1),
-        total_opf_calls: fallback_stats.total_opf_calls,
-        runtime_attempts: fallback_stats.runtime_attempts,
-        winning_attempt: fallback_stats.winning_attempt,
-        opf_inner_secs: sol.solve_time_secs,
-        fallback_wall_secs: fallback_stats.total_opf_wall_secs,
-        extract_secs,
-        period_total_secs: start.elapsed().as_secs_f64(),
-    };
-
-    let opf_stats = AcOpfStats::from_opf_solution(&sol, context.period as u32, None);
-
-    Ok(AcScedPeriodArtifacts {
+    AcScedPeriodArtifacts {
         period_solution,
         opf_solution: sol,
         timings,
         opf_stats,
-    })
+    }
 }
 
 /// Solve a multi-period AC-SCED sequentially.
@@ -3757,6 +3870,7 @@ mod tests {
                     q_min_mvar: None,
                     q_max_mvar: None,
                 }],
+                ..Default::default()
             },
             ..crate::request::DispatchInput::default()
         };
@@ -5180,6 +5294,8 @@ mod tests {
             StorageDispatchMode::CostMinimization,
             soc0,
         );
+        // The storage inverter shares the existing slack generator's regulated bus.
+        net.generators[gi].voltage_setpoint_pu = net.generators[0].voltage_setpoint_pu;
         net.generators[gi]
             .storage
             .as_mut()

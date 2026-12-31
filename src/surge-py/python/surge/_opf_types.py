@@ -341,8 +341,8 @@ class DcOpfRuntime:
     Attributes:
         tolerance: LP solver convergence tolerance. Default 1e-8.
         max_iterations: LP solver iteration limit. Default 200.
-        lp_solver: Override LP backend. None (default) uses HiGHS.
-            Options: "highs", "gurobi", "cplex", "copt".
+        lp_solver: Override LP backend. None (default) uses Xepa (built-in).
+            Options: "default", "xepa", "highs", "gurobi", "cplex", "copt".
         warm_start_theta: Optional starting-point bus voltage angles
             (radians) for LP warm-start support.
     """
@@ -697,8 +697,8 @@ class ScopfRuntime:
             Default 20.
         max_cuts_per_iteration: Maximum violated contingency-branch
             pairs added per iteration. Default 100.
-        lp_solver: LP backend for DC-SCOPF. None (default) uses HiGHS.
-            Options: "highs", "gurobi", "cplex", "copt".
+        lp_solver: LP backend for DC-SCOPF. None (default) uses Xepa (built-in).
+            Options: "default", "xepa", "highs", "gurobi", "cplex", "copt".
         nlp_solver: NLP backend for AC-SCOPF. None (default) uses the
             best available runtime backend. Current priority is "copt",
             then "ipopt", then "gurobi".
@@ -834,8 +834,8 @@ class TransmissionSwitchingRuntime:
 
     Attributes:
         tolerance: Solver convergence tolerance. Default 1e-6.
-        lp_solver: Override LP/MIP backend. None (default) uses HiGHS.
-            Options: "highs", "gurobi", "cplex", "copt".
+        lp_solver: Override LP/MIP backend. None (default) uses Xepa (built-in).
+            Options: "default", "xepa", "highs", "gurobi", "cplex", "copt".
         time_limit_secs: MIP solver time limit in seconds. Default 300.
         mip_gap: MIP optimality gap tolerance. Default 0.01 (1%).
         max_iterations: Solver iteration limit. Default 1000.
