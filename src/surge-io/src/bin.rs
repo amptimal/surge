@@ -914,12 +914,27 @@ impl NetworkExtras {
     }
 }
 
+/// Maximum `.surge.bin` file size read from disk (1 GiB).
+const MAX_SURGE_BIN_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Load a binary network file from disk.
 pub fn load(path: impl AsRef<Path>) -> Result<Network, Error> {
+    let path = path.as_ref();
     let file = std::fs::File::open(path)?;
-    let mut reader = BufReader::new(file);
+    let reader = BufReader::new(file);
     let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
+    reader
+        .take(MAX_SURGE_BIN_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SURGE_BIN_BYTES {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "binary network file {} exceeds {MAX_SURGE_BIN_BYTES} byte limit",
+                path.display()
+            ),
+        )));
+    }
     loads(&bytes)
 }
 
@@ -1162,7 +1177,8 @@ fn encode_strings(table: StringTable) -> Section {
 
 fn decode_strings(section: SectionView<'_>) -> Result<StringTable, Error> {
     let mut reader = Reader::new(section.payload);
-    let mut values = Vec::with_capacity(section.count as usize);
+    // Bound pre-allocation by payload size (each string carries at least a 4-byte length prefix).
+    let mut values = Vec::with_capacity((section.count as usize).min(section.payload.len() / 4));
     for _ in 0..section.count {
         let bytes = read_bytes(&mut reader)?;
         let value = String::from_utf8(bytes)
@@ -1230,7 +1246,7 @@ fn encode_buses(buses: &[Bus], strings: &mut StringTableBuilder) -> Vec<u8> {
 
 fn decode_buses(section: SectionView<'_>, strings: &StringTable) -> Result<Vec<Bus>, Error> {
     let mut reader = Reader::new(section.payload);
-    let mut buses = Vec::with_capacity(section.count as usize);
+    let mut buses = Vec::with_capacity((section.count as usize).min(section.payload.len() / 32));
     for _ in 0..section.count {
         let bus = Bus {
             number: reader.u32()?,
@@ -1386,7 +1402,7 @@ fn encode_branches(branches: &[Branch], strings: &mut StringTableBuilder) -> Vec
 
 fn decode_branches(section: SectionView<'_>, strings: &StringTable) -> Result<Vec<Branch>, Error> {
     let mut reader = Reader::new(section.payload);
-    let mut branches = Vec::with_capacity(section.count as usize);
+    let mut branches = Vec::with_capacity((section.count as usize).min(section.payload.len() / 32));
     for _ in 0..section.count {
         let from_bus = reader.u32()?;
         let to_bus = reader.u32()?;
@@ -1740,7 +1756,8 @@ fn decode_generators(
     strings: &StringTable,
 ) -> Result<Vec<Generator>, Error> {
     let mut reader = Reader::new(section.payload);
-    let mut generators = Vec::with_capacity(section.count as usize);
+    let mut generators =
+        Vec::with_capacity((section.count as usize).min(section.payload.len() / 32));
     for _ in 0..section.count {
         let id = strings.resolve(reader.u32()?)?.to_string();
         let bus = reader.u32()?;
@@ -1986,7 +2003,7 @@ fn encode_loads(loads: &[Load], strings: &mut StringTableBuilder) -> Vec<u8> {
 
 fn decode_loads(section: SectionView<'_>, strings: &StringTable) -> Result<Vec<Load>, Error> {
     let mut reader = Reader::new(section.payload);
-    let mut loads = Vec::with_capacity(section.count as usize);
+    let mut loads = Vec::with_capacity((section.count as usize).min(section.payload.len() / 16));
     for _ in 0..section.count {
         let bus = reader.u32()?;
         let id = strings.resolve(reader.u32()?)?.to_string();

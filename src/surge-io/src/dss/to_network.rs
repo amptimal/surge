@@ -238,13 +238,45 @@ fn process_command(
 
         DssCommand::Redirect { path } | DssCommand::Compile { path } => {
             if let Some(base) = base_dir {
-                let file_path = base.join(path);
-                let content =
-                    std::fs::read_to_string(&file_path).map_err(|source| DssParseError::Io {
+                let candidate_rel = std::path::Path::new(path);
+                if candidate_rel
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(DssParseError::Io {
+                        path: path.clone(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "OpenDSS Redirect/Compile path escapes base directory",
+                        ),
+                    });
+                }
+                let file_path = base.join(candidate_rel);
+                let canon_base =
+                    std::fs::canonicalize(base).map_err(|source| DssParseError::Io {
+                        path: base.to_string_lossy().to_string(),
+                        source,
+                    })?;
+                let canon_file =
+                    std::fs::canonicalize(&file_path).map_err(|source| DssParseError::Io {
                         path: file_path.to_string_lossy().to_string(),
                         source,
                     })?;
-                let child_base = file_path.parent().unwrap_or(base);
+                if !canon_file.starts_with(&canon_base) {
+                    return Err(DssParseError::Io {
+                        path: file_path.to_string_lossy().to_string(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "OpenDSS Redirect/Compile path escapes base directory",
+                        ),
+                    });
+                }
+                let content =
+                    std::fs::read_to_string(&canon_file).map_err(|source| DssParseError::Io {
+                        path: canon_file.to_string_lossy().to_string(),
+                        source,
+                    })?;
+                let child_base = canon_file.parent().unwrap_or(base);
                 process_dss_content(
                     &content,
                     Some(child_base),
@@ -277,7 +309,14 @@ fn apply_geometry_cond_properties(
     for (k, v) in props {
         match k.to_lowercase().as_str() {
             "cond" => {
-                current_cond = v.trim().parse::<usize>().ok().map(|n| n - 1); // convert to 0-based
+                // OpenDSS conductor indices are 1-based; guard against 0 (underflow)
+                // and absurdly large indices (OOM in LineGeometryData::set_cond_*).
+                current_cond = v
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .filter(|&idx| idx < 64);
             }
             "x" => {
                 if let Some(idx) = current_cond {

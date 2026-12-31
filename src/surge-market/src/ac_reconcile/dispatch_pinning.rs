@@ -115,6 +115,13 @@ pub fn apply_producer_dispatch_pinning(
     source_solution: &DispatchSolution,
     config: &ProducerDispatchPinning,
 ) {
+    let joint = request.formulation() == surge_dispatch::Formulation::Ac
+        && request.coupling() == surge_dispatch::IntervalCoupling::TimeCoupled;
+    let derive_offline = joint
+        && matches!(
+            request.network().commitment_transitions.trajectory_mode,
+            surge_dispatch::CommitmentTrajectoryMode::OfflineTrajectory
+        );
     let timeline = request.timeline().clone();
     let periods = timeline.periods;
     let source_periods = source_solution.periods();
@@ -157,7 +164,7 @@ pub fn apply_producer_dispatch_pinning(
         let existing_min = entry.p_min_mw.clone();
         let existing_max = entry.p_max_mw.clone();
 
-        if is_anchor && !is_producer_static {
+        if !joint && is_anchor && !is_producer_static {
             // Leave the profile's P bounds untouched.
             continue;
         }
@@ -186,7 +193,15 @@ pub fn apply_producer_dispatch_pinning(
             let offline_trajectory_active = !committed && target_p_mw > 1e-9;
             let is_trajectory_period = startup_shutdown || offline_trajectory_active;
 
-            if is_trajectory_period {
+            // Keep the physical ceiling available for the offline output
+            // reconstructed by coupled AC. A rounded DC target here would
+            // clip the exact trajectory even after fixing the warm start.
+            if derive_offline && !committed {
+                new_min.push(0.);
+                new_max.push(physical_ub);
+                continue;
+            }
+            if (!joint && is_trajectory_period) || offline_trajectory_active {
                 let floor = if relax_this_resource || offline_trajectory_active {
                     0.0
                 } else {
@@ -199,7 +214,7 @@ pub fn apply_producer_dispatch_pinning(
                 continue;
             }
 
-            if !is_bandable {
+            if !joint && !is_bandable {
                 // Tight pin at DC target, clamped into the physical
                 // envelope. When the pre-pinned request has already
                 // narrowed `[p_min, p_max]` below the DC target (e.g.
@@ -230,6 +245,10 @@ pub fn apply_producer_dispatch_pinning(
             let mut lower = (target_p_mw - band_mw).max(floor);
             let mut upper = (target_p_mw + band_mw).min(physical_ub);
 
+            if joint {
+                lower = physical_lb;
+                upper = physical_ub;
+            }
             if config.apply_reserve_shrink {
                 let mut up_award_mw = 0.0;
                 let mut down_award_mw = 0.0;
@@ -268,7 +287,7 @@ pub fn apply_producer_dispatch_pinning(
             // boundary, so the tightening collapses the band to a
             // single point (the source target itself), which is
             // exactly the behaviour we want.
-            if let Some(limits) = config.ramp_limits_mw_per_hr.get(&resource_id) {
+            if !joint && let Some(limits) = config.ramp_limits_mw_per_hr.get(&resource_id) {
                 let dt_curr = dt_for_period(period_idx);
                 if period_idx > 0 {
                     let prev_target = dispatch_targets

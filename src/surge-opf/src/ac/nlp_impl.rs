@@ -48,6 +48,26 @@ impl NlpProblem for AcOpfProblem<'_> {
         self.mapping.n_con + self.cuts.len()
     }
 
+    fn constraint_label(&self, row: usize) -> String {
+        let n = self.mapping.n_bus;
+        if row < 2 * n {
+            let kind = if row < n { "P" } else { "Q" };
+            return format!("{kind}_balance bus={}", self.network.buses[row % n].number);
+        }
+        let flow = row - 2 * n;
+        let count = self.branch_admittances.len();
+        if flow < 2 * count {
+            let side = if flow < count { "from" } else { "to" };
+            let branch = self.mapping.constrained_branches[flow % count];
+            let br = &self.network.branches[branch];
+            return format!(
+                "thermal_{side} branch={branch} buses={}->{}",
+                br.from_bus, br.to_bus
+            );
+        }
+        format!("AC row={row}")
+    }
+
     fn var_bounds(&self) -> (Vec<f64>, Vec<f64>) {
         let m = &self.mapping;
         let mut lb = vec![0.0; m.n_var];
@@ -79,12 +99,12 @@ impl NlpProblem for AcOpfProblem<'_> {
         for i in 0..m.n_bus {
             let idx = m.vm_var(i);
             let regulated_target = self.regulated_bus_vm_targets[i];
-            if self.enforce_regulated_bus_vm_targets {
-                if let Some(target_vm) = regulated_target {
-                    lb[idx] = target_vm;
-                    ub[idx] = target_vm;
-                    continue;
-                }
+            if self.enforce_regulated_bus_vm_targets
+                && let Some(target_vm) = regulated_target
+            {
+                lb[idx] = target_vm;
+                ub[idx] = target_vm;
+                continue;
             }
             if m.has_voltage_slacks() {
                 // Widen Vm bounds to allow slack variables room.
@@ -527,7 +547,9 @@ impl NlpProblem for AcOpfProblem<'_> {
             let penalty = dt * self.thermal_limit_slack_penalty_per_mva * self.base_mva;
             for ci in 0..self.branch_admittances.len() {
                 cost += penalty * x[m.thermal_slack_from_var(ci)];
-                cost += penalty * x[m.thermal_slack_to_var(ci)];
+                if !m.shared_thermal_slack() {
+                    cost += penalty * x[m.thermal_slack_to_var(ci)];
+                }
             }
         }
         if m.has_p_bus_balance_slacks() {
@@ -902,7 +924,7 @@ impl NlpProblem for AcOpfProblem<'_> {
         // residual (Q_calc already includes y-bus shunts; b_sw is additive).
         //
         //   Q-balance:  Q_calc[k] - Σ Qg + Qd/base = 0
-        //   With shunt:  Q_calc[k] + b_sw*Vm[k]² - Σ Qg + Qd/base = 0
+        //   With shunt:  Q_calc[k] - b_sw*Vm[k]² - Σ Qg + Qd/base = 0
         //   → correction: g[n_bus + k] -= b_sw * vm[k]²
         if self.optimize_switched_shunts {
             for i in 0..m.n_sw {
@@ -2161,6 +2183,26 @@ impl NlpProblem for AcOpfProblem<'_> {
                 values[jidx] += val;
             }
         };
+        // Variable shunts are absent from the fixed Y-bus. Each contributes
+        // -b V² to Q, including when several devices share a bus.
+        let mut shunt_voltage = |k: usize, b: f64| {
+            apply_correction(
+                (m.n_bus + k) as i32,
+                Some(m.vm_var(k)),
+                -2. * b * vm[k],
+                values,
+            );
+        };
+        if self.optimize_switched_shunts {
+            for i in 0..m.n_sw {
+                shunt_voltage(m.switched_shunt_bus_idx[i], x[m.sw_var(i)]);
+            }
+        }
+        if self.optimize_svc {
+            for i in 0..m.n_svc {
+                shunt_voltage(m.svc_devices[i].bus_idx, x[m.svc_var(i)]);
+            }
+        }
         let apply_branch_correction = |br_idx: usize,
                                        dg_ff: f64,
                                        db_ff: f64,
@@ -3170,9 +3212,7 @@ impl NlpProblem for AcOpfProblem<'_> {
                         let vmk = m.vm_var(k);
                         // d²L/(dVm[k] · db_sw_i) = λ_Q[k] * (-2·Vm[k])
                         add(vmk, sw_var, lq_k * (-2.0 * vm[k]));
-                        // (b_sw_i, b_sw_i) diagonal: value is 0 (constraint linear in b_sw)
-                        // but entry is in hess_map; just add 0 — no-op, already zero-init
-                        let _ = sw_var; // suppress warning
+                        add(vmk, vmk, -2. * lq_k * x[sw_var]);
                     }
                 }
             }
@@ -3187,6 +3227,7 @@ impl NlpProblem for AcOpfProblem<'_> {
                         let svc_v = m.svc_var(i);
                         let vmk = m.vm_var(k);
                         add(vmk, svc_v, lq_k * (-2.0 * vm[k]));
+                        add(vmk, vmk, -2. * lq_k * x[svc_v]);
                     }
                 }
             }

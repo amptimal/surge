@@ -412,9 +412,9 @@ impl DcNetwork {
                 let v_from = self.v_dc[c.from_dc_bus];
                 let v_to = self.v_dc[c.to_dc_bus];
                 let g = c.conductance();
-                // I²R = G*(V_from - V_to)² (since R = 1/G, I = G*(V_from-V_to))
-                let i_dc = g * (v_from - v_to);
-                i_dc * i_dc / g // = (V_from - V_to)² * G = I² * R
+                // I²R = G*(V_from - V_to)² — avoids 0/0 NaN when g == 0.
+                let dv = v_from - v_to;
+                g * dv * dv
             })
             .collect();
 

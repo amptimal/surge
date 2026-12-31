@@ -316,7 +316,10 @@ impl KluSolver {
         if self.numeric.is_null() {
             return Err(SparseError::NotFactorized);
         }
-        let expected = self.dim as usize * nrhs;
+        let nrhs_i32 = try_usize_to_i32("nrhs", nrhs)?;
+        let expected = (self.dim as usize)
+            .checked_mul(nrhs)
+            .ok_or(SparseError::SizeOverflow { what: "dim * nrhs" })?;
         if rhs.len() != expected {
             return Err(SparseError::RhsLengthMismatch {
                 expected,
@@ -326,7 +329,6 @@ impl KluSolver {
         if nrhs == 0 {
             return Ok(());
         }
-        let nrhs_i32 = try_usize_to_i32("nrhs", nrhs)?;
         let ok = unsafe {
             klu_solve(
                 self.symbolic,

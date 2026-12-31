@@ -358,6 +358,24 @@ impl<'a> AcOpfProblem<'a> {
         dc_opf_angles: Option<&[f64]>,
         constrained_branches_override: Option<Vec<usize>>,
     ) -> Result<Self, AcOpfError> {
+        Self::with_thermal_pricing(
+            network,
+            options,
+            context,
+            dc_opf_angles,
+            constrained_branches_override,
+            false,
+        )
+    }
+
+    pub(super) fn with_thermal_pricing(
+        network: &'a Network,
+        options: &AcOpfOptions,
+        context: &AcOpfRunContext,
+        dc_opf_angles: Option<&[f64]>,
+        constrained_branches_override: Option<Vec<usize>>,
+        shared_thermal_slack: bool,
+    ) -> Result<Self, AcOpfError> {
         let net_context = OpfNetworkContext::for_ac(network)?;
         let bus_map = net_context.bus_map.clone();
         let regulated_bus_vm_targets = build_regulated_bus_vm_targets(network, &bus_map)?;
@@ -482,6 +500,7 @@ impl<'a> AcOpfProblem<'a> {
             options.bus_reactive_power_balance_slack_penalty_per_mvar > 0.0,
             options.voltage_magnitude_slack_penalty_per_pu > 0.0,
             options.thermal_limit_slack_penalty_per_mva > 0.0 && options.enforce_thermal_limits,
+            shared_thermal_slack,
             options.angle_difference_slack_penalty_per_rad > 0.0 && options.enforce_angle_limits,
             options.enforce_flowgates,
             options.enforce_capability_curves,
@@ -863,7 +882,7 @@ impl<'a> AcOpfProblem<'a> {
             .map(|(idx, (&r, &c))| ((r, c), idx))
             .collect();
 
-        Ok(Self {
+        let mut problem = Self {
             network,
             ybus,
             mapping,
@@ -913,7 +932,35 @@ impl<'a> AcOpfProblem<'a> {
             bus_qd_mvar: network.bus_load_q_mvar(),
             vm_max_orig_pu,
             vm_min_orig_pu,
-        })
+        };
+        if options.balance_ac_start {
+            problem.balance_initial_injections();
+        }
+        Ok(problem)
+    }
+
+    // After replacing DC voltages, the scheduled injections can be very
+    // far from the AC flows. Use available local P/Q range once, without
+    // changing bounds or counting the same mismatch at multiple machines.
+    fn balance_initial_injections(&mut self) {
+        use crate::nlp::NlpProblem;
+        let (lo, hi) = self.var_bounds();
+        let mut mismatch = vec![0.; self.n_constraints()];
+        self.eval_constraints(&self.x0, &mut mismatch);
+        let m = &self.mapping;
+        for i in 0..m.n_bus {
+            for &j in &m.bus_gen_map[i] {
+                for (col, row) in [(m.pg_var(j), i), (m.qg_var(j), m.n_bus + i)] {
+                    if lo[col] > hi[col] || !mismatch[row].is_finite() {
+                        continue;
+                    }
+                    let old = self.x0[col];
+                    let new = (old + mismatch[row]).clamp(lo[col], hi[col]);
+                    self.x0[col] = new;
+                    mismatch[row] -= new - old;
+                }
+            }
+        }
     }
 }
 
@@ -1149,6 +1196,37 @@ mod tests {
             coeffs: vec![0.0, slope, 0.0],
         });
         generator
+    }
+
+    #[test]
+    fn projection_shares_one_bus_mismatch_within_machine_bounds() {
+        let mut net = Network::new("balance injections");
+        net.base_mva = 100.;
+        net.buses.push(Bus::new(1, BusType::Slack, 230.));
+        net.buses.push(Bus::new(2, BusType::PQ, 230.));
+        net.branches.push(Branch::new_line(1, 2, 0.01, 0.1, 0.));
+        net.loads.push(Load::new(1, 80., 30.));
+        let mut first = linear_cost_generator(1, 0., 1., 10.);
+        first.pmax = 30.;
+        first.qmax = 10.;
+        net.generators.push(first);
+        net.generators.push(linear_cost_generator(1, 0., 1., 20.));
+        let runtime = AcOpfRuntime::default();
+        let context = AcOpfRunContext::from_runtime(&runtime);
+        let mut problem =
+            AcOpfProblem::new(&net, &AcOpfOptions::default(), &context, None, None).unwrap();
+        let bounds = problem.var_bounds();
+        for i in 0..2 {
+            problem.x0[problem.mapping.pg_var(i)] = 0.;
+            problem.x0[problem.mapping.qg_var(i)] = 0.;
+            problem.x0[problem.mapping.vm_var(i)] = 1.;
+        }
+        problem.balance_initial_injections();
+        assert_eq!(bounds, problem.var_bounds());
+        for (i, (p, q)) in [(0.3, 0.1), (0.5, 0.2)].into_iter().enumerate() {
+            assert!((problem.x0[problem.mapping.pg_var(i)] - p).abs() < 1e-10);
+            assert!((problem.x0[problem.mapping.qg_var(i)] - q).abs() < 1e-10);
+        }
     }
 
     #[test]

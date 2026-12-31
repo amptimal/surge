@@ -16,6 +16,7 @@
 //! * [`build_canonical_workflow`] — canonical two-stage `DC SCUC + AC
 //!   SCED` [`crate::workflow::MarketWorkflow`]
 
+mod ac_feedback;
 mod bus_profiles;
 mod commitment;
 mod dispatchable_loads;
@@ -24,9 +25,11 @@ mod hvdc;
 mod presets;
 mod request;
 mod reserves;
+mod transfer;
 mod workflow;
 mod zones;
 
+pub use ac_feedback::{apply_ac_feedback, apply_initial_ac};
 pub use export::{
     ExportOptions, export_go_c3_solution, export_go_c3_solution_with_options,
     export_go_c3_solution_with_reserve_source,
@@ -38,7 +41,6 @@ pub use presets::{
     goc3_peak_load, goc3_penalty_config, goc3_producer_ramp_limits,
     goc3_reactive_support_commitment_schedule, goc3_reactive_support_pin_criteria,
     goc3_reserve_product_ids, goc3_retry_policy, goc3_wide_q_anchor_criteria,
-    merge_reactive_pin_must_runs,
 };
 pub use request::build_dispatch_request;
 pub use workflow::{build_canonical_workflow, promote_q_capable_generators_to_pv};

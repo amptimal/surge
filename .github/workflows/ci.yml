@@ -71,8 +71,8 @@ jobs:
       - name: Install cargo-deny
         run: cargo install cargo-deny --locked
 
-      - name: Run license policy
-        run: cargo deny check licenses
+      - name: Run cargo-deny policy checks
+        run: cargo deny check licenses bans sources
 
       - name: Verify bundled case provenance
         run: python3 scripts/check_case_provenance.py examples/cases
@@ -183,10 +183,18 @@ jobs:
           assert abs(sol.slack_p_mw) < 1000.0, (
               f"Unexpectedly large slack: {sol.slack_p_mw}"
           )
+
+          dc_opf = surge.solve_dc_opf(net)
+          print(f"DC OPF: solver={dc_opf.solver_name}, cost={dc_opf.total_cost:.2f}")
+          assert dc_opf.converged and dc_opf.feasible and dc_opf.total_cost > 0.0
+
+          ac_opf = surge.solve_ac_opf(net)
+          print(f"AC OPF: solver={ac_opf.solver_name}, cost={ac_opf.total_cost:.2f}")
+          assert ac_opf.converged and ac_opf.feasible and ac_opf.total_cost > 0.0
           print("Network smoke test PASSED")
           EOF
 
       - name: Run pytest suite
         run: |
-          pip install pytest pandas
-          pytest src/surge-py/tests/ -x -v --tb=short
+          pip install pytest pandas pyyaml scipy fastapi "uvicorn[standard]" sse-starlette networkx zstandard httpx openpyxl
+          pytest src/surge-py/tests/ tests/ -x -v --tb=short

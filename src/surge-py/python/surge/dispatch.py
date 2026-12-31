@@ -85,7 +85,7 @@ def load_request(path) -> dict[str, Any]:
     resolved = Path(path)
     if _is_zstd_path(resolved):
         proc = subprocess.run(
-            [_zstd_binary(), "--quiet", "--decompress", "--stdout", os.fspath(resolved)],
+            [_zstd_binary(), "--quiet", "--decompress", "--stdout", "--", os.fspath(resolved)],
             capture_output=True,
             check=True,
         )
@@ -126,8 +126,8 @@ def solve_dispatch(
             of being silently ignored.
         lp_solver: Optional LP backend name for DC dispatch formulations.
             Accepted values match the Rust backend selector, such as
-            ``"default"``, ``"highs"``, ``"gurobi"``, ``"copt"``, and
-            ``"cplex"``.
+            ``"default"``, ``"xepa"``, ``"highs"``, ``"gurobi"``, ``"copt"``,
+            and ``"cplex"``. ``None`` uses the built-in default (Xepa).
         nlp_solver: Optional NLP backend name for AC dispatch formulations.
             Accepted values match the AC-OPF backend selector, such as
             ``"default"``, ``"ipopt"``, ``"copt"``, and ``"gurobi"``.

@@ -751,15 +751,15 @@ fn apply_dispatchable_loads_from_dispatch(network: &mut Network, period: &Dispat
         if !matches!(resource.kind, DispatchResourceKind::DispatchableLoad) {
             continue;
         }
-        if let ResourcePeriodDetail::DispatchableLoad(detail) = &resource.detail {
-            if detail.served_p_mw.abs() > 1e-12 || detail.served_q_mvar.unwrap_or(0.0).abs() > 1e-12
-            {
-                network.loads.push(surge_network::network::Load::new(
-                    bus_number,
-                    detail.served_p_mw,
-                    detail.served_q_mvar.unwrap_or(0.0),
-                ));
-            }
+        if let ResourcePeriodDetail::DispatchableLoad(detail) = &resource.detail
+            && (detail.served_p_mw.abs() > 1e-12
+                || detail.served_q_mvar.unwrap_or(0.0).abs() > 1e-12)
+        {
+            network.loads.push(surge_network::network::Load::new(
+                bus_number,
+                detail.served_p_mw,
+                detail.served_q_mvar.unwrap_or(0.0),
+            ));
         }
     }
 }

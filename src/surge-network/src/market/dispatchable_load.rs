@@ -94,6 +94,10 @@ pub struct DlPeriodParams {
 pub struct DlOfferSchedule {
     /// Per-period overrides.  `periods[t] = None` means fall back to base.
     pub periods: Vec<Option<DlPeriodParams>>,
+    /// Fixed demand already in the bus profile. Sum once per physical
+    /// consumer across its blocks when evaluating aggregate ramps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ramp_fixed_p_pu: Vec<f64>,
 }
 
 /// Demand-response load archetype, governing the OPF variable structure.

@@ -16,7 +16,7 @@
 //! This format is lossless for finite values and preserves `NaN` / infinities
 //! through explicit tagged JSON values rather than silently rewriting them.
 
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use serde::Serialize;
@@ -141,16 +141,37 @@ impl SurgeDocument {
     }
 }
 
+/// Maximum decompressed size for a `.surge.json` / `.surge.json.zst` payload (1 GiB).
+const MAX_SURGE_JSON_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn read_json_value_bounded(path: &Path) -> Result<serde_json::Value, Error> {
+    let file = std::fs::File::open(path)?;
+    let mut raw = Vec::new();
+    if path_uses_zstd(path) {
+        let reader = zstd::stream::read::Decoder::new(file)?;
+        reader
+            .take(MAX_SURGE_JSON_BYTES + 1)
+            .read_to_end(&mut raw)?;
+    } else {
+        BufReader::new(file)
+            .take(MAX_SURGE_JSON_BYTES + 1)
+            .read_to_end(&mut raw)?;
+    }
+    if raw.len() as u64 > MAX_SURGE_JSON_BYTES {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "surge-json payload {} exceeds {MAX_SURGE_JSON_BYTES} byte limit",
+                path.display()
+            ),
+        )));
+    }
+    Ok(serde_json::from_slice(&raw)?)
+}
+
 /// Load a surge-json document that may contain dispatch and/or solution data.
 pub fn load_document(path: impl AsRef<Path>) -> Result<SurgeDocument, Error> {
-    let path = path.as_ref();
-    let file = std::fs::File::open(path)?;
-    let json: serde_json::Value = if path_uses_zstd(path) {
-        let reader = zstd::stream::read::Decoder::new(file)?;
-        serde_json::from_reader(BufReader::new(reader))?
-    } else {
-        serde_json::from_reader(BufReader::new(file))?
-    };
+    let json = read_json_value_bounded(path.as_ref())?;
     decode_document_full(json)
 }
 
@@ -211,13 +232,7 @@ where
 }
 
 fn parse_file(path: &Path) -> Result<Network, Error> {
-    let file = std::fs::File::open(path)?;
-    let json: serde_json::Value = if path_uses_zstd(path) {
-        let reader = zstd::stream::read::Decoder::new(file)?;
-        serde_json::from_reader(BufReader::new(reader))?
-    } else {
-        serde_json::from_reader(BufReader::new(file))?
-    };
+    let json = read_json_value_bounded(path)?;
     decode_document(json)
 }
 

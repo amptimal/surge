@@ -1,0 +1,245 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Surge • GO C3 monitor</title>
+<style>
+:root{--ink:#14243a;--muted:#5c6c80;--line:#dbe3ea;--blue:#245bd8;--ok:#08785f;--warn:#a34c10;--paper:#fff;--bg:#f2f5f8}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
+button,select,input,summary{font:inherit;color:inherit;border:0}button,summary,select,a{cursor:pointer;touch-action:manipulation}button{background:none;padding:0}button:hover,a:hover,summary:hover{filter:brightness(.91)}:focus-visible{outline:3px solid #4b91f7;outline-offset:2px}a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}summary{list-style:none}summary::-webkit-details-marker{display:none}
+.wrap{max-width:1470px;margin:auto;padding:0 clamp(16px,3.3vw,56px)}header{background:#102338;color:white}.top,.flex,.between,nav,.actions,.filters,.brand{display:flex;align-items:center;gap:12px}.between,.top{justify-content:space-between}.top{height:62px}.brand{font-size:20px;font-weight:660;letter-spacing:-.5px;gap:9px}.brand svg{width:31px;height:31px}.brand small{border-left:1px solid #486076;padding-left:15px;margin-left:8px;font-size:14px;color:#c0d1e2;font-weight:490;letter-spacing:.05px}.actions{font-size:12px;color:#c9d7e5;gap:16px}.actions button,.actions summary{padding:7px 11px;border-radius:7px;border:1px solid #45596b;color:#fff;display:flex;align-items:center;gap:7px}#indicator{display:flex;align-items:center;gap:7px}.dot{display:inline-block;background:currentColor;border-radius:50%;height:7px;width:7px;flex:none}#indicator .dot{color:#58e1c1;box-shadow:0 0 0 4px #58e1c117}#indicator.stale .dot{color:#ffbb55}svg{vertical-align:middle;flex:none}details{position:relative}.menu{position:absolute;z-index:10;right:0;top:40px;box-shadow:0 10px 35px #0b23442b;border-radius:10px;background:white;border:1px solid var(--line);width:214px;padding:6px}.menu a{display:block;padding:8px 10px;font-size:13px;color:var(--ink)}.menu a:hover{background:var(--bg)}
+h1,h2,p{margin:0}h1{font-size:25px;letter-spacing:-.8px;line-height:1.24}h2{font-size:17px;letter-spacing:-.4px}.muted,small{color:var(--muted)}.hero{margin:22px 0 14px;gap:10px}.hero .muted{font-size:13px}.chip{border:1px solid var(--line);font-size:12px;background:white;border-radius:7px;padding:6px 10px;font-weight:550}.lanes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.lane,.panel{background:#fff;border:1px solid #dbe3eb;border-radius:13px;box-shadow:0 2px 3px #26395304}.lane{padding:15px 17px 12px;min-width:0}.lane.selected{border-color:#7198f2;box-shadow:0 0 0 1px #7198f2}.laneTitle{display:flex;align-items:center;gap:8px;font-weight:610;letter-spacing:-.2px;text-align:left}.laneTitle:hover{text-decoration:underline}.laneTitle svg{color:#49647e}.total{font-size:20px;font-weight:660;white-space:nowrap;letter-spacing:-.4px}.total span{color:var(--muted);font-size:14px;font-weight:480}.progress{height:7px;border-radius:3px;overflow:hidden;background:#e7edf3;display:flex;margin:11px 0 9px;gap:1px}.progress i{display:block}.progress i:last-child{min-width:3px}.counts{font-size:12px;gap:6px;justify-content:space-between}.counts button{white-space:nowrap;display:flex;align-items:center;gap:5px;color:var(--muted);padding:3px 0}.counts button:hover{color:var(--blue);text-decoration:underline}.counts b{color:var(--ink)}.liveLine{border-top:1px solid #ebeff4;margin-top:10px;padding-top:11px;display:flex;gap:7px;align-items:center;justify-content:space-between;min-height:33px;font-size:12px}.liveLine button{font-weight:620;color:var(--blue);text-align:left}.clock{font-weight:580;white-space:nowrap}.clock small{font-size:12px;font-weight:430}
+.panel{margin:19px 0 12px;overflow:hidden}nav{gap:24px;padding:0 19px;border-bottom:1px solid var(--line)}nav button{font-size:14px;font-weight:570;padding:15px 0 13px;color:var(--muted);border-bottom:3px solid transparent}nav .on{border-color:var(--blue);color:var(--blue)}.filters{padding:12px 18px;gap:8px;flex-wrap:wrap}.select,input,.pager button,.reset{padding:7px 10px;background:white;border-radius:7px;border:1px solid #d3dde7;font-size:13px;min-height:34px}select{max-width:100%}.search{margin-left:auto;position:relative}.search svg{position:absolute;top:9px;left:11px;color:#63758a}input{width:174px;padding-left:34px}.count{font-size:12px;color:var(--muted)}.note{font-size:12px;background:#f5f9ff;color:#385473;padding:9px 18px;border-top:1px solid #e1eaf6}.note b{font-weight:620}.note a{font-weight:600}.note:empty{display:none}
+.line{display:grid;align-items:center;grid-template-columns:minmax(163px,1.45fr) minmax(119px,1.15fr) .82fr .84fr .86fr .83fr 1fr .55fr .6fr 15px;gap:9px;text-align:right;min-height:45px;width:100%;padding:8px 18px;border-top:1px solid #e8edf2;line-height:1.35;font-size:13px}.line>span{min-width:0}.line>.left{text-align:left}.line:not(.labels):hover,.line.expanded{background:#f4f8fd}.line.labels{min-height:34px;background:#f5f7fa;color:#546579;border-color:var(--line);font-size:11.5px;font-weight:570}.labels button{font-size:inherit;text-align:inherit}.labels button:hover{color:var(--blue)}.line.active{background:#f0f6ff}.line.active:hover{background:#e6efff}.line.wait{color:#64748a}.tag,.state{display:inline-flex;align-items:center;gap:6px;border-radius:6px;font-weight:550;white-space:nowrap;font-size:11.5px;padding:4px 8px}.state{max-width:100%;white-space:normal;text-align:left}.state .dot{height:6px;width:6px}.state.pass{color:#07775c;background:#e3f6ee}.state.issue{color:#9b4612;background:#fff0df}.state.wait{background:#edf1f6;color:var(--muted)}.state.active{background:#d8e8ff;color:#184db2}.tag{background:#edeafa;color:#5c49a0;font-weight:635;font-size:10.5px;padding:3px 6px;border-radius:5px;letter-spacing:.15px}.tag.SW1{color:#006b72;background:#ddf4f4}.tag.SCUC{color:#335974;background:#e7eef6}.id{display:flex;align-items:center;gap:8px;font-weight:580}.id em{font-style:normal;font-weight:430;color:#8091a3}.line span{overflow-wrap:anywhere}.line .emptyval{color:#91a0b0}.strong{font-weight:600}.up{color:#00775a;font-weight:600}.down{color:#a54c16}.chev{color:#8091a3}.expanded .chev{transform:rotate(90deg)}.meta{display:none}.pair{grid-template-columns:1.3fr 1fr 1fr .8fr 1fr 1fr .8fr .8fr 15px}.history{grid-template-columns:1.35fr 1fr 1fr 1fr 1fr 1fr .85fr 15px}.attempts{grid-template-columns:1.6fr 1.2fr 1.25fr 1fr 1fr 1fr 1fr 15px}.more{border-top:1px solid var(--line);padding:15px 19px 18px;background:#f8fafc;font-size:13px;overflow-wrap:anywhere}.more p+p,.more p+div,.more div+p{margin-top:10px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px 20px;padding:12px 0}.grid small{display:block;margin-bottom:4px;font-size:11px}.grid strong{font-weight:580}.more a{margin-right:15px}.more .error{color:#8d471a;line-height:1.45;white-space:normal}.pager{padding:12px 18px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}.pager button{min-height:29px;padding:4px 9px}.pager button:disabled{opacity:.4;cursor:default}.empty{padding:35px;text-align:center;color:var(--muted)}footer{font-size:12px;line-height:1.65;padding-bottom:25px;color:var(--muted)}footer a{white-space:nowrap}.menu{max-height:76vh;overflow:auto}#warning{padding:9px 12px;background:#fff0df;color:#96450b;font-weight:550;border-radius:7px;margin:12px 0}
+@media(max-width:1060px){.wrap{padding:0 18px}.lane{padding:13px 12px}.lanes{gap:10px}.line{font-size:12.5px;gap:6px;padding:9px 13px}.line.results{grid-template-columns:155px 117px .9fr .9fr .9fr .85fr 1fr .6fr 15px}.results .switch{display:none}.liveLine{font-size:11.5px}.counts{font-size:11.5px}.counts button{gap:3px}.laneTitle{font-size:13px}.laneTitle svg{display:none}.hero h1{font-size:22px}.total{font-size:18px}.hero .muted{font-size:12px}}
+@media(max-width:880px){.wrap{padding:0 13px}.brand small{display:none}.lanes{grid-template-columns:1fr;gap:6px}.lane{display:grid;grid-template-columns:150px 1fr 215px;align-items:center;gap:0 14px;padding:9px 13px;border-radius:9px}.lane>.between{grid-row:1/3;display:block}.lane .total{font-size:14px}.counts{grid-column:2}.progress{margin:4px 0 2px;height:5px}.liveLine{grid-row:1/3;grid-column:3;border:0;padding:0;margin:0}.hero{margin:15px 0 11px}.panel{margin-top:12px}.filters{padding:10px 12px}.count{display:none}.line.results{grid-template-columns:150px 110px 1fr 1fr 1fr .85fr 1fr 12px}.line{font-size:12px;gap:5px}.line.pair{grid-template-columns:1fr 1fr 1fr .8fr 1fr 1fr .8fr 12px}.pair .switch{display:none}.line.attempts{grid-template-columns:145px 1fr 114px .78fr .8fr .8fr .8fr 12px}.state{font-size:11px;padding:4px 6px}.select{padding:7px;font-size:12px}input{width:147px}.top{height:53px}.actions{gap:10px}.hero .chip{display:none}}
+@media(max-width:720px){.top{height:51px}.brand{font-size:17px}.brand svg{width:26px;height:26px}.actions{gap:8px;font-size:11px}.actions button,.actions summary{padding:6px 8px}.actions button span,.actions summary span{display:none}h1,.hero h1{font-size:19px}.hero{align-items:flex-start;flex-wrap:wrap;gap:3px}.lane{grid-template-columns:1fr 1fr;gap:3px 10px;padding:9px 11px}.lane>.between{display:flex;grid-row:1;grid-column:1/3;justify-content:flex-start;gap:8px}.liveLine{grid-row:1;grid-column:2;justify-content:flex-end;min-height:0}.liveLine .clock small{display:none}.lane .total span,.lane .total{font-size:12px}.counts{grid-row:2;grid-column:2}.counts button{font-size:11px}.counts .dot{display:none}.progress{grid-row:2;grid-column:1}.filters{gap:6px}.filters .select{flex:1;min-width:76px}.search{margin-left:0;flex:1;min-width:100px}.search input{width:100%}nav{gap:0;justify-content:space-between;padding:0 12px}nav button{font-size:12px;padding:12px 0 10px}.line.labels{display:none}.line,.line.results,.line.attempts,.line.history,.line.pair{padding:11px 13px;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px 6px;text-align:left;position:relative;font-size:13px}.line .left:first-child{grid-column:span 2}.line>.status{grid-column:span 2;text-align:right;padding-right:18px}.line .chev{position:absolute;right:12px;top:15px}.line .meta{display:block;font-size:10.5px;margin-bottom:2px;color:var(--muted);font-weight:420}.line .hideSmall{display:none}.line.results .xepa{display:block}.line.line.pair .left:first-child,.line.history .left:first-child{grid-column:1/-1}.line .state{font-size:11px}.line .state .dot{display:none}.id{gap:5px}.note{padding:8px 12px;font-size:11px}.pager{padding:10px 12px}.pager .flex{gap:7px}.pager button{font-size:12px}.more{padding:13px}.grid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:510px){.wrap{padding:0 9px}.hero{display:block;margin:12px 3px 9px}.hero h1{margin-bottom:4px}.brand{gap:5px}.counts{grid-column:1/3;justify-content:flex-start;gap:16px}.progress{grid-column:1/3;grid-row:3;margin:1px 0;height:4px}.lane{padding:8px 10px;gap:1px}.laneTitle{font-size:12px}.liveLine{font-size:11px;gap:5px}.lane>.between{grid-column:1/3;gap:6px}.filters .search{flex-basis:100%}.line .id{font-size:12px}.actions{gap:7px}.lane .clock{display:none}.actions #indicator{font-size:11px}.lane .liveLine{max-width:100%;justify-self:end}.lane .liveLine .dot{display:none}.line{overflow-wrap:anywhere}.state{max-width:100%;white-space:normal}.pager .flex{gap:5px}.lane .progress{margin-top:4px}}
+@media(max-width:420px){.filters{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.filters .select,.filters .search{width:100%}.filters .reset{grid-row:3;grid-column:1/-1}.filters .select{font-size:12px}.filters .search input{font-size:12px}.counts button{padding:4px 1px}.lane .liveLine{font-size:10px}.lane .liveLine .muted{display:none}}
+@media(max-width:850px){.line.results.labels button{line-height:1.1}}
+@media(min-width:1061px){.line.results{grid-template-columns:158px 119px .72fr .77fr .75fr .79fr 1.11fr 1.11fr .95fr 15px;gap:7px}}
+@media(min-width:881px) and (max-width:1060px){.line.results{grid-template-columns:146px 110px .82fr .82fr .76fr 1.16fr 1.16fr 1fr 13px}.line.results>span:nth-child(6){display:none}}
+@media(max-width:880px){.results .scoreCol{display:none}}
+@media(min-width:721px) and (max-width:880px){.line.results{grid-template-columns:144px 110px .85fr .85fr .8fr .86fr 1fr 12px}}
+/* STANDINGS_CSS */
+</style>
+</head><body>
+<header><div class="wrap top"><div class="brand"><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="9" fill="#62e4c9"/><path d="M5 18h6l4-10 2 16 4-10 2 4h4" stroke="#102338" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/></svg>Surge<small>GO Challenge 3 &nbsp; / &nbsp; Event 4</small></div>
+<div class="actions"><a href="Verification.html" style="color:#2863a5;font-weight:650">SW1 verification ↗</a><span id="indicator"></span><button id="pause"></button><details id="files"><summary aria-label="Files and downloads"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 1v9m-4-4 4 4 4-4M2 10v4h12v-4"/></svg><span>Files</span></summary><div class="menu">
+<a href="timing/review/ipm/Results.html">Surge-IPM vs Ipopt</a><a href="Security.html">Xepa security rounds</a>　<a href="Reserves.html">AC reserve comparison</a><a href="Joint-AC.html">Joint AC dispatch</a><a href="Leaderboard-rollups.csv">All team rankings</a><a href="Network-leaderboard.csv">Network team ranks</a><a href="Case-leaders.csv">Case leaders</a><a href="Yong-comparison.csv">Scores &amp; Yong times</a><a href="SW1-Yong.csv">SW1 results</a><a href="SW0-Yong.csv">SW0 results</a><a href="Redispatch.html">Xepa redispatch trials</a><a href="Xepa-incumbents.md">Incumbent analysis</a><a href="Coverage.csv">Competition coverage</a><a href="Xepa-incumbents.csv">Previous timeouts</a><a href="Gurobi-comparison.csv">Gurobi comparison</a><a href="SW1-solver-calls.csv">SW1 solver calls</a><a href="Solver-calls.csv">SW0 solver calls</a><a href="SW1-leaderboard.csv">SW1 leaderboard</a><a href="SW0-leaderboard.csv">SW0 leaderboard</a><a href="Method.md">Method</a><a href="AC-diagnosis.md">AC diagnosis</a></div></details></div></div></header>
+<main class="wrap"><div class="between hero"><div class="flex"><h1>Benchmark monitor</h1><span class="chip">Surge __SURGE_REV__ · Xepa __XEPA_REV__ · 1% · Joint AC · 44 GiB</span></div><span id="overview" class="muted"></span></div>
+<div id="verification" hidden style="padding:9px 14px;background:#e5effe;color:#16477f;border-radius:8px;margin-bottom:12px"></div><div id="repairs" hidden style="padding:9px 14px;background:#e4f7f0;color:#06684d;border-radius:8px;margin-bottom:12px"></div><div id="warning" hidden></div><div class="lanes" id="lanes"></div>
+<div class="panel"><nav id="nav"></nav><div class="filters">
+<select class="select" aria-label="Track" id="track"><option value="All">All tracks</option><option value="SW0">SW0 · Fixed</option><option value="SW1">SW1 · Switching</option></select>
+<select class="select" aria-label="Division" id="division" hidden><option value="all">All divisions</option><option>D1</option><option>D2</option><option>D3</option></select>
+<select class="select" aria-label="Status" id="status"><option value="all">All statuses</option><option value="active">Running</option><option value="pass">Passed</option><option value="issue">Needs attention</option><option value="wait">Queued</option></select>
+<select class="select" id="bus" aria-label="Network size"></select>
+<button class="reset" id="clear" hidden>Reset</button><span class="count" id="count"></span>
+<div class="search" id="searchBox"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6.6" cy="6.6" r="5.2"/><path d="m10.4 10.4 4 4"/></svg><input id="query" type="search" placeholder="Find scenario" aria-label="Find scenario"></div></div>
+<div id="note" class="note"></div><div id="rows"></div><div class="between pager" id="pager"></div></div>
+<footer id="foot"></footer></main>
+<script>
+'use strict';
+let D=__DATA__,mode='results',page=0,sort='',dir=1,opened='',paused=false,latest,items=[],records=[],frozen=null;
+const $=x=>document.getElementById(x),initial='__INITIAL__',limit=9,tabNames={results:'Results',leaderboard:'Leaderboard',pair:'SW0 vs SW1',history:'Gurobi',attempts:'All attempts'};
+const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const val=x=>x!=null&&x!==''&&isFinite(+x),num=(v,p=0)=>val(v)?(+v).toLocaleString('en-US',{minimumFractionDigits:p,maximumFractionDigits:p}):'—',sec=v=>val(v)?num(v,2)+' s':'—',pct=(v,p=3)=>val(v)?(v>0?'+':'')+num(v,p)+'%':'—',gap=v=>val(v)?num(v,3)+'%':'—',yes=x=>x==null||x===''?'—':x==1||x=='True'?'Yes':x==0||x=='False'?'No':'—';
+const svg=(path,w=16)=>'<svg width="'+w+'" height="'+w+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">'+path+'</svg>';
+const arrow=svg('<path d="m9 6 6 6-6 6"/>',14),dot='<i class="dot"></i>';
+const tracks={SW0:['SW0 · Fixed','<path d="M3 16h5l3-9h5l3 9h2M5 20h14"/>'],SW1:['SW1 · Switching','<path d="M3 6h4c6 0 4 12 10 12h4m-3-3 3 3-3 3M3 18h4c2 0 3-2 4-4m3-6q1-2 3-2h4m-3-3 3 3-3 3"/>']};
+const statuses={pass:['Passed','#15977c'],issue:['Issues','#e38b42'],active:['Running','#3d72e8'],wait:['Queued','#e4ebf2']};
+const zero=n=>String(n).padStart(2,'0'),clock=s=>{s=Math.floor(Math.max(0,s));return (s>=3600?Math.floor(s/3600)+':':'')+zero(Math.floor(s/60)%60)+':'+zero(s%60)};
+const elapsed=r=>r.start&&!paused&&Math.abs(Date.now()/1000-D.stamp)<125?Date.now()/1000-r.start:r.elapsed;
+const short=r=>num(r.bus)+' / '+r.div+' / '+r.sc;
+const badge=r=>'<span class="state '+r.cls+'">'+dot+esc(r.retained&&r.cls==='pass'?'Pass · retained':r.status[0].toUpperCase()+r.status.slice(1))+'</span>';
+const idCell=r=>'<span class="id">'+(r.mode?'<span class="tag '+r.mode+'">'+r.mode+'</span>':'')+num(r.bus)+'<em>/</em>'+r.div+'<em>/</em>'+r.sc+'</span>';
+const uid=r=>r.uid||r.id+'|'+r.run;
+function best(){
+ let map=new Map;
+ for(let r of D.rows){
+  let old=map.get(r.id);
+  if(!old||r.cls==='pass'||(old.cls!=='pass'&&r.run==='AC retest'))map.set(r.id,r)
+ }
+ records=[...map.values()].map(verifiedRecord);
+}
+function lanes(){
+ let n=records.length,queued=records.filter(r=>r.cls==='wait').length,running=records.filter(r=>r.cls==='active').length;
+ $('overview').innerHTML='<b>'+(n-queued-running)+' / '+n+'</b> finished &nbsp; · &nbsp; <b>'+running+'</b> active &nbsp; · &nbsp; '+queued+' queued';
+ $('lanes').innerHTML=Object.entries(tracks).map(([k,[title,icon]])=>{
+  const set=records.filter(r=>r.mode===k),groups=Object.fromEntries(Object.keys(statuses).map(c=>[c,set.filter(r=>r.cls===c)])),a=groups.active[0],total=set.length,done=total-groups.wait.length-groups.active.length;
+  let bar=['pass','issue','active'].map(c=>groups[c].length?'<i style="background:'+statuses[c][1]+';width:'+100*groups[c].length/total+'%"></i>':'').join('');
+  let counts=['pass','issue','wait'].map(c=>'<button data-filter="'+k+' '+c+'" aria-label="'+k+' '+statuses[c][0]+'"><i class="dot" style="color:'+(c==='wait'?'#aebdcd':statuses[c][1])+'"></i><b>'+groups[c].length+'</b> '+statuses[c][0].toLowerCase()+'</button>').join('');
+  const bottom=a?'<button data-filter="'+k+' active">'+dot+' &nbsp;'+short(a)+'</button><span class="muted">'+esc(a.phase||a.status)+'</span><span class="clock"><span '+(a.start?'data-clock="'+a.start+'"':'')+'>'+clock(elapsed(a))+'</span><small> / '+clock(a.limit)+'</small></span>':'<span class="muted">'+(done===total?'Complete':k==='SCUC'?'Waiting for SW0':'Waiting for next case')+'</span><button data-filter="'+k+' all">View →</button>';
+  return '<section class="lane '+($('track').value===k&&['attempts','results'].includes(mode)?'selected':'')+'"><div class="between"><button class="laneTitle" data-filter="'+k+' all">'+svg(icon,18)+title+'</button><div class="total">'+done+'<span> / '+total+'</span></div></div><div class="progress">'+bar+'</div><div class="counts flex">'+counts+'</div><div class="liveLine">'+bottom+'</div></section>'
+ }).join('')
+}
+function pairs(){
+ const base=records.filter(x=>x.mode==='SW0');
+ return base.map(a=>{let b=records.find(x=>x.key===a.key&&x.mode==='SW1'),both=a.cls==='pass'&&b?.cls==='pass';return {...a,mode:'',uid:'pair'+a.key,a,b,cls:both?'pass':b?.cls==='active'||a.cls==='active'?'active':b?.cls==='issue'||a.cls==='issue'?'issue':'wait',aT:a.elapsed,bT:b?.elapsed,aD:a.diff,bD:b?.diff,events:b?.events,change:a.scored&&b?.scored&&a.z?100*(b.z-a.z)/Math.abs(a.z):null}})
+}
+function historyRows(){
+ return D.hist.map((x,i)=>({...records.find(y=>y.id===x.case_id),...x,uid:'history'+i,mode:'',cls:'pass',run:'Gurobi'})).concat(D.large.map((x,i)=>({...x,uid:'scale'+i,mode:'',key:x.buses+' screening',bus:+x.buses,cls:'pass',historical_wall_s:x.wall_or_total_s,historical_gap_pct:1,historical_commit:x.commit.slice(0,8),comparison_limit:'Network-level historical total after screening changes. Scenario and switching mode unconfirmed.'})))
+}
+const columns={
+ results:[['key','Case','left'],['status','Status','left status'],['xepa','Xepa s','xepa hideSmall'],['elapsed','Surge s','strong'],['yongTime','Yong s'],['ratio','Yong ÷ run','hideSmall'],['z','Surge score','scoreCol'],['lead','Winner score','scoreCol'],['diff','Δ vs winner']],
+ pair:[['key','Case','left'],['aT','SW0 s'],['aD','SW0 Δ %','hideSmall'],['bT','SW1 s'],['bD','SW1 Δ %','hideSmall'],['change','Δ vs SW0'],['events','Switches'],['bState','SW1','switch hideSmall']],
+ history:[['key','Case','left'],['xepa_completed_calls_s','Xepa s'],['gurobi_reported_s','Gurobi s'],['xepa_scuc_s','SCUC s','hideSmall'],['xepa_elapsed_s','Surge s'],['historical_wall_s','Old wall s'],['historical_gap_pct','Old gap','hideSmall']],
+ attempts:[['key','Case','left'],['run','Attempt','left hideSmall'],['status','Status','left status'],['xepa','Xepa s'],['elapsed','Surge s'],['worst','Max gap'],['diff','Δ vs winner']]
+};
+function cell(r,k){
+ let v=r[k];
+ if(k==='key')return r.div?idCell(r):num(r.bus)+' buses';
+ if(k==='status')return badge(r);
+ if(k==='run')return esc(v);
+ if(k==='bState')return r.b?esc(r.b.cls==='issue'?'Issue':r.b.status[0].toUpperCase()+r.b.status.slice(1)):'—';
+ if(k==='elapsed'&&r.start)return '<span data-clock="'+r.start+'" data-seconds="1">'+num(elapsed(r),0)+'</span>';
+ if(k==='aT'||k==='bT'){let x=k==='aT'?r.a:r.b;if(x?.cls!=='pass')return x?.cls==='wait'?'—':x?.cls==='active'?'Running':'Issue'}
+ if(['diff','change','aD','bD'].includes(k)){
+  return val(v)?'<span class="'+(v>0?'up':v<-.1?'down':'')+'">'+pct(v)+'</span>':'—'
+ }
+ if(k==='ratio')return val(v)?'<span class="'+(v>=1?'up':'down')+'">'+num(v,2)+'×</span>':'—';
+ if(k==='worst'||k==='historical_gap_pct')return gap(v);
+ if(k==='z'||k==='lead')return (r.mode==='SCUC'||(k==='z'&&!r.scored))?'—':num(v);
+ return num(v,k==='events'?0:2);
+}
+function grid(obj){return '<div class="grid">'+Object.entries(obj).map(([k,v])=>'<div><small>'+esc(k)+'</small><strong>'+esc(v||'—')+'</strong></div>').join('')+'</div>'}
+function info(r){
+ if(!r)return '';
+ let issue=r.diagnostic||r.error||(r.status==='deadline'?'The run reached its elapsed time limit.':r.status==='no incumbent'?'The solver returned no incumbent.':r.status==='Physical fail'?'The evaluator flagged a physical constraint violation.':'');
+ let attempts=D.rows.filter(x=>x.id===r.id);
+ let note=r.mode==='SCUC'?'Timing only':r.mode==='SW1'?'Switching allowed':'Fixed topology';
+ let metrics={'Xepa calls':sec(r.xepa),'SCUC':sec(r.scuc),'AC dispatch':sec(r.ac),'Elapsed':sec(r.elapsed),'Time limit':sec(r.limit),'MILPs':num(r.calls),'With incumbent':num(r.incumbents),'Last MIP gap':gap(r.gap),'Worst MIP gap':gap(r.worst),'MIP limits':num(r.limits),'Security converged':yes(r.security),'Backend verified':yes(r.verified)};
+ if(r.retained!==undefined)metrics['AC refinement']=r.retained?'Feasible retained':'Economic solve';
+ if(r.rssCap)metrics['RSS limit']=num(r.rssCap/1024,0)+' GiB';
+ if(r.peak>0)metrics['Peak RSS']=num(r.peak/1024,2)+' GiB';
+ if(r.status==='memory_limit'&&r.rssCap)issue='The supervisor stopped the solver above its '+num(r.rssCap/1024,0)+' GiB resident memory limit. The limit applies to this process.';
+ if(r.mode!=='SCUC')Object.assign(metrics,{'Evaluator pass':yes(r.feas),'Physical pass':yes(r.phys),'Surge score':r.scored?num(r.z,2):'—','Winner score':num(r.lead,2),'Winning team':r.team,'Rank':num(r.rank),'Speed reference':r.mode==='SCUC'?'—':'YongOptimization','Yong elapsed':sec(r.yongTime),'Yong / Surge':val(r.ratio)?num(r.ratio,2)+'×':'—','Score vs winner':pct(r.diff,5),'Score difference':num(r.delta,2)});
+ if(r.mode==='SW1')Object.assign(metrics,{'Switches':num(r.events),'Branches changed':num(r.branches),'Periods checked':num(r.periods)});
+ let links=r.folder&&r.status!=='queued'?'<a href="'+esc(r.folder)+'/">Run folder ↗</a><a href="'+esc(r.folder)+'/calls.csv">Solver calls ↗</a><a href="'+esc(r.folder)+'.log">Phase log ↗</a>':'';
+ if(r.retest){
+  metrics['Retest score']=num(+r.retest.score,2);
+  metrics['Retest vs winner']=pct(+r.retest.delta_pct,4);
+  links+='<a href="'+esc(r.retest.folder)+'/validation/summary.json">Retest evaluator ↗</a><a href="'+esc(r.retest.folder)+'/solution.json">Corrected solution ↗</a>';
+ }
+ if(r.folder&&val(r.feas))links+='<a href="'+esc(r.folder)+'/validation/summary.json">Evaluator report ↗</a>';
+ if(r.mode==='SW1'&&val(r.events))links+='<a href="'+esc(r.folder)+'/switches.csv">Switch log ↗</a>';
+ return '<p><b>'+esc(r.id)+'</b> · '+note+(r.mode==='SW0'?' · '+r.run:'')+' &nbsp; '+badge(r)+'</p>'+grid(metrics)+(issue?'<p class="error">'+esc(issue)+'</p>':'')+(r.limits>0?'<p class="error">At least one intermediate solver limit was reached. The 1% target applies to each MIP.</p>':'')+'<p>'+links+(attempts.length>1?'<a data-attempts="'+r.id+'">View '+attempts.length+' attempts →</a>':'')+'</p>'
+}
+function details(r){
+ if(mode==='pair')return info(r.a)+'<hr>'+info(r.b);
+ if(mode==='history')return '<p><b>Historical Gurobi · '+esc(r.historical_commit)+'</b> &nbsp; '+esc(r.comparison_limit)+'</p>'+grid({'Xepa calls':sec(r.xepa_completed_calls_s),'Gurobi reported':sec(r.gurobi_reported_s),'Local SCUC':sec(r.xepa_scuc_s),'Historical SCUC':sec(r.historical_scuc_s),'Local elapsed':sec(r.xepa_elapsed_s),'Historical total':sec(r.historical_wall_s)})+'<a href="history/README.md">Historical evidence ↗</a>';
+ return info(r)
+}
+/* STANDINGS_JS */
+function paint(){
+ const anchor=opened?document.querySelector(".expanded")?.getBoundingClientRect().top:null;
+ best();lanes();
+ const chip=document.querySelector('.hero .chip');
+ if(chip&&Object.keys(D.checkedRuns||{}).length){
+  if(!chip.dataset.original)chip.dataset.original=chip.textContent;
+  chip.textContent=['leaderboard','results','pair'].includes(mode)?'Surge / Xepa · 1% MILP target · Joint AC · Verified reruns':chip.dataset.original;
+ }
+ $('verification').hidden=!D.verification;
+ if(D.verification)$('verification').innerHTML='<a href="Verification.html" style="color:inherit;font-weight:650">Separate check · '+esc(D.verification.replaceAll('_',' '))+' ↗</a> &nbsp; The benchmark resumes when the shared solver is free.';
+ $('nav').innerHTML=Object.entries(tabNames).map(([id,x])=>'<button class="'+(id===mode?'on':'')+'" data-tab="'+id+'">'+x+'</button>').join('');
+ let cols=columns[mode],filtered=['results','attempts','leaderboard'].includes(mode),q=$('query').value.toLowerCase().trim().split(/[^a-z0-9]+/).filter(Boolean),track=$('track').value,status=$('status').value,bus=$('bus').value;
+ const repaired=D.rows.filter(r=>r.retest&&(track==='All'||track===r.mode)).length;
+ document.getElementById('repairs').hidden=!repaired;
+ document.getElementById('repairs').innerHTML='<b>'+repaired+' rejected exports passed both checks on retest.</b> Original results below. &nbsp; <a href="Validation.html">View retest scores and solutions ↗</a>';
+ const standings=mode==='leaderboard';
+ $('lanes').hidden=standings;
+ $('division').hidden=!standings;
+ $('track').hidden=!filtered;$('status').hidden=standings||mode==='history';
+ $('searchBox').hidden=standings&&boardView!=='cases';
+ $('pager').hidden=false;
+ if(standings){renderBoard(track,bus);return}
+ $('clear').hidden=!((filtered&&track!=='All')||bus!=='all'||status!=='all'||q.length||sort);
+ let list=({results:()=>records,pair:pairs,history:historyRows,attempts:()=>D.rows})[mode]();
+ items=list.filter(r=>(!filtered||track==='All'||track===r.mode)&&(mode==='history'||status==='all'||r.cls===status)&&(bus==='all'||r.bus==bus)&&q.every(t=>(r.key+' '+(r.id||'')+' '+(r.team||'')+' '+(r.status||'')+' '+(r.diagnostic||'')+' '+(r.run||'')).toLowerCase().includes(t)));
+ const order={active:0,pass:1,issue:2,wait:3};
+ const compare=(a,b)=>String(a).localeCompare(String(b),'en',{numeric:true});
+ if(sort)items.sort((a,b)=>{let x=a[sort],y=b[sort];if(x==null||x==='')return y==null||y===''?0:1;if(y==null||y==='')return -1;return dir*(val(x)&&val(y)?+x-y:compare(x,y))});
+ else if(mode!=='history')items.sort((a,b)=>order[a.cls]-order[b.cls]||Number(a.mode==='SCUC')-Number(b.mode==='SCUC')||compare(a.key,b.key)||compare(a.mode,b.mode));
+ if(frozen){const index=new Map(frozen.map((k,i)=>[k,i]));items.sort((a,b)=>(index.get(uid(a))??1e6)-(index.get(uid(b))??1e6))}
+ let n=items.length,pages=Math.max(1,Math.ceil(n/limit));page=Math.min(page,pages-1);let from=page*limit;
+ $('count').textContent=n+' '+(mode==='attempts'?'attempts':'cases');
+ let valid=items.filter(x=>x.cls==='pass'&&x.mode!=='SCUC'&&val(x.diff)),issues=items.filter(x=>x.cls==='issue'),numAbove=valid.filter(x=>x.diff>0).length;
+ let note='<b>'+valid.length+'</b> passed &nbsp; · &nbsp; <b>'+valid.filter(x=>x.ratio>1).length+'</b> faster than Yong &nbsp; · &nbsp; <b>'+valid.filter(x=>x.diff>=-.1).length+'</b> within 0.1% or better';
+ if(mode==='results'&&valid.some(r=>r.retained))note+=' &nbsp; · &nbsp; <b>'+valid.filter(r=>r.retained).length+'</b> retained feasible dispatch';
+ if(!valid.length) note=issues.length?Object.entries(issues.reduce((o,r)=>(o[r.status]=(o[r.status]||0)+1,o),{})).map(([k,v])=>v+' '+esc(k.toLowerCase())).join(' &nbsp; · &nbsp; '):'';
+ if(mode==='results'&&valid.length&&issues.some(x=>x.scored))note+=' &nbsp; · &nbsp; <b>'+issues.filter(x=>x.scored).length+'</b> scored with imbalance';
+ if(mode==='pair')note='SW0 and SW1 score deltas use the winner on each track. Δ vs SW0 measures the change with switching.';
+ if(mode==='attempts')note='Full SW0 and SW1 runs with time-coupled AC dispatch.';
+ if(mode==='history')note='Historical settings and timing boundaries differ. Expand a row for the source and limits. <a href="Gurobi-comparison.csv">Download comparison ↗</a>';
+ if(track==='SCUC'&&mode==='results')note='Commitment timing only. A pass requires converged security screening. No leaderboard scores.';
+ if(mode==='results'&&track!=='SCUC')note='<b>600s per case</b> &nbsp; · &nbsp; <b>Score vs winner</b> &nbsp; · &nbsp; <b>Time vs YongOptimization</b> &nbsp; · &nbsp; '+(note||'Awaiting evaluator scores')+(issues.some(x=>x.status==='deadline')?' &nbsp; · &nbsp; <b>'+issues.filter(x=>x.status==='deadline').length+'</b> case deadlines':'');
+ $('note').innerHTML=note;
+ let header=cols.map(([k,label,cl])=>'<span class="'+(cl||'')+'">'+(k==='bState'?label:'<button data-sort="'+k+'">'+label+(sort===k?(dir===1?' ↑':' ↓'):'')+'</button>')+'</span>').join('');
+ let body=items.slice(from,from+limit).map((r,j)=>{
+  let open=opened===uid(r);
+  return '<button aria-expanded="'+open+'" class="line '+mode+' '+r.cls+(open?' expanded':'')+'" data-row="'+(from+j)+'">'+cols.map(([k,label,cl])=>{let v=cell(r,k);return '<span class="'+(cl||'')+(v==='—'?' emptyval':'')+'">'+(['key','status'].includes(k)?'':'<small class="meta">'+label+'</small>')+v+'</span>'}).join('')+'<span class="chev">'+arrow+'</span></button>'+(open?'<div class="more">'+details(r)+'</div>':'')
+ }).join('');
+ $('rows').innerHTML='<div class="line labels '+mode+'">'+header+'<span></span></div>'+(body||'<div class="empty">No cases match these filters. <button data-reset="1"><b>Clear filters</b></button></div>');
+ $('pager').innerHTML='<span>'+(n?from+1+'–'+Math.min(n,from+limit)+' of '+n:'0 cases')+'</span><div class="flex"><button data-step="-1" '+(page===0?'disabled':'')+'>‹ Prev</button><span>'+ (page+1)+' / '+pages+'</span><button data-step="1" '+(page+1>=pages?'disabled':'')+'>Next ›</button></div>';
+ $('foot').innerHTML='Case = buses / division / scenario. Select a row for details. '+(mode==='results'?'Only this benchmark is shown. Prior results are in Files. ':'')+'Xepa seconds are included in Surge elapsed time. Yong ÷ run is YongOptimization elapsed ÷ Surge elapsed. Above 1× means Surge finished sooner. Hardware and timing conventions differ. &nbsp; <a href="Method.md">Method</a> · <a href="Progress.md">Queue log</a> · <a href="Live.html">All runs</a>';
+ if(anchor!=null&&document.querySelector(".expanded"))scrollBy(0,document.querySelector(".expanded").getBoundingClientRect().top-anchor);
+ tick()
+}
+function reset(){boardHome=null;boardParent=null;boardFocus='';boardSort='';boardAll=false;boardDir=1;page=0;opened='';frozen=null;sort='';dir=1}
+function clearFilters(){reset();resetBoard();$('track').value='All';$('bus').value=$('status').value=$('division').value='all';$('query').value=''}
+function tick(){
+ const complete=!D.verification&&records.length&&records.every(r=>r.cls==='pass'||r.cls==='issue')&&
+  !Object.values(D.checkedRuns||{}).some(r=>['Commitment','Export','Checking','Joint AC','AC starts','Topology retry','Queued'].includes(r.status));
+ const stale=!complete&&Date.now()/1000-D.stamp>120;
+ $('indicator').className=paused||stale?'stale':'';
+ $('indicator').innerHTML=dot+' '+(paused?'View paused':complete?'Complete':stale?'Stale':'Updated')+' '+esc(D.now.split(' ')[1]);
+ $('warning').hidden=!stale||paused;
+ $('warning').textContent='No update in two minutes. Last report at '+D.now+'. Check the queue log below.';
+ if(!paused&&!stale)document.querySelectorAll('[data-clock]').forEach(x=>{const s=Date.now()/1000-x.dataset.clock;x.textContent=x.dataset.seconds?num(s):clock(s)})
+}
+function pauseButton(){
+ $('pause').innerHTML=svg(paused?'<path d="m6 4 12 8-12 8z"/>':'<path d="M8 5v14m8-14v14" stroke-width="3"/>',14)+'<span>'+(paused?'Resume updates':'Pause updates')+'</span>';
+ $('pause').title=paused?'Resume dashboard updates':'Pause dashboard updates only';$('pause').setAttribute('aria-label',$('pause').title)
+}
+$('pause').onclick=()=>{paused=!paused;if(!paused&&latest)D=latest;pauseButton();paint()};
+document.addEventListener('click',e=>{
+ if(!e.target.closest('details'))$('files').open=false;
+ let el=e.target.closest('[data-filter],[data-tab],[data-sort],[data-row],[data-step],[data-attempts],[data-reset],[data-lb],[data-order],[data-rank],#clear');if(!el)return;
+ let b=el.dataset;
+ if(b.lb==='run'){
+  clearFilters();mode='results';$('query').value=b.id;
+  opened=uid(records.find(x=>x.id===b.id));
+ }
+ else if(b.lb==='expand')boardAll=!boardAll;
+ else if(b.lb==='back')backRank();
+ else if(b.lb==='peers')boardPeers=!boardPeers;
+ else if(b.lb==='bytime'||b.lb==='byscore')boardTime=b.lb==='bytime';
+ else if(b.lb)setBoardView(b.lb);
+ else if(b.rank)openRank(b.rank);
+ else if(b.order!=null){
+  boardDir=boardSort===b.order?-boardDir:['z','best','gap','ratio'].includes(b.order)?-1:1;
+  boardSort=b.order;page=0
+ }
+ else if(b.filter){clearFilters();mode='results';[$('track').value,$('status').value]=b.filter.split(' ')}
+ else if(b.tab){clearFilters();mode=b.tab}
+ else if(b.sort){dir=sort===b.sort?-dir:1;sort=b.sort;opened='';page=0;frozen=null}
+ else if(b.attempts){clearFilters();mode='attempts';$('query').value=b.attempts}
+ else if(b.row!=null){let id=uid(items[+b.row]);opened=opened===id?'':id;frozen=opened?items.map(uid):null}
+ else if(b.step){page+=+b.step;opened='';frozen=items.map(uid)}
+ else clearFilters();
+ if(b.tab||b.filter||b.lb==='run'){
+  if(window.history?.replaceState)window.history.replaceState(null,'',mode==='leaderboard'?'#leaderboard':location.pathname+location.search);
+ }
+ paint();
+ if(b.rank||b.lb==='back'||b.lb==='run')$('nav').scrollIntoView?.({block:'nearest'})
+});
+$('bus').innerHTML='<option value="all">All networks</option>'+[...new Set(D.rows.map(x=>x.bus))].sort((a,b)=>a-b).map(n=>'<option value="'+n+'">'+num(n)+' buses</option>').join('');
+$('track').value=initial;
+for(let id of ['track','status','bus','division','query'])$(id).addEventListener(id==='query'?'input':'change',()=>{reset();paint()});
+window.reportUpdate=x=>{if(x.stamp<=D.stamp)return;latest=x;if(paused)return;D=x;paint()};
+const feed=location.pathname.includes('Preview-')?'Preview-run-data.js':'run-data.js';
+function refresh(){
+ if(paused||document.hidden)return;
+ const tag=document.createElement('script');tag.src=feed+'?v='+Date.now();tag.onload=tag.onerror=()=>tag.remove();document.head.append(tag)
+}
+document.addEventListener('visibilitychange',refresh);
+if(location.hash==='#leaderboard')mode='leaderboard';
+window.addEventListener?.('hashchange',()=>{clearFilters();mode=location.hash==='#leaderboard'?'leaderboard':'results';paint()});
+pauseButton();paint();setInterval(tick,1000);setInterval(refresh,10000);
+</script></body></html>

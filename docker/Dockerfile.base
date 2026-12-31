@@ -33,10 +33,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Build HiGHS static library and install to /opt/highs.
-# Pinned to v1.13.1 (commit 1d267d97c16928bb5f86fcb2cba2d20f94c8720c).
-# To upgrade: update the ARG below + HIGHS_SHA in build-wheels.yml + ci.yml.
-ARG HIGHS_SHA=1d267d97c16928bb5f86fcb2cba2d20f94c8720c
-RUN git clone --depth 1 --branch v1.13.1 \
+# Keep this aligned with docker/Dockerfile and local benchmark builds.
+ARG HIGHS_VERSION=v1.14.0
+RUN git clone --depth 1 --branch ${HIGHS_VERSION} \
         https://github.com/ERGO-Code/HiGHS.git /opt/highs-src \
     && cmake -S /opt/highs-src -B /opt/highs-build \
         -DFAST_BUILD=ON \

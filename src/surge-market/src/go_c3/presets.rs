@@ -402,6 +402,9 @@ const GOC3_BUS_BALANCE_SAFETY_MULTIPLIER_BASELINE: f64 = 100.0;
 const GOC3_STATIC_P_BUS_PENALTY_PER_MW: f64 = 50_000.0;
 const GOC3_STATIC_Q_BUS_PENALTY_PER_MVAR: f64 = 50_000.0;
 const GOC3_P_PER_PU_FALLBACK: f64 = 1_000_000.0;
+const GOC3_AC_OPF_TIME_LIMIT_MIN_SECS: f64 = 5.0;
+const GOC3_AC_OPF_TIME_LIMIT_MAX_SECS: f64 = 600.0;
+const GOC3_AC_OPF_TIME_LIMIT_SECS_PER_BUS: f64 = 0.08;
 
 /// Build the canonical GO C3 `AcOpfOptions` for the AC SCED stage.
 ///
@@ -425,6 +428,11 @@ pub fn goc3_ac_opf_options(
     });
     let mut opts =
         AcOpfSceduledBaseline::tap_locked_shunts_on(bus_balance_penalties).into_options();
+    let bus_count = problem.network.bus.len() as f64;
+    opts.time_limit_secs = Some((bus_count * GOC3_AC_OPF_TIME_LIMIT_SECS_PER_BUS).clamp(
+        GOC3_AC_OPF_TIME_LIMIT_MIN_SECS,
+        GOC3_AC_OPF_TIME_LIMIT_MAX_SECS,
+    ));
     // GO C3 scores bus P/Q balance using its own pi-model reconstruction
     // with no constraint scaling. Ipopt's `gradient-based` scaling
     // makes `tol` apply to scaled rows; on stiff-coupling buses (zero-r
@@ -525,6 +533,9 @@ pub fn apply_goc3_policy_to_ac_opf(opts: &mut AcOpfOptions, policy: &surge_io::g
     if let Some(max_iter) = policy.sced_ac_opf_max_iterations {
         opts.max_iterations = max_iter;
     }
+    if let Some(limit) = policy.sced_ac_opf_time_limit_secs {
+        opts.time_limit_secs = Some(limit);
+    }
     if policy.sced_enforce_regulated_bus_vm_targets {
         opts.enforce_regulated_bus_vm_targets = true;
     }
@@ -536,10 +547,20 @@ pub fn apply_goc3_policy_to_ac_opf(opts: &mut AcOpfOptions, policy: &surge_io::g
 pub fn apply_reactive_support_pin_to_request(
     request: &mut surge_dispatch::DispatchRequest,
     pin_ids: &HashSet<String>,
+    pin_periods: Option<&[usize]>,
 ) {
     if pin_ids.is_empty() {
         return;
     }
+    let dispatch_pin_start = pin_periods
+        .and_then(|indices| indices.iter().copied().min())
+        .map(|idx| idx.saturating_sub(2));
+    let should_pin_period = |idx: usize| match pin_periods {
+        Some(indices) if !indices.is_empty() => {
+            dispatch_pin_start.is_some_and(|start| idx >= start)
+        }
+        _ => true,
+    };
     let profiles = request.profiles_mut();
     for entry in profiles.generator_dispatch_bounds.profiles.iter_mut() {
         if !pin_ids.contains(&entry.resource_id) {
@@ -547,33 +568,12 @@ pub fn apply_reactive_support_pin_to_request(
         }
         let n = entry.p_min_mw.len().min(entry.p_max_mw.len());
         for i in 0..n {
+            if !should_pin_period(i) {
+                continue;
+            }
             let mid = (entry.p_min_mw[i] + entry.p_max_mw[i]) / 2.0;
             entry.p_min_mw[i] = mid;
             entry.p_max_mw[i] = mid;
-        }
-    }
-}
-
-/// Merge reactive-support-pin IDs into a commitment augmentation list
-/// as always-on schedules for every period.
-pub fn merge_reactive_pin_must_runs(
-    commitment_augmentation: &mut Vec<ResourceCommitmentSchedule>,
-    pin_ids: &HashSet<String>,
-    periods: usize,
-) {
-    for rid in pin_ids {
-        if let Some(existing) = commitment_augmentation
-            .iter_mut()
-            .find(|s| s.resource_id == *rid)
-        {
-            existing.initial = true;
-            existing.periods = Some(vec![true; periods]);
-        } else {
-            commitment_augmentation.push(ResourceCommitmentSchedule {
-                resource_id: rid.clone(),
-                initial: true,
-                periods: Some(vec![true; periods]),
-            });
         }
     }
 }

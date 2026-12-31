@@ -340,10 +340,10 @@ impl<'a> PreparedTransferModel<'a> {
             }
             if let Some(branch) = self.network.branches.get(k) {
                 for bus_number in [branch.from_bus, branch.to_bus] {
-                    if let Some(&bus_idx) = bus_map.get(&bus_number) {
-                        if distributed_slack || bus_idx != slack_idx {
-                            trlim_by_bus[bus_idx] = 0.0;
-                        }
+                    if let Some(&bus_idx) = bus_map.get(&bus_number)
+                        && (distributed_slack || bus_idx != slack_idx)
+                    {
+                        trlim_by_bus[bus_idx] = 0.0;
                     }
                 }
             }

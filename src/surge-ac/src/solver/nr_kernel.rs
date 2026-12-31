@@ -415,6 +415,38 @@ pub fn run_nr_inner(
             first_mismatch = max_mismatch;
         }
 
+        if let Some(history) = convergence_history.as_deref_mut() {
+            history.push((iteration, max_mismatch));
+        }
+
+        if max_mismatch < model.options.tolerance {
+            return Ok(InnerSolveResult {
+                converged: true,
+                iterations: iteration,
+                max_mismatch,
+                worst_internal_idx,
+            });
+        }
+
+        if iteration >= model.options.max_iterations {
+            if !model.options.allow_partial_nonconverged {
+                return Err(InnerSolveFailure {
+                    iterations: iteration,
+                    max_mismatch,
+                    worst_internal_idx: Some(worst_internal_idx),
+                    best_mismatch: best_inner_mismatch.min(max_mismatch),
+                    first_mismatch,
+                    reason: InnerFailureReason::MaxIterations,
+                });
+            }
+            return Ok(InnerSolveResult {
+                converged: false,
+                iterations: iteration,
+                max_mismatch,
+                worst_internal_idx,
+            });
+        }
+
         if first_iteration {
             if klu.factor(&workspace.csc_values).is_err() {
                 return Err(InnerSolveFailure {
@@ -449,38 +481,6 @@ pub fn run_nr_inner(
                 best_mismatch: best_inner_mismatch.min(max_mismatch),
                 first_mismatch,
                 reason: InnerFailureReason::IllConditioned,
-            });
-        }
-
-        if let Some(history) = convergence_history.as_deref_mut() {
-            history.push((iteration, max_mismatch));
-        }
-
-        if max_mismatch < model.options.tolerance {
-            return Ok(InnerSolveResult {
-                converged: true,
-                iterations: iteration,
-                max_mismatch,
-                worst_internal_idx,
-            });
-        }
-
-        if iteration >= model.options.max_iterations {
-            if !model.options.allow_partial_nonconverged {
-                return Err(InnerSolveFailure {
-                    iterations: iteration,
-                    max_mismatch,
-                    worst_internal_idx: Some(worst_internal_idx),
-                    best_mismatch: best_inner_mismatch.min(max_mismatch),
-                    first_mismatch,
-                    reason: InnerFailureReason::MaxIterations,
-                });
-            }
-            return Ok(InnerSolveResult {
-                converged: false,
-                iterations: iteration,
-                max_mismatch,
-                worst_internal_idx,
             });
         }
 
@@ -792,7 +792,7 @@ fn apply_line_search(
 
     if trial_norm >= current_norm {
         let mut alpha = 0.5;
-        let mut best_alpha = 0.5;
+        let mut best_alpha = 1.0;
         let mut best_norm = trial_norm;
 
         for _ in 0..10 {

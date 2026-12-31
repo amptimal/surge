@@ -83,6 +83,7 @@ pub(crate) mod dispatch;
 pub(crate) mod report_ids;
 pub(crate) mod sced;
 pub(crate) mod scuc;
+pub(crate) mod validation;
 
 // ── Primary API (unified dispatch) ──────────────────────
 pub use dispatch::{solve_dispatch, solve_dispatch_with_options};

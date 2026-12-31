@@ -201,9 +201,11 @@ pub fn reduce_by_fixed_vars(problem: SparseProblem) -> SparseReduction {
             let lo = new_row_lower[row];
             let hi = new_row_upper[row];
             // Lower bound must be <= 0 (with slack tolerance) and upper
-            // bound must be >= 0. Infinities satisfy one side trivially.
-            let lo_ok = !lo.is_finite() || lo <= ROW_TRIVIAL_TOL;
-            let hi_ok = !hi.is_finite() || hi >= -ROW_TRIVIAL_TOL;
+            // bound must be >= 0. In IEEE 754: -inf <= tol and +inf >= -tol
+            // are true, while +inf <= tol, -inf >= -tol, and NaN are false
+            // (so infeasible infinite or NaN rows are preserved, never dropped).
+            let lo_ok = lo <= ROW_TRIVIAL_TOL;
+            let hi_ok = hi >= -ROW_TRIVIAL_TOL;
             if lo_ok && hi_ok {
                 n_dropped_rows += 1;
                 continue;

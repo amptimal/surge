@@ -204,4 +204,5 @@ def solve_dispatch(
     request: Mapping[str, Any] | str | None = None,
     *,
     lp_solver: str | None = None,
+    nlp_solver: str | None = None,
 ) -> DispatchResult: ...

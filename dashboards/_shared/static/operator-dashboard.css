@@ -1330,12 +1330,211 @@ input.dist-sub-periods:focus { border-bottom-color: var(--purple); color: var(--
   .shell { grid-template-columns: 280px 1fr; }
   .results-row { grid-template-columns: 160px 1.8fr 1fr; }
 }
+
+/* Drawer button + backdrop are mobile-only chrome. */
+.drawer-open-btn { display: none; }
+.drawer-backdrop { display: none; }
+
+/* ─── MOBILE / TABLET (≤860px) ──────────────────────────────────────
+   Sidebar slides in as a drawer; solve bar wraps to two rows; the
+   page scrolls naturally instead of locking to viewport height. */
 @media (max-width: 860px) {
-  html, body { overflow: auto; }
-  .shell {
-    overflow: visible;
-    grid-template-columns: 1fr;
-    grid-template-rows: auto 1fr;
+  html, body {
+    height: auto;
+    min-height: 100vh;
+    overflow: auto;
   }
-  .results-row { grid-template-columns: 1fr; }
+  body { display: block; }
+
+  /* Top nav — drop section label, tighten spacing, expose drawer btn */
+  .top-nav { padding: 0 0.7rem; gap: 0.55rem; }
+  .nav-section-label { display: none; }
+  .nav-link { font-size: 0.68rem; }
+  .drawer-open-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    color: var(--text);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .drawer-open-btn:hover { border-color: var(--border-purple); }
+  .drawer-open-btn:active { background: var(--bg-hover); }
+  .drawer-open-btn svg { display: block; }
+
+  /* Solve bar — wrap to two rows */
+  .solve-bar {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: var(--bar-h);
+    padding: 0.5rem 0.7rem;
+    gap: 0.45rem;
+    row-gap: 0.45rem;
+  }
+  .mode-group { flex: 1 1 calc(50% - 0.5rem); min-width: 0; gap: 0.35rem; }
+  .mode-group label { flex-shrink: 0; }
+  .mode-group select { min-width: 0; width: 100%; min-height: 36px; }
+  .mode-hint { display: none; }
+  .mode-toggle { flex-shrink: 0; }
+  .solve-bar-right {
+    width: 100%;
+    margin-left: 0;
+    justify-content: space-between;
+    gap: 0.45rem;
+    flex-wrap: nowrap;
+  }
+  .solve-status {
+    min-width: 0;
+    flex: 0 0 auto;
+    text-align: left;
+    font-size: 0.66rem;
+  }
+  .net-rev-wrap {
+    min-width: 0;
+    flex: 0 1 auto;
+    padding: 4px 10px;
+  }
+  .net-rev { font-size: 0.95rem; }
+  .net-rev-label { font-size: 0.52rem; }
+  .solve-btn { min-height: 40px; padding: 0 1.1rem; flex-shrink: 0; }
+  /* MC cluster too cramped on phone — surface from inside the drawer */
+  .mc-group { display: none; }
+
+  /* Shell — single column, page-scrolls */
+  .shell {
+    grid-template-columns: 1fr !important;
+    grid-template-rows: auto;
+    overflow: visible;
+    height: auto;
+    flex: none;
+    padding: 0.5rem 0.6rem 0.9rem;
+    transition: none;
+  }
+
+  /* Sidebar — slide-in drawer */
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 60;
+    width: 86%;
+    max-width: 360px;
+    transform: translateX(-100%);
+    transition: transform 0.25s ease;
+    border-radius: 0;
+    border: 0;
+    border-right: 1px solid var(--border-purple);
+    box-shadow: 4px 0 24px rgba(0,0,0,0.6);
+  }
+  body.drawer-open .sidebar { transform: translateX(0); }
+  .sidebar-toggle {
+    /* Repurposed as a drawer-close button on mobile */
+    top: 10px;
+    right: 10px;
+    width: 32px;
+    height: 32px;
+  }
+  .shell.sidebar-collapsed .sidebar-toggle svg { transform: none; }
+  .sidebar-collapsed-label { display: none; }
+  .sidebar-head {
+    padding: 0.7rem 50px 0.7rem 1rem;
+    min-height: 44px;
+  }
+  .sidebar-head h2 { font-size: 0.74rem; }
+  .sidebar-body { padding: 0.85rem 1rem 1rem; }
+
+  /* Backdrop while drawer open */
+  .drawer-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(2px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
+  }
+  body.drawer-open .drawer-backdrop {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  body.drawer-open { overflow: hidden; }
+
+  /* Main area + results stack vertically; charts get usable height */
+  .main-area {
+    grid-template-rows: auto auto;
+    gap: var(--gap);
+  }
+  .results-row {
+    grid-template-columns: 1fr;
+    grid-auto-rows: auto;
+  }
+  .panel { min-height: 0; }
+  .panel-body { padding: 0.55rem 0.6rem; }
+  .chart-readonly,
+  .chart-editable {
+    min-height: 320px;
+  }
+
+  /* Touch-friendly form fields */
+  .field-row { grid-template-columns: minmax(0, 1fr) 130px; }
+  .field-row input,
+  .field-row select {
+    min-height: 36px;
+    font-size: 0.82rem;
+    padding: 6px 9px;
+  }
+  input[type="number"],
+  input[type="text"],
+  input[type="datetime-local"],
+  select {
+    min-height: 36px;
+    font-size: 0.82rem;
+  }
+  .ghost-btn-sm { min-height: 34px; padding: 0.5rem 0.75rem; font-size: 0.74rem; }
+  .pwl-seg-row,
+  .pwl-seg-header {
+    grid-template-columns: 1fr 1fr 36px;
+  }
+  .pwl-seg-remove {
+    width: 36px;
+    height: 36px;
+    font-size: 1.1rem;
+  }
+  .pwl-seg-row input { padding: 6px 8px; font-size: 0.78rem; }
+
+  /* PWL editor bar — wrap on phone widths */
+  .pwl-editor-bar {
+    white-space: normal;
+    flex-wrap: wrap;
+    padding: 6px 10px;
+    row-gap: 4px;
+  }
+
+  /* CSV controls more tappable */
+  .csv-upload-btn,
+  .csv-upload-clear { min-height: 36px; }
+
+  /* Error banner */
+  .error-banner { padding: 0.55rem 0.7rem; font-size: 0.74rem; }
+}
+
+/* ─── PHONE (≤480px) ───────────────────────────────────────────────── */
+@media (max-width: 480px) {
+  .top-nav { padding: 0 0.5rem; gap: 0.4rem; }
+  .nav-logo-name { font-size: 0.7rem; letter-spacing: 0.1em; }
+  .solve-bar { padding: 0.45rem 0.55rem; }
+  .net-rev { font-size: 0.85rem; }
+  .field-row { grid-template-columns: minmax(0, 1fr) 110px; }
+  .chart-readonly,
+  .chart-editable { min-height: 280px; }
 }

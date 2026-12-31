@@ -6,6 +6,66 @@ this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows Semantic Versioning intent.
 
+## [0.1.11] — 2026-12-30
+
+Built-in pure-Rust **Xepa** (LP/QP/MIP) and **Surge-IPM** (AC-OPF) default
+solvers — Surge now solves DC-OPF, SCOPF, AC-OPF, and SCUC/SCED out of the box
+with no external LP or NLP library required — plus time-coupled AC dispatch,
+GO-C3 Event 4 improvements, and broad core/FFI/dashboard hardening. (Includes
+the unreleased `0.1.10` internal milestone.)
+
+### Added (`surge-opf`, `surge-bindings`)
+
+- **Xepa 0.1.0 built-in LP/QP/MIP backend**: compiled in by default
+  (`default = ["xepa"]`, `xepa-bindings = "=0.1.0"` on crates.io) with
+  persistent LP/MIP sessions, `StructureHints`, Surge-side security-round
+  incumbent repair, sparse QP/diagonal MIQP support, and dynamic `XEPA_LIBRARY`
+  override.
+- **Surge-IPM built-in AC-OPF solver**: parallel condensed 4N×4N interior-point
+  solver with full AC-OPF feature parity (flowgates, taps/phase shifters,
+  SVC/TCSC, slacks, Benders subproblems, reactive reserves, HVDC) and
+  transparent fallback to runtime-loaded backends (`COPT → Ipopt → Gurobi`).
+- CLI `--solver` now accepts `xepa` and `ipm` (alias `native`).
+
+### Added (`surge-dispatch`, `surge-market`)
+
+- Time-coupled AC dispatch (`ac_sced_time_coupled`) with cross-interval
+  generator/consumer ramps, PWL epigraph costs, coupled reserve clearing
+  against realized AC output, and joint AC recovery/restoration.
+- Opt-in commitment transition formulations, bounded per-unit commitment path
+  projection for warm-start seeds, and AC-informed loss forecasts.
+- SCUC commitment warm-start, sidecar MPS runner, and model diagnostics.
+- Per-bus LMP synthesis in system-row pricing mode.
+
+### Added (`dashboards`, `benchmarks`)
+
+- GO-C3 Event 4 benchmark dashboard (`dashboards/go_c3/event4/`) with matched
+  score and speed rankings, validation status tracking, and deadline-aware
+  exports.
+- Public-deploy dashboard guardrails (`/healthz`, sanitized 500s, capped Monte
+  Carlo, mobile layout for battery and datacenter dashboards) and manual ECR
+  image publish workflow.
+
+### Fixed
+
+- Core & FFI hardening: eliminated UB, hardened solver FFI wrappers, fixed
+  OPF/Benders/ATC/I/O/dispatch/market edge cases, and tightened `surge-py`
+  bindings and exception handling.
+- GO-C3 SCUC/SCED convergence and memory bounds: adaptive security cut waves,
+  combined base + contingency screening, deferred pricing on rejected security
+  rounds, reactive validator recovery, and bounded Event 4 screening memory.
+- Wheel publishing workflow now gates `publish-pypi` on all four public
+  platform jobs succeeding.
+
+### Changed (defaults & requirements)
+
+- Default LP/QP/MIP solver switched to built-in **Xepa** across `surge-opf`,
+  `surge-dispatch`, `surge-bindings`, `surge-py`, and all `markets/*/policy.py`
+  presets (HiGHS, Gurobi, COPT, and CPLEX remain available at runtime).
+- Default AC-OPF solver switched to built-in **Surge-IPM** on supported
+  formulations, with automatic fallback to `COPT → Ipopt → Gurobi`.
+- Rust MSRV bumped from `1.87` to `1.88` to match Xepa `0.1.0`.
+
 ## [0.1.9] — 2026-05-04
 
 New **Datacenter Operator** market — behind-the-meter SCUC for a

@@ -26,6 +26,10 @@ pub struct NlpOptions {
     pub tolerance: f64,
     /// Maximum number of iterations.
     pub max_iterations: u32,
+    /// Optional wall-clock time limit in seconds. Backends that support
+    /// cooperative interruption should terminate and return a solver error
+    /// instead of running indefinitely.
+    pub time_limit_secs: Option<f64>,
     /// Print level (0 = silent, 5 = verbose).
     pub print_level: i32,
     /// Hessian approximation mode.
@@ -48,6 +52,7 @@ impl Default for NlpOptions {
         Self {
             tolerance: 1e-6,
             max_iterations: 200,
+            time_limit_secs: Some(300.0),
             print_level: 0,
             hessian_mode: HessianMode::LimitedMemory,
             warm_start: false,
@@ -84,11 +89,70 @@ pub struct NlpSolution {
 /// Implementors provide the objective, constraints, and their derivatives.
 /// The problem is in standard form: min f(x) s.t. g_L <= g(x) <= g_U, x_L <= x <= x_U.
 pub trait NlpProblem {
+    /// Linear interperiod constraints eligible for exact row generation.
+    /// Omitted rows must be checked against every candidate before return.
+    fn coupling_rows(&self) -> std::ops::Range<usize> {
+        0..0
+    }
+
+    /// True only for an auxiliary feasibility restoration. A physically
+    /// feasible point suffices for this stage, with no price certificate.
+    fn feasibility_only(&self) -> bool {
+        false
+    }
+
+    /// Preserve an evaluated, possibly infeasible point across a restart.
+    /// The solver still enforces all bounds, including fixed variables.
+    fn preserve_restart_values(&self) -> bool {
+        self.feasibility_only()
+    }
+
+    /// Scale a temporary proximal term during a native solve. Returns
+    /// false for an ordinary, fixed objective. A backend must finish
+    /// the transition before claiming convergence of the original NLP.
+    fn set_stabilization_fraction(&self, _fraction: f64) -> bool {
+        false
+    }
+
+    /// Cost for comparing potential repair starts to a feasible incumbent.
+    /// Exclude any temporary stabilization term. None disables early handoff.
+    fn restart_cost(&self, _x: &[f64]) -> Option<f64> {
+        None
+    }
+
+    /// A backend may supply an unconverged iterate as a starting point
+    /// for a separate solve. This never changes its termination status.
+    fn save_restart_point(&self, _x: &[f64]) {}
+
+    /// At an iteration limit a backend may also have a later, cheaper
+    /// iterate inside its initial slack margin. By default prefer the
+    /// smallest primal residual, as for any other interrupted solve.
+    fn save_restart_candidates(&self, closest: &[f64], _latest: &[f64]) {
+        self.save_restart_point(closest);
+    }
+
+    /// Request an initial feasibility phase when a warm start failed.
+    /// Backends without restoration support may ignore the hint.
+    fn restore_feasibility_first(&self) -> bool {
+        false
+    }
+
+    /// Whether a backend may move bounds slightly to stabilize the barrier.
+    /// A coupled AC solution must balance at the exported physical bounds.
+    fn allow_bound_relaxation(&self) -> bool {
+        true
+    }
+
     /// Number of decision variables.
     fn n_vars(&self) -> usize;
 
     /// Number of constraints.
     fn n_constraints(&self) -> usize;
+
+    /// Human-readable identity of a row for solver diagnostics.
+    fn constraint_label(&self, row: usize) -> String {
+        format!("row={row}")
+    }
 
     /// Variable bounds: (lower, upper) for each variable.
     fn var_bounds(&self) -> (Vec<f64>, Vec<f64>);

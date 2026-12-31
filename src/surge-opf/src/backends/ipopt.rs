@@ -12,6 +12,7 @@ use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tracing::{info, warn};
 
 use super::{NlpSolver, SolverConcurrency};
@@ -259,7 +260,10 @@ unsafe fn load_ipopt_symbols(lib: Library) -> Result<IpoptLib, String> {
 /// in a struct and pass a thin pointer to that struct.
 struct CallbackData<'a> {
     problem: &'a dyn NlpProblem,
+    start: Instant,
+    time_limit_secs: Option<f64>,
     iterations: Cell<u32>,
+    trace_progress: bool,
     /// Final primal-infeasibility (max constraint violation in Ipopt's
     /// scaled internal form). Updated every iteration by `intermediate_cb`;
     /// the terminal value is read into `NlpTrace` after solve.
@@ -490,12 +494,47 @@ unsafe extern "C" fn intermediate_cb(
     _ls_trials: Index,
     user_data: UserDataPtr,
 ) -> Bool {
-    let data = unsafe { get_callback_data(user_data) };
-    data.iterations.set(iter_count.max(0) as u32);
-    data.final_primal_inf.set(inf_pr);
-    data.final_dual_inf.set(inf_du);
-    data.final_mu.set(mu);
-    1
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let data = unsafe { get_callback_data(user_data) };
+        data.iterations.set(iter_count.max(0) as u32);
+        data.final_primal_inf.set(inf_pr);
+        data.final_dual_inf.set(inf_du);
+        data.final_mu.set(mu);
+        if data.trace_progress && iter_count % 10 == 0 {
+            eprintln!(
+                "Ipopt {:?} iter={iter_count} elapsed={:.2}s inf_pr={inf_pr:.3e} inf_du={inf_du:.3e} mu={mu:.3e}",
+                std::thread::current().id(),
+                data.start.elapsed().as_secs_f64()
+            );
+        }
+        if let Some(limit) = data.time_limit_secs
+            && limit.is_finite()
+            && limit > 0.0
+            && data.start.elapsed().as_secs_f64() >= limit
+        {
+            *data.error.borrow_mut() = Some(format!(
+                "Ipopt interrupted by Surge wall-time guard after {:.3}s (limit {:.3}s, iter {}, inf_pr={:.4e}, inf_du={:.4e}, mu={:.4e})",
+                data.start.elapsed().as_secs_f64(),
+                limit,
+                iter_count.max(0),
+                inf_pr,
+                inf_du,
+                mu,
+            ));
+            return 0;
+        }
+        1
+    }));
+    match result {
+        Ok(rc) => rc,
+        Err(payload) => {
+            if !user_data.is_null() {
+                let data = unsafe { get_callback_data(user_data) };
+                record_callback_error(data, "Ipopt intermediate_cb", payload);
+            }
+            0
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -535,6 +574,7 @@ pub fn solve_ipopt(problem: &dyn NlpProblem, options: &NlpOptions) -> Result<Nlp
         constraints = m,
         tol = options.tolerance,
         max_iter = options.max_iterations,
+        time_limit_secs = ?options.time_limit_secs,
         hessian_mode = ?options.hessian_mode,
         "Ipopt NLP: starting solve"
     );
@@ -576,6 +616,22 @@ pub fn solve_ipopt(problem: &dyn NlpProblem, options: &NlpOptions) -> Result<Nlp
         return Err("Failed to create Ipopt problem".into());
     }
 
+    struct IpoptProblemGuard {
+        ptr: IpoptProblemPtr,
+        free_fn: unsafe extern "C" fn(IpoptProblemPtr),
+    }
+    impl Drop for IpoptProblemGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { (self.free_fn)(self.ptr) };
+            }
+        }
+    }
+    let _ipopt_guard = IpoptProblemGuard {
+        ptr: ipopt,
+        free_fn: FreeIpoptProblem,
+    };
+
     unsafe { SetIntermediateCallback(ipopt, intermediate_cb) };
 
     // Set options
@@ -605,6 +661,13 @@ pub fn solve_ipopt(problem: &dyn NlpProblem, options: &NlpOptions) -> Result<Nlp
 
     set_num("tol", options.tolerance);
     set_int("max_iter", options.max_iterations as i32);
+    if let Some(limit) = options
+        .time_limit_secs
+        .filter(|limit| limit.is_finite() && *limit > 0.0)
+    {
+        set_num("max_wall_time", limit);
+        set_num("max_cpu_time", limit);
+    }
     set_int("print_level", options.print_level);
 
     // Allow the barrier method to operate near (and at) variable bounds.
@@ -629,7 +692,14 @@ pub fn solve_ipopt(problem: &dyn NlpProblem, options: &NlpOptions) -> Result<Nlp
     // bound "float" is strictly smaller than the residual tolerance we
     // accept elsewhere — no measurable envelope escape on the test
     // cases while still permitting the barrier to approach bounds.
-    set_num("bound_relax_factor", 1e-8);
+    set_num(
+        "bound_relax_factor",
+        if problem.allow_bound_relaxation() {
+            1e-8
+        } else {
+            0.0
+        },
+    );
 
     if !use_exact_hessian {
         set_str("hessian_approximation", "limited-memory");
@@ -681,6 +751,13 @@ pub fn solve_ipopt(problem: &dyn NlpProblem, options: &NlpOptions) -> Result<Nlp
     let linear_solver =
         std::env::var("IPOPT_LINEAR_SOLVER").unwrap_or_else(|_| "mumps".to_string());
     set_str("linear_solver", &linear_solver);
+    // The sequential MUMPS automatic ordering can select PORD for a large
+    // horizon. On macOS that path has crashed in findIndMultisecs before
+    // the first factorization. Request built-in AMD for large KKT systems.
+    #[cfg(target_os = "macos")]
+    if linear_solver == "mumps" && n + m >= 500_000 {
+        set_int("mumps_pivot_order", 0);
+    }
 
     // Warm-start: tell Ipopt to initialise from the provided primal point.
     if options.warm_start {
@@ -690,6 +767,16 @@ pub fn solve_ipopt(problem: &dyn NlpProblem, options: &NlpOptions) -> Result<Nlp
     // Solve
     let mut x = problem.initial_point();
     let mut g = vec![0.0; m];
+    if problem.restore_feasibility_first() {
+        // Ipopt rejects a restoration start at an already feasible point.
+        problem.eval_constraints(&x, &mut g);
+        if g.iter()
+            .enumerate()
+            .any(|(i, &v)| (g_l[i] - v).max(v - g_u[i]) > options.tolerance.sqrt())
+        {
+            set_str("start_with_resto", "yes");
+        }
+    }
     let mut obj_val = 0.0;
     let mut mult_g = vec![0.0; m];
     let mut mult_x_l = vec![0.0; n];
@@ -699,6 +786,11 @@ pub fn solve_ipopt(problem: &dyn NlpProblem, options: &NlpOptions) -> Result<Nlp
     // then pass a thin pointer to the struct through user_data.
     let cb_data = CallbackData {
         problem,
+        start: Instant::now(),
+        trace_progress: std::env::var("SURGE_AC_PROGRESS").as_deref() == Ok("1"),
+        time_limit_secs: options
+            .time_limit_secs
+            .filter(|limit| limit.is_finite() && *limit > 0.0),
         iterations: Cell::new(0),
         final_primal_inf: Cell::new(f64::NAN),
         final_dual_inf: Cell::new(f64::NAN),
@@ -720,8 +812,16 @@ pub fn solve_ipopt(problem: &dyn NlpProblem, options: &NlpOptions) -> Result<Nlp
         )
     };
 
+    if cb_data.trace_progress {
+        eprintln!(
+            "Ipopt {:?} n={n} m={m} elapsed={:.2}s status={status} iterations={}",
+            std::thread::current().id(),
+            cb_data.start.elapsed().as_secs_f64(),
+            cb_data.iterations.get()
+        );
+    }
     let callback_error = cb_data.error.borrow().clone();
-    unsafe { FreeIpoptProblem(ipopt) };
+    drop(_ipopt_guard);
 
     if let Some(err) = callback_error {
         return Err(err);
@@ -782,11 +882,35 @@ pub fn solve_ipopt(problem: &dyn NlpProblem, options: &NlpOptions) -> Result<Nlp
         hess_nnz_out,
     );
 
+    // Report the largest raw row residual of the returned iterate. This
+    // identifies a location to inspect, not a proof of infeasibility.
+    if cb_data.trace_progress
+        && matches!(status, -1 | -2 | -4 | -5 | 2 | 3 | 5)
+        && let Some((row, violation)) = g
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i, (g_l[i] - v).max(v - g_u[i])))
+            .filter(|(_, v)| *v > 0.)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    {
+        eprintln!(
+            "Ipopt {:?} final row={} {} violation={:.4e} value={:.4e} lower={:.4e} upper={:.4e}",
+            std::thread::current().id(),
+            row,
+            problem.constraint_label(row),
+            violation,
+            g[row],
+            g_l[row],
+            g_u[row]
+        );
+    }
+
     if status == 2 {
         warn!(%trace_str, "Ipopt: infeasible problem detected");
         return Err(format!("Ipopt: infeasible problem detected; {trace_str}"));
     }
     if status == -1 {
+        problem.save_restart_point(&x);
         warn!(%trace_str, "Ipopt: maximum iterations exceeded");
         return Err(format!("Ipopt: maximum iterations exceeded; {trace_str}"));
     }
@@ -822,6 +946,57 @@ pub fn solve_ipopt(problem: &dyn NlpProblem, options: &NlpOptions) -> Result<Nlp
 mod tests {
     use super::*;
     use crate::nlp::NlpProblem;
+
+    struct Balance(f64);
+    impl NlpProblem for Balance {
+        fn restore_feasibility_first(&self) -> bool {
+            true
+        }
+        fn n_vars(&self) -> usize {
+            2
+        }
+        fn n_constraints(&self) -> usize {
+            1
+        }
+        fn var_bounds(&self) -> (Vec<f64>, Vec<f64>) {
+            (vec![0.; 2], vec![3.; 2])
+        }
+        fn constraint_bounds(&self) -> (Vec<f64>, Vec<f64>) {
+            (vec![2.], vec![2.])
+        }
+        fn initial_point(&self) -> Vec<f64> {
+            vec![self.0; 2]
+        }
+        fn eval_objective(&self, x: &[f64]) -> f64 {
+            x[0] * x[0] + 3. * x[1] * x[1]
+        }
+        fn eval_gradient(&self, x: &[f64], g: &mut [f64]) {
+            g.copy_from_slice(&[2. * x[0], 6. * x[1]]);
+        }
+        fn eval_constraints(&self, x: &[f64], g: &mut [f64]) {
+            g[0] = x[0] + x[1];
+        }
+        fn jacobian_structure(&self) -> (Vec<i32>, Vec<i32>) {
+            (vec![0, 0], vec![0, 1])
+        }
+        fn eval_jacobian(&self, _: &[f64], values: &mut [f64]) {
+            values.fill(1.);
+        }
+    }
+
+    #[test]
+    fn restoration_keeps_balance_and_optimizes_after_repair() {
+        if get_ipopt().is_err() {
+            eprintln!("Ipopt unavailable, skipping");
+            return;
+        }
+        for initial in [0.2, 1.] {
+            let sol = solve_ipopt(&Balance(initial), &NlpOptions::default()).unwrap();
+            assert!(sol.converged);
+            assert!((sol.x[0] + sol.x[1] - 2.).abs() < 1e-6);
+            assert!((sol.x[0] - 1.5).abs() < 1e-4);
+        }
+    }
 
     struct PanicProblem;
 
@@ -866,6 +1041,9 @@ mod tests {
         let problem = PanicProblem;
         let data = CallbackData {
             problem: &problem,
+            start: Instant::now(),
+            time_limit_secs: None,
+            trace_progress: false,
             iterations: Cell::new(0),
             final_primal_inf: Cell::new(f64::NAN),
             final_dual_inf: Cell::new(f64::NAN),

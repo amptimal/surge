@@ -13,8 +13,9 @@ use std::collections::{HashMap, HashSet};
 
 use surge_dispatch::{DispatchSolution, ResourcePeriodDetail};
 use surge_io::go_c3::types::{
-    GoC3AcLineSolution, GoC3BusSolution, GoC3DcLineSolution, GoC3DeviceSolution, GoC3DeviceType,
-    GoC3ShuntSolution, GoC3Solution, GoC3TimeSeriesOutput, GoC3TransformerSolution,
+    GoC3AcLineSolution, GoC3BusSolution, GoC3DcLineSolution, GoC3Device, GoC3DeviceSolution,
+    GoC3DeviceTimeSeries, GoC3DeviceType, GoC3ShuntSolution, GoC3Solution, GoC3TimeSeriesOutput,
+    GoC3TransformerSolution,
 };
 use surge_io::go_c3::{DcLineInitialState, GoC3Context, GoC3Problem};
 
@@ -67,6 +68,83 @@ impl Default for ExportOptions {
     fn default() -> Self {
         Self {
             allow_consumer_reserve_shedding: true,
+        }
+    }
+}
+
+fn clean_producer_p_on_for_validator(
+    p_on: &mut [f64],
+    on_status: &[i32],
+    device: &GoC3Device,
+    ts: &GoC3DeviceTimeSeries,
+    interval_hours: &[f64],
+) {
+    // Preserve feasible AC dispatch values just inside the bounds. Snapping
+    // them to a limit can exceed the evaluator's 1e-8 pu bus tolerance.
+    const SNAP_EPS_PU: f64 = 1.0e-7;
+    for (i, value) in p_on.iter_mut().enumerate() {
+        if on_status.get(i).copied().unwrap_or(0) == 0 {
+            *value = 0.0;
+            continue;
+        }
+        if let Some(lb) = ts.p_lb.get(i).copied()
+            && *value < lb
+            && lb - *value <= SNAP_EPS_PU
+        {
+            *value = lb;
+        }
+        if let Some(ub) = ts.p_ub.get(i).copied()
+            && *value > ub
+            && *value - ub <= SNAP_EPS_PU
+        {
+            *value = ub;
+        }
+    }
+
+    let mut prev_on = device.initial_status.on_status != 0;
+    let mut prev_p = device.initial_status.p;
+    for (t, p_t) in p_on.iter_mut().enumerate() {
+        let is_on = on_status.get(t).copied().unwrap_or(0) != 0;
+        let dt = interval_hours.get(t).copied().unwrap_or(1.0);
+        if is_on {
+            let ramp_up_cap = if prev_on {
+                device.p_ramp_up_ub * dt
+            } else {
+                device.p_startup_ramp_ub * dt
+            };
+            let up_limit = prev_p + ramp_up_cap;
+            if *p_t > up_limit && *p_t - up_limit <= SNAP_EPS_PU {
+                *p_t = up_limit;
+            }
+        }
+        if prev_on {
+            let ramp_down_cap = if is_on {
+                device.p_ramp_down_ub * dt
+            } else {
+                device.p_shutdown_ramp_ub * dt
+            };
+            let down_limit = prev_p - ramp_down_cap;
+            if *p_t < down_limit && down_limit - *p_t <= SNAP_EPS_PU {
+                *p_t = down_limit;
+            }
+        }
+        prev_on = is_on;
+        prev_p = *p_t;
+    }
+}
+
+fn clean_dc_line_pdc_for_validator(pdc_fr: &mut [f64], pdc_ub: f64) {
+    const SNAP_EPS_PU: f64 = 1.0e-7;
+    let ub = pdc_ub.abs();
+    if !ub.is_finite() {
+        return;
+    }
+    let lb = -ub;
+    for value in pdc_fr {
+        if *value > ub && *value - ub <= SNAP_EPS_PU {
+            *value = ub;
+        } else if *value < lb && lb - *value <= SNAP_EPS_PU {
+            *value = lb;
         }
     }
 }
@@ -131,8 +209,39 @@ pub fn export_go_c3_solution_with_options(
     let bus_solutions = export_bus_solutions(problem, context, solution);
     let (device_solutions, synthetic_ids) =
         export_device_solutions(problem, context, solution, dc_reserve_source, options);
-    let ac_line_solutions = export_ac_line_solutions(problem, context, periods);
-    let transformer_solutions = export_transformer_solutions(problem, context, solution, periods);
+    let mut ac_line_solutions = export_ac_line_solutions(problem, context, periods);
+    let mut transformer_solutions =
+        export_transformer_solutions(problem, context, solution, periods);
+    let schedule = dc_reserve_source.unwrap_or(solution).periods();
+    if schedule
+        .iter()
+        .any(|p| !p.cleared_branch_states().is_empty())
+    {
+        if schedule.len() != periods {
+            return Err(GoC3DispatchError::Export(
+                "SW1 schedule length mismatch".into(),
+            ));
+        }
+        for (uid, states) in ac_line_solutions
+            .iter_mut()
+            .map(|x| (&x.uid, &mut x.on_status))
+            .chain(
+                transformer_solutions
+                    .iter_mut()
+                    .map(|x| (&x.uid, &mut x.on_status)),
+            )
+        {
+            let j = *context
+                .branch_local_index_by_uid
+                .get(uid)
+                .ok_or_else(|| GoC3DispatchError::Export(format!("missing SW1 branch {uid}")))?;
+            for (p, state) in schedule.iter().zip(states.iter_mut()) {
+                *state = i32::from(*p.cleared_branch_states().get(j).ok_or_else(|| {
+                    GoC3DispatchError::Export(format!("missing SW1 state {uid}"))
+                })?);
+            }
+        }
+    }
     let dc_line_solutions = export_dc_line_solutions(
         problem,
         context,
@@ -231,9 +340,10 @@ fn export_device_solutions(
         }
     }
 
-    // Active (real-power) reserve awards come from the DC reserve
-    // source when provided. Reactive awards stay on the AC solution.
-    // This mirrors Python's `_merged_reserve_period_lookup` behavior.
+    // Keep the DC topology handoff separate. The AC stage owns all
+    // active awards if it cleared reserves, even zero awards.
+    let dc_reserve_source =
+        dc_reserve_source.filter(|_| !solution.study().ac_active_reserves_cleared);
     let mut dc_reserve_by_uid: HashMap<String, Vec<HashMap<String, f64>>> = HashMap::new();
     let active_reserve_product_ids: HashSet<String> = {
         use surge_network::market::ReserveKind;
@@ -432,6 +542,13 @@ fn export_device_solutions(
                 }
                 p_on[i] = on_power.max(0.0).min(p_ub_pu);
             }
+            clean_producer_p_on_for_validator(
+                &mut p_on,
+                &on_status,
+                device,
+                ts,
+                &problem.time_series_input.general.interval_duration,
+            );
         } else {
             p_on[..periods].copy_from_slice(&total_power_pu[..periods]);
         }
@@ -864,23 +981,19 @@ fn export_dc_line_solutions(
                         .resource_results()
                         .iter()
                         .find(|r| r.resource_id == resources.fr)
+                        && let ResourcePeriodDetail::Generator(detail) = &res.detail
+                        && let Some(q) = detail.q_mvar
                     {
-                        if let ResourcePeriodDetail::Generator(detail) = &res.detail {
-                            if let Some(q) = detail.q_mvar {
-                                rectifier_q_pu = Some(-q / base);
-                            }
-                        }
+                        rectifier_q_pu = Some(-q / base);
                     }
                     if let Some(res) = period
                         .resource_results()
                         .iter()
                         .find(|r| r.resource_id == resources.to)
+                        && let ResourcePeriodDetail::Generator(detail) = &res.detail
+                        && let Some(q) = detail.q_mvar
                     {
-                        if let ResourcePeriodDetail::Generator(detail) = &res.detail {
-                            if let Some(q) = detail.q_mvar {
-                                inverter_q_pu = Some(-q / base);
-                            }
-                        }
+                        inverter_q_pu = Some(-q / base);
                     }
                 }
                 // LCC fixed-schedule fallback when the AC reconcile
@@ -904,6 +1017,7 @@ fn export_dc_line_solutions(
                 qdc_fr[i] = clamp(rectifier_q_pu, qdc_fr_lb, qdc_fr_ub);
                 qdc_to[i] = clamp(inverter_q_pu, qdc_to_lb, qdc_to_ub);
             }
+            clean_dc_line_pdc_for_validator(&mut pdc_fr, dc.pdc_ub);
             GoC3DcLineSolution {
                 uid: dc.uid.clone(),
                 pdc_fr,

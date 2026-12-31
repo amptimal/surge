@@ -56,7 +56,7 @@ For method classification (reference-equation, approximation, heuristic), see
 - **[Wachter2006]** A. Wachter and L. T. Biegler, "On the implementation of
   an interior-point filter line-search algorithm for large-scale nonlinear
   programming," *Mathematical Programming*, vol. 106, no. 1, pp. 25-57, 2006.
-  The Ipopt algorithm used as the default NLP backend for AC-OPF.
+  The Ipopt algorithm used as the open-source external NLP backend and fallback for AC-OPF.
 
 ## Contingency Analysis
 

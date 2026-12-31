@@ -120,7 +120,7 @@ fn build_objective_terms(
             .map(resolved_no_load_cost)
             .unwrap_or(0.0)
             * dt;
-        let energy_dollars = (total_dollars - no_load_dollars).max(0.0);
+        let energy_dollars = total_dollars - no_load_dollars;
         push_term(
             &mut terms,
             make_term(
@@ -338,6 +338,14 @@ fn build_objective_terms(
                 ("from", m.thermal_slack_from_var(ci)),
                 ("to", m.thermal_slack_to_var(ci)),
             ] {
+                if m.shared_thermal_slack() && component_id == "to" {
+                    continue;
+                }
+                let component_id = if m.shared_thermal_slack() {
+                    "max"
+                } else {
+                    component_id
+                };
                 let slack_mva = sol.x[var] * base;
                 push_term(
                     &mut terms,
@@ -847,7 +855,11 @@ fn build_explicit_hvdc_screening_network(
 /// # Limitations
 ///
 /// Expand FACTS devices, skipping those flagged for NLP optimization.
-fn expand_facts_selective(network: &Network, optimize_svc: bool, optimize_tcsc: bool) -> Network {
+pub(super) fn expand_facts_selective(
+    network: &Network,
+    optimize_svc: bool,
+    optimize_tcsc: bool,
+) -> Network {
     use surge_network::network::FactsMode;
 
     if network.facts_devices.is_empty() {
@@ -1104,14 +1116,13 @@ pub(crate) fn solve_ac_opf_with_context(
     if let Some(path) = dump_target {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
         {
-            if let Err(err) = std::fs::create_dir_all(parent) {
-                tracing::warn!(
-                    error = %err,
-                    path = %path.display(),
-                    "AC-OPF pre-polish dump: failed to create parent directory"
-                );
-            }
+            tracing::warn!(
+                error = %err,
+                path = %path.display(),
+                "AC-OPF pre-polish dump: failed to create parent directory"
+            );
         }
         match serde_json::to_string_pretty(&first) {
             Ok(json) => {
@@ -1270,7 +1281,13 @@ pub(crate) fn solve_ac_opf_with_context(
     polished_opts.discrete_polish = false; // prevent recursion
     polished_opts.discrete_mode = DiscreteMode::Continuous;
 
-    match solve_ac_opf_with_context_once(&polished_net, &polished_opts, context) {
+    // The rounded problem has the same bus, generator and load order, but
+    // fewer control variables. Rebuild its primal start from physical values
+    // instead of replaying the original (possibly far from feasible) point.
+    // Keep the runtime solver, tracking targets and Benders cuts unchanged.
+    let mut polished_context = context.clone();
+    polished_context.runtime.warm_start = Some(WarmStart::from_opf(&first));
+    match solve_ac_opf_with_context_once(&polished_net, &polished_opts, &polished_context) {
         Ok(mut polished) => {
             polished.devices.tap_dispatch = first.devices.tap_dispatch.clone();
             polished.devices.phase_dispatch = first.devices.phase_dispatch.clone();
@@ -1403,6 +1420,45 @@ fn solve_ac_opf_with_context_once(
     let start = Instant::now();
 
     let n_bus = network.n_buses();
+
+    // ── Surge native condensed 4N×4N IPM auto-default (with safe fallback) ──
+    // When no explicit NLP solver was forced (runtime.nlp_solver == None and
+    // SURGE_NLP_SOLVER is unset / "auto" / "default"), prefer Surge-IPM whenever
+    // all active problem features are supported, and transparently fall back to
+    // the probed backend (COPT → Ipopt → Gurobi) if unsupported or non-converged.
+    let env_nlp_choice = std::env::var("SURGE_NLP_SOLVER")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let auto_select_nlp = context.runtime.nlp_solver.is_none()
+        && matches!(env_nlp_choice.as_str(), "" | "auto" | "default");
+    // The horizon seed uses the same bid epigraphs and projections as
+    // the joint problem. Route it through the native augmented KKT path.
+    if auto_select_nlp && options.piecewise_linear_epigraph {
+        context.runtime.nlp_solver =
+            Some(std::sync::Arc::new(super::ipm::SurgeIpmNlpSolver::new()));
+    } else if auto_select_nlp {
+        let unsupported = super::ipm::native_ipm_unsupported_reasons(network, options, &context);
+        if unsupported.is_empty() {
+            let solve_setup_secs = start.elapsed().as_secs_f64();
+            match super::ipm::solve_ac_opf_native_ipm(
+                network,
+                options,
+                &context,
+                None,
+                network_prep_secs,
+                solve_setup_secs,
+            ) {
+                Ok(sol) => return Ok(sol),
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "Surge-IPM auto fast path did not converge; falling back to probed NLP solver"
+                    );
+                }
+            }
+        }
+    }
+
     let nlp = match context.runtime.nlp_solver.clone() {
         Some(s) => s,
         None => {
@@ -1412,6 +1468,31 @@ fn solve_ac_opf_with_context_once(
         }
     };
     let nlp_name = nlp.name();
+
+    // ── Surge native condensed 4N×4N IPM explicit path ─────────────────────
+    if !options.piecewise_linear_epigraph
+        && nlp
+            .as_any()
+            .and_then(|a| a.downcast_ref::<super::ipm::SurgeIpmNlpSolver>())
+            .is_some()
+    {
+        let unsupported = super::ipm::native_ipm_unsupported_reasons(network, options, &context);
+        if !unsupported.is_empty() {
+            return Err(AcOpfError::SolverError(format!(
+                "Surge-IPM does not yet support {}",
+                unsupported.join(", ")
+            )));
+        }
+        let solve_setup_secs = start.elapsed().as_secs_f64();
+        return super::ipm::solve_ac_opf_native_ipm(
+            network,
+            options,
+            &context,
+            None,
+            network_prep_secs,
+            solve_setup_secs,
+        );
+    }
 
     info!(
         buses = n_bus,
@@ -1477,7 +1558,15 @@ fn solve_ac_opf_with_context_once(
         && !has_hvdc
         && match context.runtime.use_dc_opf_warm_start {
             Some(v) => v,
-            None => n_bus >= auto_dc_opf_threshold,
+            // Adaptive horizon starts already have a scheduled dispatch
+            // or a local AC projection. Avoid launching an additional
+            // full DC optimization per interval for these native seeds.
+            None => {
+                n_bus >= auto_dc_opf_threshold
+                    && !(options.piecewise_linear_epigraph
+                        && nlp_name == "Surge-IPM"
+                        && std::env::var("SURGE_AC_ADAPTIVE_SEEDS").as_deref() == Ok("1"))
+            }
         };
     let should_run_dc_surrogate = should_dc_opf_ws || need_screening;
 
@@ -1493,6 +1582,9 @@ fn solve_ac_opf_with_context_once(
             && let Ok(s) = crate::backends::copt::CoptLpSolver::new()
         {
             break 'lp Arc::new(s);
+        }
+        if let Some(s) = context.runtime.lp_solver.clone() {
+            break 'lp s;
         }
         crate::backends::try_default_lp_solver().map_err(AcOpfError::SolverError)?
     };
@@ -1605,6 +1697,7 @@ fn solve_ac_opf_with_context_once(
     let nlp_options = NlpOptions {
         tolerance: options.tolerance,
         max_iterations: effective_max_iter,
+        time_limit_secs: options.time_limit_secs,
         print_level: options.print_level,
         hessian_mode: if options.exact_hessian {
             HessianMode::Exact
@@ -1665,7 +1758,11 @@ fn solve_ac_opf_with_context_once(
     }
     let t_solve = Instant::now();
     let mut sol = crate::backends::run_nlp_solver_with_policy(nlp.as_ref(), || {
-        nlp.solve(&problem, &nlp_options)
+        if options.piecewise_linear_epigraph {
+            super::horizon::solve_seed(&problem, nlp.as_ref(), &nlp_options, options)
+        } else {
+            nlp.solve(&problem, &nlp_options)
+        }
     })
     .map_err(|error| {
         AcOpfError::SolverError(format!(
@@ -1724,7 +1821,11 @@ fn solve_ac_opf_with_context_once(
             let initial_point_summary = summarize_initial_point_feasibility(&problem);
             let t_solve2 = Instant::now();
             sol = crate::backends::run_nlp_solver_with_policy(nlp.as_ref(), || {
-                nlp.solve(&problem, &nlp_options)
+                if options.piecewise_linear_epigraph {
+                    super::horizon::solve_seed(&problem, nlp.as_ref(), &nlp_options, options)
+                } else {
+                    nlp.solve(&problem, &nlp_options)
+                }
             })
             .map_err(|error| {
                 AcOpfError::SolverError(format!(
@@ -1739,7 +1840,37 @@ fn solve_ac_opf_with_context_once(
         }
     }
 
-    // Bind mapping/base from final problem instance (may differ if outer loop ran).
+    extract_ac_solution(
+        &problem,
+        options,
+        &context,
+        nlp.as_ref(),
+        sol,
+        start.elapsed().as_secs_f64(),
+        surge_solution::AcOpfTimings {
+            network_prep_secs,
+            solve_setup_secs,
+            nlp_build_secs: cum_nlp_build_secs,
+            nlp_solve_secs: cum_nlp_solve_secs,
+            nlp_attempts,
+            ..Default::default()
+        },
+    )
+}
+
+/// Decode a single interval, including when its primal and dual vectors
+/// are slices of a joint dispatch. Prices retain the interval's own dt.
+pub(super) fn extract_ac_solution(
+    problem: &AcOpfProblem<'_>,
+    options: &AcOpfOptions,
+    context: &AcOpfRunContext,
+    nlp: &dyn crate::backends::NlpSolver,
+    sol: crate::nlp::NlpSolution,
+    elapsed: f64,
+    timings: surge_solution::AcOpfTimings,
+) -> Result<OpfSolution, AcOpfError> {
+    let network = problem.network;
+    let n_bus = network.n_buses();
     let t_extract = Instant::now();
     let m = &problem.mapping;
     let n_gen = m.n_gen;
@@ -1789,7 +1920,7 @@ fn solve_ac_opf_with_context_once(
 
     // Compute total cost from the time-weighted objective (interval dollars).
     let total_cost = sol.objective;
-    let objective_terms = build_objective_terms(&problem, &sol);
+    let objective_terms = build_objective_terms(problem, &sol);
 
     let n_lam = sol.lambda.len();
     let has_nlp_duals = n_lam >= n_bus && sol.lambda[..n_bus].iter().any(|&l| l.abs() > 1e-10);
@@ -1825,87 +1956,11 @@ fn solve_ac_opf_with_context_once(
     // - So LMP = lambda_P / (base_MVA * dt_hours) has units $/MWh. ✓
 
     let dual_price_scale = base * problem.dt_hours;
-    let lmp: Vec<f64> = if has_nlp_duals {
-        sol.lambda[..n_bus]
-            .iter()
-            .map(|&l| l / dual_price_scale)
-            .collect()
-    } else {
-        vec![]
-    };
 
-    // LMP decomposition: lmp[i] = lmp_energy[i] + lmp_congestion[i] + lmp_loss[i]
-    //
-    // -----------------------------------------------------------------------
-    // Energy component
-    // -----------------------------------------------------------------------
-    // The energy component is the LMP at the slack/reference bus.  At the
-    // reference bus, Va = 0 is fixed and there is no angle degree-of-freedom,
-    // so congestion and loss contributions to the slack bus LMP are zero by
-    // convention.  Hence λ_energy = λ[slack] and it is the same system marginal
-    // energy price broadcast to every bus before congestion/loss adjustment.
-    //
-    // Replay paths (e.g. `replay_dispatch_with_acpf`) and other
-    // non-pricing callers skip the `sol.lambda[..n_bus]` copy above, so
-    // `lmp` is empty and `lmp[m.slack_idx]` would panic. Short-circuit
-    // the whole decomposition block in that case — the caller isn't
-    // going to read `lmp_energy` / `lmp_loss` / `lmp_congestion`
-    // anyway, and an empty `lmp` means there's nothing to decompose.
+    // Branch shadow prices (sum of from-side and to-side multipliers).
+    // Note: AC LMPs and their energy/loss/congestion decomposition are computed
+    // once below alongside `OpfSolution` assembly (not duplicated here).
     let n_br_con = m.constrained_branches.len();
-    if !lmp.is_empty() {
-        let lambda_energy = lmp[m.slack_idx];
-        let _lmp_energy = vec![lambda_energy; n_bus];
-
-        // -------------------------------------------------------------------
-        // Loss component — AC Marginal Loss Factors (exact, one J^T solve)
-        // -------------------------------------------------------------------
-        //
-        // MLF[i] = ∂P_loss_total / ∂P_inject_i, computed from the AC Jacobian
-        // at the Ipopt-optimal operating point (va*, vm*). One KLU factorization
-        // and one J^T solve — approximately the cost of one Newton-Raphson
-        // iteration.
-        //
-        //   lmp_loss[i]       = λ_energy * MLF[i]           (AC-exact)
-        //   lmp_congestion[i] = lmp[i] - energy[i] - loss[i] (exact by subtraction)
-        let lmp_loss: Vec<f64> = match super::loss_factors::compute_ac_marginal_loss_factors(
-            network,
-            &va,
-            vm,
-            m.slack_idx,
-        ) {
-            Ok(mlf) => mlf.iter().map(|&mf| lambda_energy * mf).collect(),
-            Err(e) => {
-                // Fallback for multi-island HVDC or structurally singular J.
-                // Use zero loss so congestion absorbs the residual (same as
-                // the previous pure-DC-PTDF residual behavior for this path).
-                tracing::warn!("AC MLF failed, lmp_loss set to zero (fallback): {e}");
-                vec![0.0; n_bus]
-            }
-        };
-
-        // -------------------------------------------------------------------
-        // Congestion component — exact by subtraction
-        // -------------------------------------------------------------------
-        //
-        // With lmp_loss now AC-exact, congestion is the remaining residual:
-        //   lmp_congestion[i] = lmp[i] - lmp_energy[i] - lmp_loss[i]
-        //
-        // This is exact regardless of whether branch flow limits are binding,
-        // because it does not rely on DC-PTDF approximations.
-        let _lmp_congestion: Vec<f64> = lmp
-            .iter()
-            .zip(lmp_loss.iter())
-            .map(|(&l, &loss)| l - lambda_energy - loss)
-            .collect();
-    }
-    // When `lmp` is empty (replay paths and other non-pricing callers
-    // that skip the `sol.lambda[..n_bus]` copy above), the energy /
-    // loss / congestion decomposition has nothing to compute and
-    // nothing downstream reads those temporaries, so the whole block
-    // is skipped rather than producing three empty vectors.
-
-    // Branch shadow prices (max of from-side and to-side multipliers).
-    // n_br_con was defined above in the congestion block.
     let n_br_total = network.n_branches();
     let branch_shadow_prices = if has_nlp_duals {
         let mut branch_shadow_prices = vec![0.0; n_br_total];
@@ -1923,8 +1978,22 @@ fn solve_ac_opf_with_context_once(
         let mut from = vec![0.0; n_br_total];
         let mut to = vec![0.0; n_br_total];
         for (ci, &br_idx) in m.constrained_branches.iter().enumerate() {
-            from[br_idx] = sol.x[m.thermal_slack_from_var(ci)] * base;
-            to[br_idx] = sol.x[m.thermal_slack_to_var(ci)] * base;
+            if m.shared_thermal_slack() {
+                // Downstream accounting sums terminal charges. Assign a
+                // shared charge only to the binding end (from on ties).
+                let ba = &problem.branch_admittances[ci];
+                let (pf, qf) = super::types::branch_flow_from(ba, vm, &va);
+                let (pt, qt) = super::types::branch_flow_to(ba, vm, &va);
+                let side = if pf.hypot(qf) >= pt.hypot(qt) {
+                    &mut from
+                } else {
+                    &mut to
+                };
+                side[br_idx] = sol.x[m.thermal_slack_from_var(ci)] * base;
+            } else {
+                from[br_idx] = sol.x[m.thermal_slack_from_var(ci)] * base;
+                to[br_idx] = sol.x[m.thermal_slack_to_var(ci)] * base;
+            }
         }
         (from, to)
     } else {
@@ -1954,7 +2023,7 @@ fn solve_ac_opf_with_context_once(
     // Build power flow solution
     let (p_inject, q_inject) = compute_power_injection(&problem.ybus, vm, &va);
 
-    let solve_time = start.elapsed().as_secs_f64();
+    let solve_time = elapsed + t_extract.elapsed().as_secs_f64();
     info!(
         "AC-OPF solved in {:.1} ms ({} generators, {} branches constrained, {} angle constrained, cost={:.2} $)",
         solve_time * 1000.0,
@@ -2087,81 +2156,80 @@ fn solve_ac_opf_with_context_once(
     // information to subtract with) — those are typically pure
     // load/transit buses where the contamination is already smaller
     // because they enter only through PTDF coupling.
-    if pricing_available {
-        if let Some(tracking) = context.runtime.objective_target_tracking.as_ref() {
-            let mut corrected = vec![false; n_bus];
-            let bus_map_for_lmp = network.bus_index_map();
-            // Generators first.
-            for (j, &gi) in m.gen_indices.iter().enumerate() {
-                let bus_number = network.generators[gi].bus;
-                let Some(&bus_idx) = bus_map_for_lmp.get(&bus_number) else {
-                    continue;
-                };
-                if corrected[bus_idx] {
-                    continue;
-                }
-                let Some(&target_mw) = tracking.generator_p_targets_mw.get(&gi) else {
-                    continue;
-                };
-                let pair = tracking.generator_coefficients_for(gi);
-                if pair.is_zero() {
-                    continue;
-                }
-                let pg_mw = gen_p_mw[j];
-                let delta_mw = pg_mw - target_mw;
-                let alpha = if delta_mw > 0.0 {
-                    pair.upward_per_mw2
-                } else if delta_mw < 0.0 {
-                    pair.downward_per_mw2
-                } else {
-                    0.0
-                };
-                if alpha <= 0.0 {
-                    continue;
-                }
-                // Correction in $/MWh: 2 * α * (Pg - target).
-                lmp[bus_idx] -= 2.0 * alpha * delta_mw;
-                corrected[bus_idx] = true;
+    if pricing_available && let Some(tracking) = context.runtime.objective_target_tracking.as_ref()
+    {
+        let mut corrected = vec![false; n_bus];
+        let bus_map_for_lmp = network.bus_index_map();
+        // Generators first.
+        for (j, &gi) in m.gen_indices.iter().enumerate() {
+            let bus_number = network.generators[gi].bus;
+            let Some(&bus_idx) = bus_map_for_lmp.get(&bus_number) else {
+                continue;
+            };
+            if corrected[bus_idx] {
+                continue;
             }
-            // Fall back to dispatchable loads for any remaining
-            // tracked buses.
-            for (k, &dl_idx) in problem.dispatchable_load_indices.iter().enumerate() {
-                let dl = &network.market_data.dispatchable_loads[dl_idx];
-                let Some(&bus_idx) = bus_map_for_lmp.get(&dl.bus) else {
-                    continue;
-                };
-                if corrected[bus_idx] {
-                    continue;
-                }
-                let Some(&target_mw) = tracking.dispatchable_load_p_targets_mw.get(&dl_idx) else {
-                    continue;
-                };
-                let pair = tracking.dispatchable_load_coefficients_for(dl_idx);
-                if pair.is_zero() {
-                    continue;
-                }
-                let p_served_mw = sol.x[m.dl_var(k)] * base;
-                let delta_mw = p_served_mw - target_mw;
-                let alpha = if delta_mw > 0.0 {
-                    pair.upward_per_mw2
-                } else if delta_mw < 0.0 {
-                    pair.downward_per_mw2
-                } else {
-                    0.0
-                };
-                if alpha <= 0.0 {
-                    continue;
-                }
-                // Same correction direction as gens: dispatchable
-                // load served increases the LHS of the bus balance
-                // with coefficient +1 (withdrawal), so the KKT
-                // gradient sign is flipped relative to generators.
-                // Adding the DL gradient instead of subtracting it
-                // recovers the dual the bus balance would carry
-                // without the target-tracking term.
-                lmp[bus_idx] += 2.0 * alpha * delta_mw;
-                corrected[bus_idx] = true;
+            let Some(&target_mw) = tracking.generator_p_targets_mw.get(&gi) else {
+                continue;
+            };
+            let pair = tracking.generator_coefficients_for(gi);
+            if pair.is_zero() {
+                continue;
             }
+            let pg_mw = gen_p_mw[j];
+            let delta_mw = pg_mw - target_mw;
+            let alpha = if delta_mw > 0.0 {
+                pair.upward_per_mw2
+            } else if delta_mw < 0.0 {
+                pair.downward_per_mw2
+            } else {
+                0.0
+            };
+            if alpha <= 0.0 {
+                continue;
+            }
+            // Correction in $/MWh: 2 * α * (Pg - target).
+            lmp[bus_idx] -= 2.0 * alpha * delta_mw;
+            corrected[bus_idx] = true;
+        }
+        // Fall back to dispatchable loads for any remaining
+        // tracked buses.
+        for (k, &dl_idx) in problem.dispatchable_load_indices.iter().enumerate() {
+            let dl = &network.market_data.dispatchable_loads[dl_idx];
+            let Some(&bus_idx) = bus_map_for_lmp.get(&dl.bus) else {
+                continue;
+            };
+            if corrected[bus_idx] {
+                continue;
+            }
+            let Some(&target_mw) = tracking.dispatchable_load_p_targets_mw.get(&dl_idx) else {
+                continue;
+            };
+            let pair = tracking.dispatchable_load_coefficients_for(dl_idx);
+            if pair.is_zero() {
+                continue;
+            }
+            let p_served_mw = sol.x[m.dl_var(k)] * base;
+            let delta_mw = p_served_mw - target_mw;
+            let alpha = if delta_mw > 0.0 {
+                pair.upward_per_mw2
+            } else if delta_mw < 0.0 {
+                pair.downward_per_mw2
+            } else {
+                0.0
+            };
+            if alpha <= 0.0 {
+                continue;
+            }
+            // Same correction direction as gens: dispatchable
+            // load served increases the LHS of the bus balance
+            // with coefficient +1 (withdrawal), so the KKT
+            // gradient sign is flipped relative to generators.
+            // Adding the DL gradient instead of subtracting it
+            // recovers the dual the bus balance would carry
+            // without the target-tracking term.
+            lmp[bus_idx] += 2.0 * alpha * delta_mw;
+            corrected[bus_idx] = true;
         }
     }
     let lmp_energy: Vec<f64> = if pricing_available {
@@ -2472,13 +2540,9 @@ fn solve_ac_opf_with_context_once(
         solver_name: Some(nlp.name().to_string()),
         solver_version: Some(nlp.version().to_string()),
         ac_opf_timings: Some(surge_solution::AcOpfTimings {
-            network_prep_secs,
-            solve_setup_secs,
-            nlp_build_secs: cum_nlp_build_secs,
-            nlp_solve_secs: cum_nlp_solve_secs,
             extract_secs: t_extract.elapsed().as_secs_f64(),
             total_secs: solve_time,
-            nlp_attempts,
+            ..timings
         }),
         nlp_trace: sol.trace.clone(),
     };
@@ -2486,7 +2550,7 @@ fn solve_ac_opf_with_context_once(
     Ok(solution)
 }
 
-fn canonicalize_nearly_equal_generator_bounds(network: &mut Network, tolerance: f64) {
+pub(super) fn canonicalize_nearly_equal_generator_bounds(network: &mut Network, tolerance: f64) {
     for generator in &mut network.generators {
         let p_gap = generator.pmin - generator.pmax;
         if p_gap > 0.0 && p_gap <= tolerance {
@@ -2831,7 +2895,6 @@ mod tests {
         assert_eq!(opts.discrete_mode, DiscreteMode::Continuous);
     }
 
-    #[ignore = "slow: Ipopt NLP — run with cargo test --test opf_slow"]
     #[test]
     fn test_acopf_jacobian_fd_check() {
         // Verify analytical Jacobian matches central-difference finite-difference Jacobian.
@@ -2897,7 +2960,6 @@ mod tests {
         );
     }
 
-    #[ignore = "slow: Ipopt NLP — run with cargo test --test opf_slow"]
     #[test]
     fn test_acopf_jacobian_fd_check_congested() {
         // S-04 (congested case): Verify Jacobian accuracy with a binding thermal constraint.
@@ -2976,7 +3038,6 @@ mod tests {
         );
     }
 
-    #[ignore = "slow: Ipopt NLP — run with cargo test --test opf_slow"]
     #[test]
     fn test_acopf_tap_optimization_fd_check() {
         // Verify Jacobian correctness when tap ratio variables are active.
@@ -3324,7 +3385,6 @@ mod tests {
         );
     }
 
-    #[ignore = "slow: Ipopt NLP — run with cargo test --test opf_slow"]
     #[test]
     fn test_acopf_phase_shifter_fd_check() {
         // Verify Jacobian correctness when phase shift variables are active.
@@ -3486,7 +3546,6 @@ mod tests {
         );
     }
 
-    #[ignore = "slow: Ipopt NLP — run with cargo test --test opf_slow"]
     #[test]
     fn test_acopf_tap_solves_and_reduces_cost() {
         // Solve AC-OPF with and without tap optimization on case9.
@@ -3552,7 +3611,6 @@ mod tests {
         );
     }
 
-    #[ignore = "slow: Ipopt NLP — run with cargo test --test opf_slow"]
     #[test]
     fn test_acopf_hessian_fd_check() {
         // Verify analytical Hessian matches finite-difference of the Jacobian
@@ -3795,12 +3853,52 @@ mod tests {
         net
     }
 
+    #[test]
+    fn discrete_polish_starts_from_solved_dispatch() {
+        use crate::backends::{NlpSolver, ipopt};
+        use crate::nlp::{NlpOptions, NlpProblem, NlpSolution};
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct Observe(Mutex<Vec<bool>>);
+        impl NlpSolver for Observe {
+            fn name(&self) -> &'static str {
+                "Ipopt"
+            }
+            fn solve(
+                &self,
+                problem: &dyn NlpProblem,
+                opts: &NlpOptions,
+            ) -> Result<NlpSolution, String> {
+                self.0.lock().unwrap().push(opts.warm_start);
+                ipopt::solve_ipopt(problem, opts)
+            }
+        }
+        let mut net = case9_with_opf_controls(false, false, true);
+        net.controls.switched_shunts_opf[0].b_step_pu = 0.05;
+        let opts = AcOpfOptions {
+            optimize_switched_shunts: true,
+            discrete_mode: DiscreteMode::RoundAndCheck,
+            discrete_polish: true,
+            ..Default::default()
+        };
+        let solver = Arc::new(Observe::default());
+        let runtime = AcOpfRuntime {
+            nlp_solver: Some(solver.clone()),
+            ..Default::default()
+        };
+        let sol = solve_ac_opf_with_runtime(&net, &opts, &runtime).unwrap();
+        assert_eq!(*solver.0.lock().unwrap(), [false, true]);
+        assert_eq!(sol.ac_opf_timings.unwrap().nlp_attempts, 2);
+        assert_eq!(sol.devices.switched_shunt_dispatch.len(), 1);
+        assert!(runtime.warm_start.is_none());
+    }
+
     /// Hessian FD — tap optimization in isolation.
     ///
     /// Exercises the (tau, tau), (tau, Vm_f/t) and (tau, Va_f/t) entries
     /// added to the Hessian when `optimize_taps = true`. Any sign or
     /// indexing bug in nlp_impl.rs tap Hessian block will show here.
-    #[ignore = "slow: Ipopt NLP — run with cargo test --test opf_slow"]
     #[test]
     fn test_acopf_hessian_fd_check_tap_only() {
         let net = case9_with_opf_controls(true, false, false);
@@ -3815,7 +3913,6 @@ mod tests {
     }
 
     /// Hessian FD — phase shifter optimization in isolation.
-    #[ignore = "slow: Ipopt NLP — run with cargo test --test opf_slow"]
     #[test]
     fn test_acopf_hessian_fd_check_phase_only() {
         let net = case9_with_opf_controls(false, true, false);
@@ -3829,8 +3926,44 @@ mod tests {
         check_hessian_fd("phase_only", &net, &opts);
     }
 
+    #[test]
+    fn switched_shunts_accumulate_voltage_derivatives() {
+        let mut net = case9_with_opf_controls(false, false, true);
+        let mut extra = net.controls.switched_shunts_opf[0].clone();
+        extra.id = "second".into();
+        extra.b_init_pu = 0.12;
+        net.controls.switched_shunts_opf.push(extra);
+        let opts = AcOpfOptions {
+            optimize_switched_shunts: true,
+            enforce_thermal_limits: false,
+            ..Default::default()
+        };
+        let problem =
+            AcOpfProblem::new(&net, &opts, &AcOpfRunContext::default(), None, None).unwrap();
+        let m = &problem.mapping;
+        let bus = m.switched_shunt_bus_idx[0];
+        let row = m.n_bus + bus;
+        let v = m.vm_var(bus);
+        let mut x = problem.initial_point();
+        x[v] = 1.04;
+        x[m.sw_var(0)] = 0.09;
+        x[m.sw_var(1)] = 0.13;
+        let mut values = vec![0.; problem.jac_rows.len()];
+        problem.eval_jacobian(&x, &mut values);
+        let jac = values[problem.jac_idx_by_pair[&(row as i32, v as i32)]];
+        let mut g = vec![0.; problem.n_constraints()];
+        let mut at = |voltage| {
+            x[v] = voltage;
+            problem.eval_constraints(&x, &mut g);
+            g[row]
+        };
+        let h = 1e-5;
+        let fd = (at(1.04 + h) - at(1.04 - h)) / (2. * h);
+        assert!((jac - fd).abs() < 1e-7, "dQ/dV analytic={jac} numeric={fd}");
+        check_hessian_fd("two shunts", &net, &opts);
+    }
+
     /// Hessian FD — switched shunt optimization in isolation.
-    #[ignore = "slow: Ipopt NLP — run with cargo test --test opf_slow"]
     #[test]
     fn test_acopf_hessian_fd_check_shunt_only() {
         let net = case9_with_opf_controls(false, false, true);
@@ -3849,7 +3982,6 @@ mod tests {
     /// Pure sanity check on top of the three isolation tests: if this
     /// fails but the individual ones pass, a cross-class Hessian entry is
     /// wrong (e.g. an accidental (tau, theta_s) cell).
-    #[ignore = "slow: Ipopt NLP — run with cargo test --test opf_slow"]
     #[test]
     fn test_acopf_hessian_fd_check_tap_phase_shunt() {
         let net = case9_with_opf_controls(true, true, true);
@@ -3929,7 +4061,6 @@ mod tests {
     }
 
     /// Test 1: Tight flowgate on branch 1→2 forces redispatch; shadow price > 0.
-    #[ignore = "slow: Ipopt NLP"]
     #[test]
     fn test_ac_opf_flowgate_binding() {
         use surge_network::network::Flowgate;
@@ -3985,7 +4116,6 @@ mod tests {
     }
 
     /// Test 2: Slack flowgate with very high limit; shadow price ≈ 0.
-    #[ignore = "slow: Ipopt NLP"]
     #[test]
     fn test_ac_opf_flowgate_slack() {
         use surge_network::network::Flowgate;
@@ -4030,7 +4160,6 @@ mod tests {
     }
 
     /// Test 3: Interface constraint on branch 1→2 with tight forward limit.
-    #[ignore = "slow: Ipopt NLP"]
     #[test]
     fn test_ac_opf_interface_binding() {
         use surge_network::network::Interface;
@@ -4069,7 +4198,6 @@ mod tests {
     }
 
     /// Test 4: Finite-difference Hessian check with flowgate constraints active.
-    #[ignore = "slow: Ipopt NLP"]
     #[test]
     fn test_ac_opf_flowgate_hessian_fd() {
         use surge_network::network::Flowgate;
@@ -4230,7 +4358,6 @@ mod tests {
     }
 
     /// Test 6: Reverse-direction flowgate binding (flow in negative direction).
-    #[ignore = "slow: Ipopt NLP"]
     #[test]
     fn test_ac_opf_flowgate_reverse_binding() {
         use surge_network::market::CostCurve;

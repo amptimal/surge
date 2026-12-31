@@ -718,17 +718,20 @@ function writeForm() {
   const p = scen.policy || {};
   $('sel-solve-mode').value = p.solve_mode || 'scuc';
   $('sel-commitment').value = p.commitment_mode || 'optimize';
-  $('sel-lp-solver').value = p.lp_solver || 'highs';
+  $('sel-lp-solver').value = p.lp_solver || 'xepa';
   if ($('sel-nlp-solver')) $('sel-nlp-solver').value = p.nlp_solver || 'ipopt';
-  $('inp-mip-gap').value = p.mip_gap ?? 0.001;
-  $('sel-run-pricing').value = (p.run_pricing === false) ? 'false' : 'true';
+  $('inp-mip-gap').value = p.mip_gap ?? 0.01;
+  // Default off because AC SCED already surfaces full per-bus LMPs on
+  // the two-stage workflow; only flips on when the scaffold (or the
+  // user) sets it explicitly true.
+  $('sel-run-pricing').value = (p.run_pricing === true) ? 'true' : 'false';
   $('inp-voll-penalty').value = p.voll_per_mwh ?? 9000;
   $('inp-thermal').value = p.thermal_overload_per_mwh ?? 5000;
   $('inp-reserve-short').value = p.reserve_shortfall_per_mwh ?? 1000;
   $('inp-time-limit').value = p.time_limit_secs ?? '';
   // Losses
   if ($('sel-loss-mode')) {
-    $('sel-loss-mode').value = p.loss_mode || 'disabled';
+    $('sel-loss-mode').value = p.loss_mode || 'load_pattern';
     $('inp-loss-rate').value = p.loss_rate ?? 0.02;
     $('inp-loss-iters').value = p.loss_max_iterations ?? 0;
     updateLossVisibility();
@@ -737,8 +740,8 @@ function writeForm() {
   if ($('sel-security-enabled')) {
     $('sel-security-enabled').value = p.security_enabled ? 'true' : 'false';
     $('inp-security-max-iter').value = p.security_max_iterations ?? 10;
-    $('inp-security-max-cuts').value = p.security_max_cuts_per_iteration ?? 2500;
-    $('inp-security-preseed').value = p.security_preseed_count_per_period ?? 250;
+    $('inp-security-max-cuts').value = p.security_max_cuts_per_iteration ?? 250000;
+    $('inp-security-preseed').value = p.security_preseed_count_per_period ?? 0;
     updateSecurityVisibility();
   }
   // AC SCED tuning (goc3 native pipeline)
@@ -808,7 +811,7 @@ function readForm() {
   p.commitment_mode = $('sel-commitment').value;
   p.lp_solver = $('sel-lp-solver').value;
   if ($('sel-nlp-solver')) p.nlp_solver = $('sel-nlp-solver').value;
-  p.mip_gap = parseFloat($('inp-mip-gap').value) || 0.001;
+  p.mip_gap = parseFloat($('inp-mip-gap').value) || 0.01;
   p.run_pricing = $('sel-run-pricing').value === 'true';
   p.voll_per_mwh = parseFloat($('inp-voll-penalty').value) || 9000;
   p.thermal_overload_per_mwh = parseFloat($('inp-thermal').value) || 5000;
@@ -824,8 +827,9 @@ function readForm() {
   if ($('sel-security-enabled')) {
     p.security_enabled = $('sel-security-enabled').value === 'true';
     p.security_max_iterations = parseInt($('inp-security-max-iter').value, 10) || 10;
-    p.security_max_cuts_per_iteration = parseInt($('inp-security-max-cuts').value, 10) || 2500;
-    p.security_preseed_count_per_period = parseInt($('inp-security-preseed').value, 10) || 250;
+    p.security_max_cuts_per_iteration = parseInt($('inp-security-max-cuts').value, 10) || 250000;
+    const preseedRaw = parseInt($('inp-security-preseed').value, 10);
+    p.security_preseed_count_per_period = Number.isFinite(preseedRaw) ? preseedRaw : 0;
   }
   if ($('inp-reactive-pin')) {
     const pin = parseFloat($('inp-reactive-pin').value);
@@ -1885,9 +1889,9 @@ function renderReserves(r) {
       { name: 'Provided', color, data: a.provided_mw, unit: 'MW', strokeWidth: 2.4 },
     ];
     renderLineChart(el, seriesSpec, { tooltipPrecision: 2 });
-    observeResize(el, () => {
-      if (state.lastResult) renderReserves(state.lastResult);
-    });
+  });
+  observeResize(grid, () => {
+    if (state.lastResult) renderReserves(state.lastResult);
   });
 }
 
@@ -1942,9 +1946,9 @@ function renderAsPricing(r) {
       { name: 'Clearing $/MWh', color, data: a.clearing_price || [], unit: '$/MWh', strokeWidth: 2.4 },
     ];
     renderLineChart(el, series, { tooltipPrecision: 2 });
-    observeResize(el, () => {
-      if (state.lastResult) renderAsPricing(state.lastResult);
-    });
+  });
+  observeResize(grid, () => {
+    if (state.lastResult) renderAsPricing(state.lastResult);
   });
 }
 

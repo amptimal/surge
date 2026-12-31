@@ -1676,10 +1676,10 @@ impl Network {
                     });
                 }
             }
-        } else if let Some(market) = &mut target.market {
-            if let Some(eo) = &mut market.energy_offer {
-                eo.submitted.startup_tiers.clear();
-            }
+        } else if let Some(market) = &mut target.market
+            && let Some(eo) = &mut market.energy_offer
+        {
+            eo.submitted.startup_tiers.clear();
         }
 
         Ok(())

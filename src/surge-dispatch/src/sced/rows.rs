@@ -310,14 +310,14 @@ pub(super) fn build_rows(
             });
             for ap in &input.reserve_layout.products {
                 let impact = period_spec.storage_reserve_soc_impact(gi, ap.product.id.as_str());
-                if impact > 0.0 {
-                    if let Some(col) = ap.gen_reserve_col(j) {
-                        triplets.push(Triplet {
-                            row,
-                            col,
-                            val: -impact * period_hours * input.base,
-                        });
-                    }
+                if impact > 0.0
+                    && let Some(col) = ap.gen_reserve_col(j)
+                {
+                    triplets.push(Triplet {
+                        row,
+                        col,
+                        val: -impact * period_hours * input.base,
+                    });
                 }
             }
             row_lower.push(storage.soc_min_mwh);
@@ -338,14 +338,14 @@ pub(super) fn build_rows(
             });
             for ap in &input.reserve_layout.products {
                 let impact = period_spec.storage_reserve_soc_impact(gi, ap.product.id.as_str());
-                if impact < 0.0 {
-                    if let Some(col) = ap.gen_reserve_col(j) {
-                        triplets.push(Triplet {
-                            row,
-                            col,
-                            val: -impact * period_hours * input.base,
-                        });
-                    }
+                if impact < 0.0
+                    && let Some(col) = ap.gen_reserve_col(j)
+                {
+                    triplets.push(Triplet {
+                        row,
+                        col,
+                        val: -impact * period_hours * input.base,
+                    });
                 }
             }
             row_lower.push(f64::NEG_INFINITY);
@@ -478,14 +478,14 @@ fn build_benders_cut_rows(
         for (resource_id, &lambda_dollars_per_mw_per_hr) in
             &cut.coefficients_dollars_per_mw_per_hour
         {
-            if let Some(&j) = local_id_to_j.get(resource_id.as_str()) {
-                if lambda_dollars_per_mw_per_hr.abs() > 1e-12 {
-                    triplets.push(Triplet {
-                        row,
-                        col: input.pg_offset + j,
-                        val: -lambda_dollars_per_mw_per_hr * input.base,
-                    });
-                }
+            if let Some(&j) = local_id_to_j.get(resource_id.as_str())
+                && lambda_dollars_per_mw_per_hr.abs() > 1e-12
+            {
+                triplets.push(Triplet {
+                    row,
+                    col: input.pg_offset + j,
+                    val: -lambda_dollars_per_mw_per_hr * input.base,
+                });
             }
             // Cut coefficients keyed to resource ids that are not in-service
             // (or not in this network) are silently dropped — they cannot

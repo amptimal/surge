@@ -130,18 +130,49 @@ pub(crate) fn compute_hvdc_loss_injection(
 // Branch thermal flow rows
 // ---------------------------------------------------------------------------
 
-/// Build branch thermal flow constraint rows.
-///
-/// `n_rows = constrained_branches.len()`.  Local row `i` corresponds to
-/// `constrained_branches[i]`.
-///
-/// When `switching_pf_l_cols` is `Some`, the caller is running the
-/// switchable-branch formulation. In that mode the thermal envelope is
-/// enforced by the Big-M flow definition rows (`pf_l ≤ fmax · u^on`)
-/// built separately in `scuc::rows::build_branch_flow_definition_rows`,
-/// so this function emits trivially-unbounded rows that preserve the
-/// row count and downstream offset arithmetic without adding any
-/// constraint work.
+/// Single-connection generator buses have a known active transfer even
+/// in the system-only model. Count open ties too so closing a switch
+/// cannot invalidate the identity. Either terminal can be the leaf.
+pub(crate) fn radial_generator_terminals(
+    network: &Network,
+    bus_map: &HashMap<u32, usize>,
+) -> HashMap<usize, (usize, f64)> {
+    let mut degree = vec![0usize; network.n_buses()];
+    let mut producer = vec![false; network.n_buses()];
+    for g in &network.generators {
+        if g.in_service
+            && !g.is_storage()
+            && let Some(&i) = bus_map.get(&g.bus)
+        {
+            producer[i] = true;
+        }
+    }
+    for branch in &network.branches {
+        for bus in [branch.from_bus, branch.to_bus] {
+            if let Some(&i) = bus_map.get(&bus) {
+                degree[i] += 1;
+            }
+        }
+    }
+    network
+        .branches
+        .iter()
+        .enumerate()
+        .filter(|(_, br)| br.in_service)
+        .filter_map(|(l, br)| {
+            [(br.from_bus, 1.), (br.to_bus, -1.)]
+                .into_iter()
+                .find_map(|(bus, sign)| {
+                    let &i = bus_map.get(&bus)?;
+                    (producer[i] && degree[i] == 1).then_some((l, (i, sign)))
+                })
+        })
+        .collect()
+}
+
+/// Keep a row per constrained branch. With switching the separate
+/// flow-definition rows control the angle variables. When nodal balance
+/// is omitted, price radial generation directly on its own thermal row.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_thermal_rows(
     network: &Network,
@@ -153,6 +184,7 @@ pub(crate) fn build_thermal_rows(
     slack_layout: Option<SoftLimitSlackLayout<'_>>,
     base: f64,
     switching_pf_l_cols: Option<&[usize]>,
+    injections: Option<&FlowgatePtdfFormCtx<'_>>,
 ) -> LpBlock {
     let n = constrained_branches.len();
     let mut block = LpBlock {
@@ -161,40 +193,41 @@ pub(crate) fn build_thermal_rows(
         row_upper: vec![0.0; n],
     };
 
-    if switching_pf_l_cols.is_some() {
-        // Switchable branch mode: the Big-M flow definition row family
-        // handles the thermal envelope against `u^on`. Emit trivial
-        // `[-∞, +∞]` rows so downstream row offset arithmetic is
-        // unchanged. The slack columns remain unbound and unused.
-        for ci in 0..n {
-            block.row_lower[ci] = -1e30;
-            block.row_upper[ci] = 1e30;
-        }
-        return block;
-    }
-
+    let radial = injections
+        .map(|_| radial_generator_terminals(network, bus_map))
+        .unwrap_or_default();
     for (ci, &l) in constrained_branches.iter().enumerate() {
         let br = &network.branches[l];
-        if br.x.abs() < 1e-20 {
-            block.row_lower[ci] = -1e30;
-            block.row_upper[ci] = 1e30;
-            continue;
-        }
-        let b_val = br.b_dc();
-        let from = bus_map[&br.from_bus];
-        let to = bus_map[&br.to_bus];
         let row = row_base + ci;
-
-        block.triplets.push(Triplet {
-            row,
-            col: col_base + theta_off + from,
-            val: b_val,
-        });
-        block.triplets.push(Triplet {
-            row,
-            col: col_base + theta_off + to,
-            val: -b_val,
-        });
+        let shift = if let (Some(ctx), Some(&(bus, sign))) = (injections, radial.get(&l)) {
+            // Terminal P equals net bus injection. Include local withdrawals
+            // and exchanges, but no fictitious phase-shifter injection.
+            for &(col, scale) in &ctx.bus_to_cols[bus] {
+                block.triplets.push(Triplet {
+                    row,
+                    col,
+                    val: sign * scale,
+                });
+            }
+            sign * (ctx.bus_pd_pu[bus]
+                + network.buses[bus].shunt_conductance_mw / base
+                + ctx.hvdc_loss_a_bus[bus])
+        } else {
+            if switching_pf_l_cols.is_some() || br.x.abs() < 1e-20 {
+                block.row_lower[ci] = -1e30;
+                block.row_upper[ci] = 1e30;
+                continue;
+            }
+            let b_val = br.b_dc();
+            for (bus, sign) in [(br.from_bus, 1.), (br.to_bus, -1.)] {
+                block.triplets.push(Triplet {
+                    row,
+                    col: col_base + theta_off + bus_map[&bus],
+                    val: sign * b_val,
+                });
+            }
+            -b_val * br.phase_shift_rad
+        };
         if let Some(slack) = slack_layout {
             if let Some(col) = slack.lower_col(col_base, ci) {
                 block.triplets.push(Triplet { row, col, val: 1.0 });
@@ -209,13 +242,8 @@ pub(crate) fn build_thermal_rows(
         }
 
         let fmax = br.rating_a_mva / base;
-        let pfinj = if br.phase_shift_rad.abs() < 1e-12 {
-            0.0
-        } else {
-            b_val * br.phase_shift_rad
-        };
-        block.row_lower[ci] = -fmax - pfinj;
-        block.row_upper[ci] = fmax - pfinj;
+        block.row_lower[ci] = -fmax + shift;
+        block.row_upper[ci] = fmax + shift;
     }
 
     block
@@ -430,12 +458,12 @@ pub(crate) fn build_flowgate_rows(
         // rows are emitted at full bus density, so a single-period cut
         // unfiltered would inflate the COO matrix by T× (e.g. T=18 on
         // 617-bus D1) of fully-populated rows.
-        if let Some(active) = fg.limit_mw_active_period {
-            if hour != active as usize {
-                block.row_lower[ri] = -sentinel_pu;
-                block.row_upper[ri] = sentinel_pu;
-                continue;
-            }
+        if let Some(active) = fg.limit_mw_active_period
+            && hour != active as usize
+        {
+            block.row_lower[ri] = -sentinel_pu;
+            block.row_upper[ri] = sentinel_pu;
+            continue;
         }
 
         // PTDF-form path: when the flowgate carries a non-empty
@@ -445,11 +473,11 @@ pub(crate) fn build_flowgate_rows(
         // `Σ_i ptdf_eff_i × p_net_inj_i ≤ limit`. The theta-form
         // fallback below is only correct when per-bus KCL ties theta
         // to pg, which is exactly the case `ptdf_per_bus` is empty for.
-        if !fg.ptdf_per_bus.is_empty() {
-            if let Some(ctx) = ptdf_ctx {
-                apply_ptdf_form_flowgate_row(ctx, fg, ri, row, slack_layout, &mut block, hour);
-                continue;
-            }
+        if !fg.ptdf_per_bus.is_empty()
+            && let Some(ctx) = ptdf_ctx
+        {
+            apply_ptdf_form_flowgate_row(ctx, fg, ri, row, slack_layout, &mut block, hour);
+            continue;
         }
 
         let resolved = &resolved_flowgates[fgi];
@@ -1013,59 +1041,46 @@ pub(crate) fn build_power_balance_rows(
     block
 }
 
-/// Build a single system-wide power-balance row (`Σ injections = Σ load`)
-/// used by the SCUC disable-bus-power-balance mode. The emitted row
-/// contains the same triplets as [`build_power_balance_rows`] would —
-/// generator `pg`, storage charge/discharge, HVDC bands, dispatchable
-/// loads, virtual bids, and caller-supplied extra terms — but every
-/// triplet is anchored on `row_base` instead of `row_base + bus_idx`,
-/// which collapses KCL to a single equation. Branch `b·Δθ` and
-/// switchable `pf_l` injections are deliberately omitted: summed
-/// across all buses the branch contributions telescope to zero, so
-/// including them would be wasted triplets. The `pb_*` slack extra
-/// terms are not emitted by the caller because the skip path drops
-/// those columns entirely.
-///
-/// Row bound RHS is `- Σ_b (Pd_b + Gs_b + pbusinj_b + hvdc_loss_a_b)`
-/// — the sum of the per-bus RHS values.
-#[allow(clippy::too_many_arguments)]
-/// System-row penalty-factor application: per-bus marginal-loss factors
-/// scale every negative-coefficient (injection) term in the system
-/// balance row by `(1 - LF[bus])`. Mirrors the per-bus
-/// `apply_bus_loss_factors` convention: only injections are scaled,
-/// withdrawals stay at face value, and `(1 - LF)` is clamped to
-/// `[0.5, 1.10]` to keep coefficients well-conditioned.
-pub(crate) struct SystemRowLossModel<'a> {
-    /// Per-bus marginal-loss factor `dloss/dp` in distributed-load slack
-    /// gauge. Length must equal `network.n_buses()`. Caller is
-    /// responsible for any damping or magnitude capping; this builder
-    /// only applies the `[0.5, 1.10]` coefficient clamp.
-    pub lf_per_bus: &'a [f64],
+/// Served power from the previous security pass in the same order as
+/// the system row. The generation vector includes offline trajectories.
+#[derive(Debug, Clone)]
+pub(crate) struct LossReference {
+    pub pg_mw: Vec<f64>,
+    pub served_pu: Vec<f64>,
 }
 
-/// Minimum `|LF|` magnitude that gets baked into a system-row coefficient.
-/// Mirrors `losses::DLOSS_MIN`. Below this we treat LF as zero to avoid
-/// micro-perturbations to the warm basis without meaningfully changing
-/// the optimum.
-const SYS_ROW_LF_MIN: f64 = 1e-4;
+pub(crate) struct SystemRowLossModel<'a> {
+    pub lf_per_bus: &'a [f64],
+    pub reference: &'a LossReference,
+}
 
-/// Clamp the effective `(1 - LF)` coefficient to this range when applying
-/// penalty factors on the system row. Mirrors `losses::apply_bus_loss_factors`.
-const SYS_ROW_LF_FACTOR_CLAMP: (f64, f64) = (0.5, 1.10);
-
-/// Compute the effective `(1 - LF[bus_idx])` factor for a system-row
-/// injection coefficient, with the same magnitude cutoff and clamp the
-/// per-bus path uses.
-#[inline]
-fn sys_row_inj_factor(lf_per_bus: &[f64], bus_idx: usize) -> f64 {
-    let lf = lf_per_bus.get(bus_idx).copied().unwrap_or(0.0);
-    if lf.abs() < SYS_ROW_LF_MIN {
-        1.0
+fn loss_rate(marginal: f64) -> f64 {
+    if marginal.is_finite() && marginal > 1e-4 {
+        marginal.min(0.5)
     } else {
-        (1.0 - lf).clamp(SYS_ROW_LF_FACTOR_CLAMP.0, SYS_ROW_LF_FACTOR_CLAMP.1)
+        0.
     }
 }
 
+// A quadratic loss tangent can predict negative losses far from its
+// origin. Allocate the reference losses over nonnegative quantities
+// using the positive parts of the capped directional sensitivities.
+// L(p,d) = intercept + scale * (sum a_g p_g + sum b_d d).
+// Scale down if the reference charges exceed L0, otherwise keep the
+// remainder fixed. Both terms stay nonnegative under redispatch and
+// L(p0,d0) = L0 even after damping, clipping and a change of slack.
+fn calibrate_losses(target: f64, reference_charge: f64) -> (f64, f64) {
+    let target = target.max(0.);
+    if !reference_charge.is_finite() || reference_charge <= 0. {
+        return (0., target);
+    }
+    let scale = (target / reference_charge).min(1.);
+    (scale, (target - scale * reference_charge).max(0.))
+}
+
+/// Sum bus balance into a single row. Internal branch flows cancel.
+/// The loss intercept goes on the RHS and variable losses on the
+/// generation and served demand columns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_system_power_balance_row(
     network: &Network,
@@ -1095,15 +1110,11 @@ pub(crate) fn build_system_power_balance_row(
     // `expected_loss_pu` is the per-period system-wide expected loss
     // in per-unit power. It is subtracted from the row RHS so the
     // balance reads `Σ pg = Σ load + Σ expected_loss` in aggregate.
-    // Zero keeps the row lossless (equivalent to the `mult=0`
-    // copperplate LP).
+    // Static estimates include only fixed load here. Dispatchable
+    // withdrawals pay the same rate on the quantity actually served.
     expected_loss_pu: f64,
-    // Optional per-bus marginal-loss factors. When `Some`, every
-    // negative-coefficient (injection-side) triplet is scaled by
-    // `(1 - LF[bus_idx])`, with the same `[0.5, 1.10]` clamp the
-    // per-bus path uses. Withdrawals (DL, storage charge, HVDC from-bus,
-    // DEC vbid) stay at face value, mirroring `apply_bus_loss_factors`.
-    // None preserves prior static-row behavior exactly.
+    dispatchable_loss_rate: f64,
+    // Optional calibrated system loss allocation.
     lf_model: Option<&SystemRowLossModel<'_>>,
 ) -> LpBlock {
     let n_bus = network.n_buses();
@@ -1124,19 +1135,50 @@ pub(crate) fn build_system_power_balance_row(
         row_upper: vec![0.0; 1],
     };
 
-    // Non-storage generators: `-pg_k` on the system row (injection).
-    // With `lf_model` set, scale by `(1 - LF[bus_g])` to credit
-    // location-aware effective delivery — same convention as
-    // `apply_bus_loss_factors` on the per-bus path.
-    for (j, &bus_idx) in gen_bus_idx.iter().enumerate() {
-        if network.generators[gen_indices[j]].is_storage() {
+    let model = lf_model.filter(|m| {
+        m.reference.pg_mw.len() == gen_indices.len()
+            && m.reference.served_pu.len() == dl_list.len()
+            && m.lf_per_bus.len() == n_bus
+    });
+    let gen_rate = |m: &SystemRowLossModel<'_>, j: usize| {
+        let g = &network.generators[gen_indices[j]];
+        if g.is_storage() || g.pmin < 0. {
+            0.
+        } else {
+            loss_rate(m.lf_per_bus[gen_bus_idx[j]])
+        }
+    };
+    let demand_rate = |m: &SystemRowLossModel<'_>, k: usize| {
+        let dl = dl_list[k];
+        if dl.p_min_pu < 0. {
+            return 0.;
+        }
+        bus_map
+            .get(&dl.bus)
+            .map_or(0., |&i| loss_rate(-m.lf_per_bus[i]))
+    };
+    let (scale, expected_loss_pu) = model.map_or((0., expected_loss_pu), |m| {
+        let supply = m
+            .reference
+            .pg_mw
+            .iter()
+            .enumerate()
+            .map(|(j, p)| gen_rate(m, j) * p.max(0.) / base)
+            .sum::<f64>();
+        let demand = m
+            .reference
+            .served_pu
+            .iter()
+            .enumerate()
+            .map(|(k, d)| demand_rate(m, k) * d.max(0.))
+            .sum::<f64>();
+        calibrate_losses(expected_loss_pu, supply + demand)
+    });
+    for (j, &gi) in gen_indices.iter().enumerate() {
+        if network.generators[gi].is_storage() {
             continue;
         }
-        let raw = -1.0_f64;
-        let val = match lf_model {
-            Some(m) => raw * sys_row_inj_factor(m.lf_per_bus, bus_idx),
-            None => raw,
-        };
+        let val = -1. + model.map_or(0., |m| scale * gen_rate(m, j));
         block.triplets.push(Triplet {
             row,
             col: col_base + pg_off + j,
@@ -1146,17 +1188,10 @@ pub(crate) fn build_system_power_balance_row(
 
     if n_storage > 0 {
         let sto_scale = if storage_in_pu { 1.0 } else { 1.0 / base };
-        // For each storage unit, look up its bus via the local-gen index
-        // (`j`) — `setup.gen_bus_idx[j]` is the bus index in `bus_map`,
-        // matching how the per-bus path resolves storage bus locations.
-        for &(s, j, _gi) in &setup.storage_gen_local {
-            let bus_idx = setup.gen_bus_idx[j];
-            // Discharge: injection (negative coef) — apply (1-LF).
-            let raw_dis = -sto_scale;
-            let val_dis = match lf_model {
-                Some(m) => raw_dis * sys_row_inj_factor(m.lf_per_bus, bus_idx),
-                None => raw_dis,
-            };
+        // Signed and auxiliary exchanges remain at face value. Their
+        // reference losses are included in the period loss estimate.
+        for (s, _, _) in setup.storage_gen_local.iter().copied() {
+            let val_dis = -sto_scale;
             block.triplets.push(Triplet {
                 row,
                 col: col_base + sto_dis_off + s,
@@ -1184,14 +1219,10 @@ pub(crate) fn build_system_power_balance_row(
                         // From-bus: withdrawal (+1), face value.
                         block.triplets.push(Triplet { row, col, val: 1.0 });
                     }
-                    if let Some(to_bus_idx) = hvdc_to_idx[k] {
-                        // To-bus: injection of (1-loss_b_frac), apply LF.
+                    if hvdc_to_idx[k].is_some() {
+                        // To-bus: injection of (1-loss_b_frac), at face value.
                         let raw = -(1.0 - band.loss_b_frac);
-                        let val = match lf_model {
-                            Some(m) => raw * sys_row_inj_factor(m.lf_per_bus, to_bus_idx),
-                            None => raw,
-                        };
-                        block.triplets.push(Triplet { row, col, val });
+                        block.triplets.push(Triplet { row, col, val: raw });
                     }
                 }
             } else {
@@ -1199,50 +1230,39 @@ pub(crate) fn build_system_power_balance_row(
                 if hvdc_from_idx[k].is_some() {
                     block.triplets.push(Triplet { row, col, val: 1.0 });
                 }
-                if let Some(to_bus_idx) = hvdc_to_idx[k] {
+                if hvdc_to_idx[k].is_some() {
                     let raw = -(1.0 - hvdc.loss_b_frac);
-                    let val = match lf_model {
-                        Some(m) => raw * sys_row_inj_factor(m.lf_per_bus, to_bus_idx),
-                        None => raw,
-                    };
-                    block.triplets.push(Triplet { row, col, val });
+                    block.triplets.push(Triplet { row, col, val: raw });
                 }
             }
         }
     }
 
-    // DL served MW is a withdrawal, so +1 on the system row (face value).
+    // The static loss estimate covers fixed load in the RHS. Price the
+    // same fraction of actual elastic withdrawals here, without forcing
+    // the commitment to cover rejected bids. A realized loss override
+    // already covers both kinds of load and sets this rate to zero.
     for (k, dl) in dl_list.iter().enumerate() {
         if bus_map.contains_key(&dl.bus) {
             block.triplets.push(Triplet {
                 row,
                 col: col_base + dl_off + k,
-                val: 1.0,
+                val: 1.0 + dispatchable_loss_rate + model.map_or(0., |m| scale * demand_rate(m, k)),
             });
         }
     }
 
     for (k, &bi) in active_vbids.iter().enumerate() {
         let vb = &spec.virtual_bids[bi];
-        if let Some(&vb_bus_idx) = bus_map.get(&vb.bus) {
+        if bus_map.contains_key(&vb.bus) {
             let raw = match vb.direction {
                 surge_network::market::VirtualBidDirection::Inc => -1.0,
                 surge_network::market::VirtualBidDirection::Dec => 1.0,
             };
-            // INC behaves like an injection (-1 raw); apply LF. DEC is a
-            // withdrawal (+1), face value.
-            let val = if raw < 0.0 {
-                match lf_model {
-                    Some(m) => raw * sys_row_inj_factor(m.lf_per_bus, vb_bus_idx),
-                    None => raw,
-                }
-            } else {
-                raw
-            };
             block.triplets.push(Triplet {
                 row,
                 col: col_base + vbid_off + k,
-                val,
+                val: raw,
             });
         }
     }
@@ -1342,21 +1362,6 @@ pub(crate) fn build_dc_network_rows(input: DcNetworkRowsInput<'_>) -> LpBlock {
     let n_flow = n_branch_flow + n_fg_rows + input.iface_rows.len();
     let mut block = LpBlock::empty();
 
-    append_block(
-        &mut block,
-        build_thermal_rows(
-            input.dispatch_network,
-            input.constrained_branches,
-            input.bus_map,
-            input.col_base,
-            input.row_base,
-            input.theta_off,
-            input.branch_slack,
-            input.base,
-            input.switching_pf_l_cols,
-        ),
-    );
-
     // Build the PTDF-form context only when the SCUC LP runs without
     // per-bus KCL — that's the only case where security cuts populate
     // `Flowgate::ptdf_per_bus` and need a non-theta enforcement path.
@@ -1390,6 +1395,22 @@ pub(crate) fn build_dc_network_rows(input: DcNetworkRowsInput<'_>) -> LpBlock {
     } else {
         None
     };
+    append_block(
+        &mut block,
+        build_thermal_rows(
+            input.dispatch_network,
+            input.constrained_branches,
+            input.bus_map,
+            input.col_base,
+            input.row_base,
+            input.theta_off,
+            input.branch_slack,
+            input.base,
+            input.switching_pf_l_cols,
+            ptdf_ctx_owned.as_ref(),
+        ),
+    );
+
     append_block(
         &mut block,
         build_flowgate_rows(
@@ -1534,6 +1555,7 @@ pub(crate) struct DcSystemPolicyRowsInput<'a> {
     pub hvdc_band_offsets: &'a [usize],
     pub row_base: usize,
     pub base: f64,
+    #[allow(dead_code)]
     pub step_h: f64,
 }
 
@@ -1556,13 +1578,14 @@ pub(crate) fn build_system_policy_rows(input: DcSystemPolicyRowsInput<'_>) -> Lp
     if let Some(cap_t) = input.spec.co2_cap_t {
         let row = input.row_base + local_row;
         for hour in 0..n_hours {
+            let dt_h = input.spec.period_hours(hour);
             let pg_base = input.hour_col_bases[hour] + input.pg_off;
             for (gen_idx, &rate) in input.effective_co2_rate.iter().enumerate() {
                 if rate > 0.0 {
                     block.triplets.push(Triplet {
                         row,
                         col: pg_base + gen_idx,
-                        val: rate * input.base * input.step_h,
+                        val: rate * input.base * dt_h,
                     });
                 }
             }
@@ -2308,4 +2331,24 @@ pub(crate) fn build_per_block_reserve_rows(
     }
 
     block
+}
+
+#[cfg(test)]
+mod calibrated_loss_tests {
+    use super::*;
+    #[test]
+    fn reference_is_exact_and_redispatch_cannot_create_supply() {
+        // Both injection and withdrawal contribute in opposite directions.
+        let rates = [loss_rate(0.95), loss_rate(-0.04), loss_rate(-(-0.08))];
+        for target in [0., 2.5, 310., 710.] {
+            let charge = |g: f64, d: f64| rates[0] * g + rates[1] * 100. + rates[2] * d;
+            let (scale, fixed) = calibrate_losses(target, charge(500., 580.));
+            assert!((fixed + scale * charge(500., 580.) - target).abs() < 1e-10);
+            assert!((0.0..=1.0).contains(&scale));
+            for (g, d) in [(0., 0.), (1500., 0.), (0., 1500.)] {
+                assert!(fixed + scale * charge(g, d) >= 0.);
+            }
+        }
+        assert_eq!(calibrate_losses(7., 0.), (0., 7.));
+    }
 }

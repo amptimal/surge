@@ -37,9 +37,9 @@ given build.
 - Upstream project: <https://github.com/ERGO-Code/HiGHS>
 - Upstream license: MIT
 
-HiGHS is an optional runtime dependency discovered via `libloading`. It is not
-vendored or compiled from source. Install it as a system package
-(`brew install highs` on macOS, `apt install libhighs-dev` on Debian/Ubuntu).
+HiGHS is an optional runtime dependency discovered via `libloading`. For
+benchmark and release parity, use a local source build and point `HIGHS_LIB_DIR`
+at the directory containing `libhighs`.
 
 ### SuiteSparse / KLU
 

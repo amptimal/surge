@@ -1502,6 +1502,7 @@ pub(super) fn extract_solution(input: ScedExtractionInput<'_>) -> RawDispatchSol
             commitment: commitment_kind,
             periods: periods.len(),
             security_enabled: false,
+            ac_active_reserves_cleared: false,
             stage: None,
         },
         resources: Vec::new(),

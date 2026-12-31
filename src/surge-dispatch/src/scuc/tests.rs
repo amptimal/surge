@@ -158,6 +158,79 @@ fn base_scuc_options() -> DispatchOptions {
 }
 
 #[test]
+fn scuc_injection_limit_dispatches_other_generation_without_derating() {
+    let mut net = single_gen_scuc_test_network();
+    net.generators[0].id = "cheap".into();
+    let mut other = net.generators[0].clone();
+    other.id = "other".into();
+    other.cost = Some(surge_network::market::CostCurve::Polynomial {
+        startup: 0.,
+        shutdown: 0.,
+        coeffs: vec![30., 0.],
+    });
+    net.generators.push(other);
+    let mut opts = base_scuc_options();
+    opts.generator_dispatch_bounds
+        .scuc_injection_limits_mw
+        .insert("cheap".into(), 20.);
+    assert_eq!(network_at_hour(&net, &opts, 0).generators[0].pmax, 100.);
+    let result = solve_scuc(&net, &opts).unwrap();
+    assert!((result.periods[0].pg_mw[0] - 20.).abs() < 1e-5);
+    assert!((result.periods[0].pg_mw[1] - 30.).abs() < 1e-5);
+}
+
+#[test]
+fn test_scuc_offline_trajectory_cannot_buy_unreported_output() {
+    // GO-C3: after three 15-minute online intervals, at least 80.02 MW
+    // remain. A 72.5 MW shutdown step cannot turn this zero-minimum unit
+    // off in interval four. A soft capacity row used to allow 7.52 MW.
+    let mut net = single_gen_scuc_test_network();
+    let g = &mut net.generators[0];
+    g.pmax = 289.;
+    g.p = 260.645561;
+    g.ramping.get_or_insert_default().ramp_down_curve = vec![(0., 240.833333 / 60.)];
+    g.commitment
+        .get_or_insert_default()
+        .shutdown_ramp_mw_per_min = Some(290. / 60.);
+    let mut opts = DispatchOptions {
+        n_periods: 5,
+        dt_hours: 0.25,
+        ramp_constraints_hard: true,
+        enforce_shutdown_deloading: true,
+        offline_commitment_trajectories: true,
+        commitment: CommitmentMode::Optimize(IndexedCommitmentOptions {
+            initial_commitment: Some(vec![true]),
+            ..Default::default()
+        }),
+        initial_state: IndexedDispatchInitialState {
+            prev_dispatch_mw: Some(vec![260.645561]),
+            ..Default::default()
+        },
+        ..base_scuc_options()
+    };
+    // Fix the first three periods online and the fifth offline.
+    let fix = |period_idx, on| IndexedCommitmentConstraint {
+        name: format!("status_{period_idx}"),
+        period_idx,
+        terms: vec![IndexedCommitmentTerm {
+            gen_index: 0,
+            coeff: if on { 1. } else { -1. },
+        }],
+        lower_bound: if on { 1. } else { 0. },
+        penalty_cost: None,
+    };
+    opts.commitment_constraints = (0..3).map(|t| fix(t, true)).collect();
+    opts.commitment_constraints.push(fix(4, false));
+    let sol = solve_scuc(&net, &opts).unwrap();
+    assert!(commitment_schedule(&sol)[3][0]);
+    assert!(sol.periods[3].pg_mw[0] >= 19.81);
+    assert!(!commitment_schedule(&sol)[4][0]);
+    assert!(sol.periods[4].pg_mw[0].abs() < 1e-6);
+    opts.commitment_constraints.push(fix(3, false));
+    assert!(solve_scuc(&net, &opts).is_err());
+}
+
+#[test]
 fn test_scuc_commitment_cut_period_must_be_in_range() {
     let network = single_gen_scuc_test_network();
     let mut options = base_scuc_options();
@@ -801,12 +874,7 @@ fn test_scuc_branch_switching_enabled_lp_solves() {
     }
 }
 
-/// Structural test: the branch_flow block is allocated when
-/// `allow_branch_switching = true` and sized as `n_ac_branches` per
-/// period. The default mode allocates zero columns so the non-switching
-/// layout is unaffected.
-#[test]
-fn test_scuc_branch_switching_allocates_branch_flow_block_when_enabled() {
+fn switching_fixture() -> (surge_network::Network, DispatchOptions) {
     use surge_network::Network;
     use surge_network::market::CostCurve;
     use surge_network::network::{Bus, BusType, Generator, Load};
@@ -838,6 +906,29 @@ fn test_scuc_branch_switching_allocates_branch_flow_block_when_enabled() {
         ..DispatchOptions::default()
     };
     opts.allow_branch_switching = true;
+    (net, opts)
+}
+
+#[test]
+fn test_scuc_branch_switching_respects_cleared_schedule() {
+    let (mut net, mut opts) = switching_fixture();
+    let mut second = net.branches[0].clone();
+    second.circuit = "2".to_owned();
+    second.cost_startup = 7.;
+    second.cost_shutdown = 11.;
+    net.branches.push(second);
+    opts.cleared_branch_states = vec![vec![true, false], vec![true, true]];
+    let sol = solve_scuc(&net, &opts).expect("open and reclose the parallel circuit");
+    assert_eq!(sol.branch_commitment_state, opts.cleared_branch_states);
+}
+
+/// Structural test: the branch_flow block is allocated when
+/// `allow_branch_switching = true` and sized as `n_ac_branches` per
+/// period. The default mode allocates zero columns so the non-switching
+/// layout is unaffected.
+#[test]
+fn test_scuc_branch_switching_allocates_branch_flow_block_when_enabled() {
+    let (net, opts) = switching_fixture();
     assert_eq!(opts.branch_switching_big_m_factor, 10.0);
 
     let sol = solve_scuc(&net, &opts).expect("2-bus SCUC with branch switching should solve");
@@ -6076,19 +6167,11 @@ mod security_scuc_tests {
         assert_eq!(result.study.periods, 2);
         assert!(result.summary.total_cost > 0.0);
         assert!(result.diagnostics.security.as_ref().unwrap().iterations <= 5);
-        // Security SCUC cost should be >= base SCUC cost
-        let base_sol = solve_scuc(
-            &net,
-            &DispatchOptions {
-                n_periods: 2,
-                enforce_thermal_limits: true,
-                min_rate_a: 1.0,
-                horizon: Horizon::TimeCoupled,
-                commitment: CommitmentMode::Optimize(IndexedCommitmentOptions::default()),
-                ..DispatchOptions::default()
-            },
-        )
-        .unwrap();
+        // Hold the public request and cost accounting fixed. The raw
+        // SCUC helper uses a different objective on this quadratic case.
+        let mut base_request = request;
+        base_request.network.security = None;
+        let base_sol = crate::dispatch::solve_dispatch(&model, &base_request).unwrap();
         assert!(
             result.summary.total_cost >= base_sol.summary.total_cost - 1.0,
             "Security cost ({:.2}) should be >= base cost ({:.2})",
@@ -6097,16 +6180,31 @@ mod security_scuc_tests {
         );
     }
 
-    /// Security SCUC on a congested 3-bus network: security cost >= base cost.
-    #[test]
-    fn test_security_scuc_congested() {
-        // 3-bus triangle with moderate thermal limits.
-        // N-1 contingencies should tighten dispatch vs base SCUC.
+    fn security_triangle(
+        second_generator: u32,
+        limit: f64,
+    ) -> (Network, crate::request::DispatchRequest) {
         let mut net = Network::new("sec_scuc_3bus");
         net.base_mva = 100.0;
         let b1 = Bus::new(1, BusType::Slack, 138.0);
-        let b2 = Bus::new(2, BusType::PV, 138.0);
-        let b3 = Bus::new(3, BusType::PQ, 138.0);
+        let b2 = Bus::new(
+            2,
+            if second_generator == 2 {
+                BusType::PV
+            } else {
+                BusType::PQ
+            },
+            138.0,
+        );
+        let b3 = Bus::new(
+            3,
+            if second_generator == 3 {
+                BusType::PV
+            } else {
+                BusType::PQ
+            },
+            138.0,
+        );
         net.buses = vec![b1, b2, b3];
         net.loads.push(Load::new(3, 150.0, 0.0));
 
@@ -6114,11 +6212,11 @@ mod security_scuc_tests {
         // This case should remain N-1 feasible and converge with no
         // residual screened violations in the final security pass.
         let mut br12 = Branch::new_line(1, 2, 0.01, 0.1, 0.0);
-        br12.rating_a_mva = 100.0;
+        br12.rating_a_mva = limit;
         let mut br23 = Branch::new_line(2, 3, 0.01, 0.1, 0.0);
-        br23.rating_a_mva = 100.0;
+        br23.rating_a_mva = limit;
         let mut br13 = Branch::new_line(1, 3, 0.01, 0.1, 0.0);
-        br13.rating_a_mva = 100.0;
+        br13.rating_a_mva = limit;
         net.branches = vec![br12, br23, br13];
 
         let mut g1 = Generator::new(1, 0.0, 200.0);
@@ -6129,7 +6227,7 @@ mod security_scuc_tests {
             shutdown: 0.0,
             coeffs: vec![10.0, 0.0],
         });
-        let mut g2 = Generator::new(2, 0.0, 100.0);
+        let mut g2 = Generator::new(second_generator, 0.0, 100.0);
         g2.pmin = 0.0;
         g2.pmax = 100.0;
         g2.cost = Some(CostCurve::Polynomial {
@@ -6138,18 +6236,6 @@ mod security_scuc_tests {
             coeffs: vec![50.0, 0.0],
         });
         net.generators = vec![g1, g2];
-
-        let scuc_opts = DispatchOptions {
-            n_periods: 1,
-            enforce_thermal_limits: true,
-            min_rate_a: 1.0,
-            horizon: Horizon::TimeCoupled,
-            commitment: CommitmentMode::Optimize(IndexedCommitmentOptions::default()),
-            ..DispatchOptions::default()
-        };
-
-        // Base SCUC for cost comparison
-        let base_sol = solve_scuc(&net, &scuc_opts).unwrap();
 
         let request = crate::request::DispatchRequest {
             formulation: crate::Formulation::Dc,
@@ -6176,6 +6262,67 @@ mod security_scuc_tests {
             },
             ..Default::default()
         };
+
+        (net, request)
+    }
+
+    #[test]
+    fn test_security_scuc_prices_only_a_returnable_dispatch() {
+        // Local generation can replace imports when an outage takes one
+        // of the two incoming lines out of service.
+        let (net, mut request) = security_triangle(3, 80.0);
+        request.network.security.as_mut().unwrap().embedding =
+            crate::request::SecurityEmbedding::IterativeScreening;
+        let model = crate::DispatchModel::prepare(&net).unwrap();
+        let result = crate::dispatch::solve_dispatch(&model, &request).unwrap();
+
+        assert!(result.summary.total_cost > 0.0);
+        let security = result
+            .diagnostics
+            .security
+            .as_ref()
+            .expect("security metadata");
+        // Price the accepted schedule even if its first clean screen
+        // occurs on the last permitted round. Requiring shadow prices
+        // for retention forces the eager path as an independent control.
+        assert_eq!(result.diagnostics.pricing_converged, Some(true));
+        assert!(security.iterations >= 2);
+        assert!(security.per_iteration[0].pricing_deferred);
+        assert!(!security.per_iteration.last().unwrap().pricing_deferred);
+        for retire in [None, Some(100)] {
+            let mut capped = request.clone();
+            let options = capped.network.security.as_mut().unwrap();
+            options.max_iterations = security.iterations;
+            options.cut_retire_after_rounds = retire;
+            let other = crate::dispatch::solve_dispatch(&model, &capped).unwrap();
+            let screen = other.diagnostics.security.as_ref().unwrap();
+            assert_eq!(other.diagnostics.pricing_converged, Some(true));
+            assert!(screen.converged);
+            assert_eq!(screen.iterations, security.iterations);
+            assert_eq!(screen.last_branch_violations, 0);
+            assert_eq!(screen.active_cuts, security.active_cuts);
+            assert_eq!(screen.per_iteration.len(), screen.iterations);
+            assert_eq!(screen.per_iteration[0].pricing_deferred, retire.is_none());
+            assert!(!screen.per_iteration.last().unwrap().pricing_deferred);
+            assert!((other.summary.total_cost - result.summary.total_cost).abs() < 1e-6);
+        }
+    }
+
+    /// Security SCUC on a congested three-bus network.
+    #[test]
+    fn test_security_scuc_congested() {
+        let (net, request) = security_triangle(2, 100.0);
+        let scuc_opts = DispatchOptions {
+            n_periods: 1,
+            enforce_thermal_limits: true,
+            min_rate_a: 1.0,
+            horizon: Horizon::TimeCoupled,
+            commitment: CommitmentMode::Optimize(IndexedCommitmentOptions::default()),
+            ..DispatchOptions::default()
+        };
+
+        // Base SCUC for cost comparison
+        let base_sol = solve_scuc(&net, &scuc_opts).unwrap();
 
         let model = crate::DispatchModel::prepare(&net).unwrap();
         let result = crate::dispatch::solve_dispatch(&model, &request).unwrap();
@@ -9453,6 +9600,138 @@ mod tests_dl_per_period_scuc {
         net
     }
 
+    #[test]
+    fn system_loss_feedback_matches_the_reference_and_reprices_served_load() {
+        use crate::common::builders::LossReference;
+        use crate::request::network::ScucLossTreatment;
+        use crate::scuc::losses::LossFactorWarmStart;
+
+        // 80 MW fixed + 20 MW elastic, cleared against 102 MW generation.
+        // Both signs must reproduce the same 2 MW reference loss. If the
+        // bid is rejected, only the active source of losses remains.
+        let net = one_gen_net(80.);
+        for (lf, bid, expected) in [
+            (0.15, 200., 102.),
+            (-0.15, 200., 102.),
+            (0.15, 1., 81.6),
+            (-0.15, 1., 80.),
+            (0., 1., 82.),
+        ] {
+            let opts = DispatchOptions {
+                n_periods: 2,
+                horizon: Horizon::TimeCoupled,
+                commitment: CommitmentMode::Optimize(IndexedCommitmentOptions::default()),
+                enforce_thermal_limits: false,
+                dispatchable_loads: vec![DispatchableLoad::curtailable(
+                    1,
+                    20.,
+                    0.,
+                    0.,
+                    bid,
+                    net.base_mva,
+                )],
+                ..Default::default()
+            };
+            let mut spec = DispatchProblemSpec::from_options(&opts);
+            spec.scuc_disable_bus_power_balance = true;
+            spec.use_loss_factors = true;
+            spec.scuc_loss_treatment = ScucLossTreatment::PenaltyFactors;
+            let state = LossFactorWarmStart {
+                total_losses_mw: vec![2.; 2],
+                dloss_dp: vec![vec![lf]; 2],
+                reference: vec![
+                    LossReference {
+                        pg_mw: vec![102.],
+                        served_pu: vec![20. / net.base_mva],
+                    };
+                    2
+                ],
+            };
+            let result = super::super::solve::solve_scuc_with_problem_spec_warm_started(
+                &net,
+                spec,
+                Some(state),
+                |_| false,
+            )
+            .unwrap();
+            for period in &result.periods {
+                assert!(
+                    (period.pg_mw[0] - expected).abs() < 1e-5,
+                    "lf={lf} bid={bid} {:?}",
+                    period.pg_mw
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn system_row_static_losses_track_served_dispatchable_demand() {
+        use crate::request::network::LossFactorWarmStartMode;
+        let net = one_gen_net(80.0);
+        for (enabled, bid, expected) in [(true, 200., 102.), (true, 1., 81.6), (false, 200., 100.)]
+        {
+            let opts = DispatchOptions {
+                n_periods: 2,
+                horizon: Horizon::TimeCoupled,
+                commitment: CommitmentMode::Optimize(IndexedCommitmentOptions::default()),
+                enforce_thermal_limits: false,
+                dispatchable_loads: vec![DispatchableLoad::curtailable(
+                    1,
+                    20.,
+                    0.,
+                    0.,
+                    bid,
+                    net.base_mva,
+                )],
+                ..Default::default()
+            };
+            let mut spec = DispatchProblemSpec::from_options(&opts);
+            spec.scuc_disable_bus_power_balance = true;
+            spec.use_loss_factors = enabled;
+            spec.loss_factor_warm_start_mode = LossFactorWarmStartMode::Uniform { rate: 0.02 };
+            let result = super::super::solve::solve_scuc_with_problem_spec(&net, spec).unwrap();
+            for period in &result.periods {
+                assert!(
+                    (period.pg_mw[0] - expected).abs() < 1e-5,
+                    "{:?}",
+                    period.pg_mw
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_scuc_dl_ramps_include_changing_fixed_floor() {
+        // Starting at 30 MW, the total can rise by 10 MW per hour.
+        // At $200/MWh the optimum is to serve every reachable MW.
+        let net = one_gen_net(80.0);
+        let mut dl = DispatchableLoad::curtailable(1, 80.0, 0.0, 0.0, 200.0, net.base_mva);
+        dl.initial_p_pu = Some(0.30);
+        dl.ramp_group = Some("consumer".into());
+        dl.ramp_up_pu_per_hr = Some(0.10);
+        dl.ramp_down_pu_per_hr = Some(0.10);
+        let opts = DispatchOptions {
+            n_periods: 3,
+            horizon: Horizon::TimeCoupled,
+            commitment: CommitmentMode::Optimize(IndexedCommitmentOptions::default()),
+            enforce_thermal_limits: false,
+            dispatchable_loads: vec![dl],
+            dl_offer_schedules: HashMap::from([(
+                0,
+                DlOfferSchedule {
+                    periods: vec![None; 3],
+                    ramp_fixed_p_pu: vec![0.20, 0.45, 0.10],
+                },
+            )]),
+            ..Default::default()
+        };
+        let sol = solve_scuc(&net, &opts).unwrap();
+        for (p, expected) in sol.periods.iter().zip([0.20, 0.05, 0.50]) {
+            let served = p.dr_results.loads[0].p_served_pu;
+            assert!((served - expected).abs() < 1e-6, "{served} vs {expected}");
+        }
+    }
+
     /// Multi-hour SCUC: DL has different p_max per hour via dl_offer_schedules.
     /// Hour 0: p_max = 50 MW.  Hour 1: p_max = 10 MW (tighter cap).
     /// DL served should respect the per-period bound.
@@ -9494,6 +9773,7 @@ mod tests_dl_per_period_scuc {
                         cost_model: LoadCostModel::LinearCurtailment { cost_per_mw: 200.0 },
                     }),
                 ],
+                ..Default::default()
             },
         );
 
@@ -9564,6 +9844,7 @@ mod tests_dl_per_period_scuc {
                         cost_model: LoadCostModel::LinearCurtailment { cost_per_mw: 1.0 },
                     }),
                 ],
+                ..Default::default()
             },
         );
 
@@ -11102,4 +11383,163 @@ fn test_scuc_optimize_mode_allows_offline_quickstart_reserve_when_unit_stays_off
         "offline quick-start unit should clear its full 50 MW nspin offer while offline; got {:.6}",
         nspin_awards[1]
     );
+}
+
+#[test]
+fn scheduled_offer_shutdown_fee_changes_commitment_once_per_stop() {
+    use surge_network::market::{CostCurve, OfferSchedule};
+    use surge_network::network::{Bus, BusType, Generator};
+
+    // Two half-hours cost $10 online. A $15 stop makes staying online cheaper,
+    // but a $5 fee doesn't. Scaling the fee by dt would reverse the first choice.
+    let mut net = surge_network::Network::new("scheduled_shutdown_fee");
+    net.buses.push(Bus::new(1, BusType::Slack, 138.));
+    net.loads.push(Load::new(1, 10., 0.));
+    let mut cheap = Generator::new(1, 10., 1.);
+    cheap.pmin = 0.;
+    cheap.pmax = 20.;
+    cheap.cost = Some(CostCurve::Polynomial {
+        startup: 0.,
+        shutdown: 0.,
+        coeffs: vec![1., 0.],
+    });
+    let mut spare = Generator::new(1, 0., 1.);
+    spare.id = "spare".into();
+    spare.pmin = 0.;
+    spare.pmax = 20.;
+    net.generators.extend([cheap, spare]);
+    let offer = OfferCurve {
+        segments: vec![(10., 20.), (20., 25.)],
+        no_load_cost: 10.,
+        startup_tiers: vec![],
+    };
+    let opts = DispatchOptions {
+        n_periods: 2,
+        dt_hours: 0.5,
+        enforce_thermal_limits: false,
+        horizon: Horizon::TimeCoupled,
+        commitment: CommitmentMode::Optimize(IndexedCommitmentOptions {
+            initial_commitment: Some(vec![true, true]),
+            ..Default::default()
+        }),
+        offer_schedules: [(
+            1,
+            OfferSchedule {
+                periods: vec![Some(offer); 2],
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    for (shutdown, keep_on) in [(15., true), (5., false)] {
+        net.generators[1].cost = Some(CostCurve::Polynomial {
+            startup: 0.,
+            shutdown,
+            coeffs: vec![0.],
+        });
+        let sol = solve_scuc(&net, &opts).unwrap();
+        assert!(commitment_schedule(&sol).iter().all(|u| u[1] == keep_on));
+        assert_eq!(shutdown_schedule(&sol)[0][1], !keep_on);
+        assert!(!shutdown_schedule(&sol)[1][1]);
+    }
+}
+
+#[test]
+fn startup_and_shutdown_power_enter_the_balance_once() {
+    let mut net = single_gen_scuc_test_network();
+    net.loads[0].active_power_demand_mw = 80.;
+    let mut slow = net.generators[0].clone();
+    slow.id = "slow".into();
+    slow.machine_id = Some("2".into());
+    slow.pmin = 50.;
+    slow.pmax = 50.;
+    let commitment = slow.commitment.get_or_insert_default();
+    commitment.startup_ramp_mw_per_min = Some(20. / 60.);
+    commitment.shutdown_ramp_mw_per_min = Some(20. / 60.);
+    net.generators.push(slow);
+    let mut opts = DispatchOptions {
+        n_periods: 5,
+        offline_commitment_trajectories: true,
+        commitment: CommitmentMode::Optimize(IndexedCommitmentOptions {
+            initial_commitment: Some(vec![true, false]),
+            initial_offline_hours: Some(vec![0., 12.]),
+            ..Default::default()
+        }),
+        ..base_scuc_options()
+    };
+    opts.commitment_constraints = (0..5)
+        .map(|t| IndexedCommitmentConstraint {
+            name: format!("slow_{t}"),
+            period_idx: t,
+            terms: vec![IndexedCommitmentTerm {
+                gen_index: 1,
+                coeff: if t == 2 { 1. } else { -1. },
+            }],
+            lower_bound: if t == 2 { 1. } else { 0. },
+            penalty_cost: None,
+        })
+        .collect();
+    for system in [false, true] {
+        let mut spec = DispatchProblemSpec::from_options(&opts);
+        spec.scuc_disable_bus_power_balance = system;
+        spec.use_loss_factors = false;
+        let result = super::solve::solve_scuc_with_problem_spec(&net, spec).unwrap();
+        for (p, expected) in result.periods.iter().zip([10., 30., 50., 30., 10.]) {
+            assert!((p.pg_mw[1] - expected).abs() < 1e-5, "{:?}", p.pg_mw);
+            assert!(
+                (p.pg_mw.iter().sum::<f64>() - 80.).abs() < 1e-5,
+                "{:?}",
+                p.pg_mw
+            );
+        }
+    }
+}
+
+#[test]
+fn radial_generation_uses_terminal_flow_on_a_system_row() {
+    use surge_network::market::{CostCurve, PenaltyCurve};
+    use surge_network::network::{Branch, Bus, BusType};
+    let mut net = single_gen_scuc_test_network();
+    net.generators[0].id = "remote".into();
+    net.generators[0].bus = 2;
+    net.generators[0].cost = Some(CostCurve::Polynomial {
+        startup: 0.,
+        shutdown: 0.,
+        coeffs: vec![1., 0.],
+    });
+    net.buses.push(Bus::new(2, BusType::PV, 138.));
+    let mut local = net.generators[0].clone();
+    local.bus = 1;
+    local.id = "local".into();
+    local.cost = Some(CostCurve::Polynomial {
+        startup: 0.,
+        shutdown: 0.,
+        coeffs: vec![30., 0.],
+    });
+    net.generators.push(local);
+    let mut branch = Branch::new_line(1, 2, 0.01, 0.1, 0.);
+    branch.rating_a_mva = 20.;
+    net.branches.push(branch);
+    for switching in [false, true] {
+        for (price, expected) in [(100., 20.), (5., 50.)] {
+            let opts = DispatchOptions {
+                enforce_thermal_limits: true,
+                ..base_scuc_options()
+            };
+            let mut spec = DispatchProblemSpec::from_options(&opts);
+            spec.scuc_disable_bus_power_balance = true;
+            let penalty = PenaltyCurve::Linear {
+                cost_per_unit: price,
+            };
+            spec.thermal_penalty_curve = &penalty;
+            spec.allow_branch_switching = switching;
+            spec.use_loss_factors = false;
+            let result = super::solve::solve_scuc_with_problem_spec(&net, spec).unwrap();
+            let pg = &result.periods[0].pg_mw;
+            assert!(
+                (pg[0] - expected).abs() < 1e-6,
+                "{switching} {price} {pg:?}"
+            );
+        }
+    }
 }

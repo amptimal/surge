@@ -545,6 +545,7 @@ mod tests {
             primal_start: None,
             mip_rel_gap: None,
             mip_gap_schedule: None,
+            structure_hints: None,
         };
 
         let result = solver

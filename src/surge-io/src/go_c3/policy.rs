@@ -29,6 +29,11 @@ pub enum GoC3AcReconcileMode {
     /// Run an AC OPF redispatch pass using the DC solution as a seed.
     #[default]
     AcDispatch,
+    /// Run a DC period-by-period economic dispatch pass with the SCUC
+    /// commitment fixed. Energy and reserve awards are re-optimized in
+    /// this second-stage SCED; only the binary commitment schedule is
+    /// inherited from SCUC.
+    DcDispatch,
     /// Skip AC reconciliation entirely; keep the DC solve as the final answer.
     None,
 }
@@ -59,6 +64,14 @@ pub enum GoC3CommitmentMode {
     AllCommitted,
 }
 
+/// Sparse commitment start for one resource across the SCUC horizon.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GoC3ResourcePeriodCommitment {
+    pub resource_id: String,
+    #[serde(default)]
+    pub periods: Vec<bool>,
+}
+
 /// Slack bus selection strategy when the GO C3 input has no explicit Slack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +96,11 @@ pub struct GoC3Policy {
     pub ac_reconcile_mode: GoC3AcReconcileMode,
     pub consumer_mode: GoC3ConsumerMode,
     pub commitment_mode: GoC3CommitmentMode,
+    /// Optional sparse commitment MIP start. These entries seed SCUC
+    /// commitment binaries without fixing them; resources omitted from the
+    /// list remain free and unhinted.
+    #[serde(default)]
+    pub scuc_commitment_warm_start: Vec<GoC3ResourcePeriodCommitment>,
     pub slack_mode: GoC3SlackInferenceMode,
 
     /// GO C3 §7 `AllowSwitching`: when false, branch on/off binaries are
@@ -156,6 +174,12 @@ pub struct GoC3Policy {
     /// slow but steady progress and "maximum iterations exceeded" is the
     /// failure mode.
     pub sced_ac_opf_max_iterations: Option<u32>,
+    /// Override the per-NLP wall-clock limit on the AC SCED stage. `None`
+    /// keeps the GO C3 size-scaled default. This is a hard safety guard:
+    /// when an AC NLP attempt cannot return in bounded wall time, the
+    /// workflow must fail cleanly so the outer SCUC-feedback loop can
+    /// add commitment-side restrictions and rerun.
+    pub sced_ac_opf_time_limit_secs: Option<f64>,
     /// When `true`, set `AcOpfOptions.enforce_regulated_bus_vm_targets = true`
     /// on the AC SCED stage. Pins V at PV buses to the generator setpoint,
     /// removing voltage as a free variable at those buses. Useful when
@@ -165,12 +189,27 @@ pub struct GoC3Policy {
 
     /// When > 0, select the top-N Q-capable producers (by
     /// `q_range × load_within_3_hops²`) whose cumulative Q range ≥
-    /// `factor × peak_system_load_mw`, force them must-run at all
-    /// periods, and pin their SCED Pg to the midpoint of `[p_lb, p_ub]`.
-    /// Resolves Ipopt convergence-basin issues on stressed AC scenarios
-    /// by tightening Pg bounds on structurally important Q-capable
-    /// generators. 0.0 = disabled (default). Typical value: 0.2.
+    /// `factor × peak_system_load_mw`, add them as SCUC minimum-
+    /// commitment floors, and pin their SCED Pg to the midpoint of
+    /// `[p_lb, p_ub]`. SCUC must own any commitment change so startup,
+    /// ramp, reserves, and feasibility remain internally consistent.
+    /// 0.0 = disabled (default). Typical exploratory value: 0.2.
     pub reactive_support_pin_factor: f64,
+    /// Optional period subset for `reactive_support_pin_factor`. When
+    /// empty/None, selected support units are minimum-commitment floors
+    /// for the full horizon. When populated, only those zero-based
+    /// periods are forced on; SCUC remains free to start earlier or
+    /// stay online later if transition constraints require it.
+    pub reactive_support_pin_periods: Option<Vec<usize>>,
+    /// When > 0, select the same physically ranked Q-capable producers
+    /// as `reactive_support_pin_factor`, but only add SCUC minimum-
+    /// commitment floors. AC SCED dispatch bounds are left untouched.
+    /// This is the corrective path for AC infeasibility feedback:
+    /// commitment changes go back through SCUC, while the NLP keeps its
+    /// normal dispatch freedom.
+    pub reactive_support_floor_factor: f64,
+    /// Optional period subset for `reactive_support_floor_factor`.
+    pub reactive_support_floor_periods: Option<Vec<usize>>,
 
     /// When `true`, the SCUC stage re-solves the MIP as an LP with
     /// commitment binaries fixed to recover LMP duals. Adds ~15-25s per
@@ -178,6 +217,12 @@ pub struct GoC3Policy {
     /// because GO C3 scoring doesn't consume LMPs — they're only used
     /// for diagnostics. Leave off unless pricing data is actively needed.
     pub run_pricing: bool,
+
+    /// Capture structured LP/MIP model diagnostics on dispatch solve stages.
+    /// Intended for performance investigation: row-family counts, active
+    /// penalties, and solver stats are attached to the workflow result.
+    #[serde(default)]
+    pub capture_model_diagnostics: bool,
 
     /// Pre-seed iter 0 of the SCUC iterative-screening security loop with
     /// this many top-ranked (contingency, monitored) cuts per period. `0`
@@ -187,6 +232,14 @@ pub struct GoC3Policy {
     /// count on contingency-heavy scenarios. Typical values: 20–50 per
     /// period on 73-bus; tune per network.
     pub scuc_security_preseed_count_per_period: usize,
+
+    /// Pre-seed iter 0 of the SCUC iterative-screening security loop
+    /// with this many top-ranked base-case monitored branch cuts per
+    /// period. Ranking uses a generic load-pattern DC PF proxy built
+    /// from forecast load, dispatchable-load target, branch ratings,
+    /// and network topology, so it anticipates physically stressed N-0
+    /// rows without memorizing any prior case solution.
+    pub scuc_security_base_preseed_count_per_period: usize,
 
     /// Maximum outer-loop iterations for the iterative SCUC N-1 security
     /// screening (preseed → solve → check violations → add cuts →
@@ -202,9 +255,8 @@ pub struct GoC3Policy {
     pub scuc_security_max_cuts_per_iteration: usize,
 
     /// Strategy for selecting new cuts from each iterative screening pass.
-    /// `Adaptive` keeps the large early-wave cap, then switches to
-    /// `scuc_security_targeted_cut_cap` once the remaining violations are
-    /// small enough for a last-mile solve.
+    /// `Adaptive` uses the per-round cap until the remaining violation
+    /// count is small enough to switch to `scuc_security_targeted_cut_cap`.
     pub scuc_security_cut_strategy: GoC3SecurityCutStrategy,
 
     /// Optional active-cut cap for iterative SCUC security. When set,
@@ -262,6 +314,19 @@ pub struct GoC3Policy {
     /// behaviour; higher values run additional refinement rounds.
     pub scuc_loss_factor_max_iterations: Option<usize>,
 
+    /// Joint fixed-commitment AC dispatch, seeded by independent AC intervals.
+    #[serde(default)]
+    pub ac_sced_time_coupled: bool,
+    /// Try a fixed switching plan to relieve excessive parallel line charging.
+    #[serde(default)]
+    pub parallel_charging_relief: bool,
+    /// Price Q mismatches in coupled AC instead of requiring exact balance.
+    #[serde(default)]
+    pub ac_sced_price_q_imbalance: bool,
+    /// Optional graph radius for a reactive-absorption commitment floor.
+    #[serde(default)]
+    pub charging_support_hops: Option<usize>,
+
     /// Per-period AC SCED concurrency.
     ///
     /// * `None` (default) — sequential per-period AC SCED, each period
@@ -281,9 +346,9 @@ pub struct GoC3Policy {
 
     /// Static relative MIP optimality gap for the SCUC commitment solve
     /// (e.g. `0.0001` = 0.01 %). `None` uses the solver default. When a
-    /// `commitment_mip_gap_schedule` is also provided, the backend treats
-    /// this value as the terminal safety-net gap; otherwise it's the
-    /// only termination criterion.
+    /// `commitment_mip_gap_schedule` is also provided, callback-capable
+    /// backends keep the native static gap no looser than the schedule;
+    /// otherwise this is the only gap-based termination criterion.
     pub commitment_mip_rel_gap: Option<f64>,
 
     /// Wall-clock time limit for the SCUC commitment solve (seconds).
@@ -294,9 +359,10 @@ pub struct GoC3Policy {
     /// piecewise-constant breakpoints `(t_secs, gap)` sorted by `t_secs`.
     /// At wall time `t` the solver terminates once the current incumbent's
     /// gap is within the `gap` of the latest breakpoint with `t_secs <= t`.
-    /// When set, the static `commitment_mip_rel_gap` acts as a terminal
-    /// safety net. Backends without progress-callback support ignore this
-    /// field and fall back to the static value.
+    /// When set, callback-capable backends use the native static gap as
+    /// a not-looser safety net while the callback enforces the schedule.
+    /// Backends without progress-callback support ignore this field and
+    /// fall back to the static value.
     pub commitment_mip_gap_schedule: Option<Vec<(f64, f64)>>,
 
     /// When `true`, drop flowgate enforcement entirely on the SCUC LP —
@@ -454,6 +520,7 @@ impl Default for GoC3Policy {
             ac_reconcile_mode: GoC3AcReconcileMode::default(),
             consumer_mode: GoC3ConsumerMode::default(),
             commitment_mode: GoC3CommitmentMode::default(),
+            scuc_commitment_warm_start: Vec::new(),
             slack_mode: GoC3SlackInferenceMode::default(),
             allow_branch_switching: false,
             switchable_branch_uids: None,
@@ -467,20 +534,30 @@ impl Default for GoC3Policy {
             ac_relax_committed_pmin_to_zero: false,
             sced_ac_opf_tolerance: None,
             sced_ac_opf_max_iterations: None,
+            sced_ac_opf_time_limit_secs: None,
             sced_enforce_regulated_bus_vm_targets: false,
             reactive_support_pin_factor: 0.0,
+            reactive_support_pin_periods: None,
+            reactive_support_floor_factor: 0.0,
+            reactive_support_floor_periods: None,
             run_pricing: false,
+            capture_model_diagnostics: false,
             scuc_security_preseed_count_per_period: 0,
-            scuc_security_max_iterations: 5,
+            scuc_security_base_preseed_count_per_period: 0,
+            scuc_security_max_iterations: 15,
             scuc_security_max_cuts_per_iteration: 2_500,
             scuc_security_cut_strategy: GoC3SecurityCutStrategy::default(),
             scuc_security_max_active_cuts: None,
             scuc_security_cut_retire_after_rounds: None,
-            scuc_security_targeted_cut_threshold: 50_000,
-            scuc_security_targeted_cut_cap: 50_000,
+            scuc_security_targeted_cut_threshold: 100_000,
+            scuc_security_targeted_cut_cap: 1_000,
             scuc_security_near_binding_report: false,
             scuc_loss_factor_warm_start: Some(("load_pattern".to_string(), 0.02)),
             scuc_loss_factor_max_iterations: Some(0),
+            ac_sced_time_coupled: false,
+            parallel_charging_relief: false,
+            ac_sced_price_q_imbalance: false,
+            charging_support_hops: None,
             ac_sced_period_concurrency: None,
             commitment_mip_rel_gap: None,
             commitment_time_limit_secs: None,
@@ -504,7 +581,7 @@ impl GoC3Policy {
     /// network. Mirrors Python `_preserve_ac_voltage_controls`.
     pub fn preserve_ac_voltage_controls(&self) -> bool {
         self.formulation == GoC3Formulation::Ac
-            || self.ac_reconcile_mode != GoC3AcReconcileMode::None
+            || self.ac_reconcile_mode == GoC3AcReconcileMode::AcDispatch
     }
 
     /// True when a given branch UID is eligible for on/off switching under

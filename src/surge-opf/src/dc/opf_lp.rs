@@ -136,7 +136,8 @@ fn should_use_canonical_pwl_costs(
     }
 
     const LARGE_MIXED_QP_BUS_THRESHOLD: usize = 1000;
-    if solver_name != "HiGHS" || network.n_buses() < LARGE_MIXED_QP_BUS_THRESHOLD {
+    if !matches!(solver_name, "HiGHS" | "Xepa") || network.n_buses() < LARGE_MIXED_QP_BUS_THRESHOLD
+    {
         return false;
     }
     if !has_mixed_quadratic_polynomial_costs(network, gen_indices) {
@@ -146,7 +147,7 @@ fn should_use_canonical_pwl_costs(
     info!(
         buses = network.n_buses(),
         solver = solver_name,
-        "DC-OPF: using canonical PWL generator costs for the large mixed-quadratic HiGHS class"
+        "DC-OPF: using canonical PWL generator costs for the large mixed-quadratic class"
     );
     true
 }

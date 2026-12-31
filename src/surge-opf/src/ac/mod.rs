@@ -2,7 +2,9 @@
 //! AC-OPF family: nonlinear polar formulation with canonical NLP runtime selection.
 
 pub mod benders_subproblem;
+pub mod horizon;
 pub mod hvdc;
+pub mod ipm;
 pub mod loss_factors;
 pub(crate) mod mapping;
 mod nlp_impl;

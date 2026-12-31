@@ -497,6 +497,7 @@ pub(crate) struct ResolvedSecurityScreening {
     pub hvdc_contingency_indices: Vec<usize>,
     pub preseed_count_per_period: usize,
     pub preseed_method: SecurityPreseedMethod,
+    pub base_preseed_count_per_period: usize,
     pub cut_strategy: crate::request::SecurityCutStrategy,
     pub max_active_cuts: Option<usize>,
     pub cut_retire_after_rounds: Option<usize>,
@@ -521,6 +522,7 @@ impl ResolvedSecurityScreening {
             hvdc_contingency_indices: self.hvdc_contingency_indices,
             preseed_count_per_period: self.preseed_count_per_period,
             preseed_method: self.preseed_method,
+            base_preseed_count_per_period: self.base_preseed_count_per_period,
             cut_strategy: self.cut_strategy,
             max_active_cuts: self.max_active_cuts,
             cut_retire_after_rounds: self.cut_retire_after_rounds,
@@ -608,6 +610,7 @@ pub(crate) struct DispatchInput {
     /// connectivity cuts are added by the security loop.
     /// See `DispatchNetwork::allow_branch_switching` for the rationale.
     pub allow_branch_switching: bool,
+    pub cleared_branch_states: Vec<Vec<bool>>,
     /// Big-M factor (`× fmax`) for the switchable-branch flow
     /// definition rows. Resolved from
     /// `DispatchNetwork::branch_switching_big_m_factor`.
@@ -713,6 +716,7 @@ impl Default for DispatchInput {
             energy_window_constraints_hard: false,
             energy_window_violation_per_puh: 0.0,
             allow_branch_switching: false,
+            cleared_branch_states: Vec::new(),
             branch_switching_big_m_factor: 10.0,
             regulation_eligible: None,
             startup_window_limits: Vec::new(),
@@ -793,6 +797,14 @@ impl DispatchRequest {
         &self.network
     }
 
+    /// Mutable access to network-facing study configuration. Used by
+    /// workflow builders that specialize a base request for a downstream
+    /// stage, for example removing time-coupled SCUC security screening
+    /// from a period-by-period DC SCED pass.
+    pub fn network_mut(&mut self) -> &mut DispatchNetwork {
+        &mut self.network
+    }
+
     /// Runtime execution controls.
     pub fn runtime(&self) -> &DispatchRuntime {
         &self.runtime
@@ -870,13 +882,6 @@ impl DispatchRequest {
         if self.formulation != Formulation::Ac && !self.profiles.ac_bus_load.profiles.is_empty() {
             return Err(ScedError::InvalidInput(
                 "AC bus load profiles are only valid for AC dispatch".to_string(),
-            ));
-        }
-
-        if self.formulation == Formulation::Ac && self.coupling != IntervalCoupling::PeriodByPeriod
-        {
-            return Err(ScedError::InvalidInput(
-                "AC dispatch only supports coupling=PeriodByPeriod".to_string(),
             ));
         }
 
@@ -966,6 +971,7 @@ impl DispatchRequest {
             commitment,
             ac_opf: self.runtime.ac_opf.clone().unwrap_or_default(),
             ac_opf_runtime: surge_opf::AcOpfRuntime {
+                lp_solver: solve_options.lp_solver.clone(),
                 nlp_solver: solve_options.nlp_solver.clone(),
                 ..Default::default()
             },
@@ -993,6 +999,7 @@ impl DispatchRequest {
             commitment,
             ac_opf: self.runtime.ac_opf.clone().unwrap_or_default(),
             ac_opf_runtime: surge_opf::AcOpfRuntime {
+                lp_solver: solve_options.lp_solver.clone(),
                 nlp_solver: solve_options.nlp_solver.clone(),
                 ..Default::default()
             },

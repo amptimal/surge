@@ -266,207 +266,240 @@ pub(crate) fn solve_contingencies_parallel(
     let progress_counter = std::sync::atomic::AtomicUsize::new(0);
     let total_ctgs = contingencies.len();
 
+    struct WorkerScratch {
+        ybus: YBus,
+        klu: Option<KluSolver>,
+        workspace: NrWorkspace,
+        vm: Vec<f64>,
+        va: Vec<f64>,
+    }
+
     contingencies
         .par_iter()
         .zip(branch_deltas.par_iter())
-        .map(|(ctg, deltas_opt)| {
-            let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                if network_has_hvdc {
-                    solve_contingency_full_clone(network, ctg, options)
-                } else if let Some(deltas) = deltas_opt {
-                    // Branch-only path — check for islands first (CTG-09).
-                    if options.detect_islands && !ctg.branch_indices.is_empty() {
-                        let (_, n_comp) = find_connected_components(network, &ctg.branch_indices);
-                        if n_comp > 1 {
-                            let mut result = solve_with_island_detection(
-                                network, ctg, options, base_vm, base_va,
-                            );
-                            if let Some(ref mut flows) = result.post_branch_flows {
-                                for &br_idx in &ctg.branch_indices {
-                                    if br_idx < flows.len() {
-                                        flows[br_idx] = 0.0;
+        .map_init(
+            || {
+                let mut workspace = NrWorkspace::new(n, false);
+                workspace.prepare_factor_buffers(nnz, dim);
+                WorkerScratch {
+                    ybus: base_ybus.clone(),
+                    klu: KluSolver::new(dim, &col_ptrs, &row_indices).ok(),
+                    workspace,
+                    vm: vec![0.0_f64; base_vm.len()],
+                    va: vec![0.0_f64; base_va.len()],
+                }
+            },
+            |scratch, (ctg, deltas_opt)| {
+                let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                    if network_has_hvdc {
+                        solve_contingency_full_clone(network, ctg, options)
+                    } else if let Some(deltas) = deltas_opt {
+                        // Branch-only path — check for islands first (CTG-09).
+                        if options.detect_islands && !ctg.branch_indices.is_empty() {
+                            let (_, n_comp) =
+                                find_connected_components(network, &ctg.branch_indices);
+                            if n_comp > 1 {
+                                let mut result = solve_with_island_detection(
+                                    network, ctg, options, base_vm, base_va,
+                                );
+                                if let Some(ref mut flows) = result.post_branch_flows {
+                                    for &br_idx in &ctg.branch_indices {
+                                        if br_idx < flows.len() {
+                                            flows[br_idx] = 0.0;
+                                        }
                                     }
                                 }
+                                return result;
                             }
-                            return result;
                         }
-                    }
 
-                    // No islands — standard inline path.
-                    let mut ybus = base_ybus.clone();
-                    for delta in deltas {
-                        ybus.apply_deltas(delta);
-                    }
-
-                    let mut klu = match KluSolver::new(dim, &col_ptrs, &row_indices) {
-                        Ok(k) => k,
-                        Err(_) => {
+                        // No islands — reuse worker-local YBus, KLU symbolic factors,
+                        // and NrWorkspace across contingencies on this thread.
+                        let Some(klu) = scratch.klu.as_mut() else {
                             let mut r = non_converged_result(f64::INFINITY, 0);
                             r.id = ctg.id.clone();
                             r.label = ctg.label.clone();
                             r.tpl_category = ctg.tpl_category;
                             return r;
-                        }
-                    };
-                    let mut vm = if options.contingency_flat_start {
-                        vec![1.0_f64; base_vm.len()]
-                    } else {
-                        base_vm.to_vec()
-                    };
-                    let mut va = if options.contingency_flat_start {
-                        vec![0.0_f64; base_va.len()]
-                    } else {
-                        base_va.to_vec()
-                    };
-                    let mut workspace = NrWorkspace::new(n, false);
-                    workspace.prepare_factor_buffers(nnz, dim);
-                    let outaged: HashSet<usize> = ctg.branch_indices.iter().copied().collect();
-                    let post_network = if matches!(
-                        options.voltage_stress_mode,
-                        VoltageStressMode::ExactLIndex { .. }
-                    ) {
-                        let mut net = network.clone();
-                        for &br_idx in &ctg.branch_indices {
-                            if br_idx < net.branches.len() {
-                                net.branches[br_idx].in_service = false;
-                            }
-                        }
-                        Some(net)
-                    } else {
-                        None
-                    };
-
-                    let inner = solve_acpf_inline(
-                        &fused_pattern,
-                        &ybus,
-                        post_network.as_ref(),
-                        &mut klu,
-                        &mut workspace,
-                        &mut vm,
-                        &mut va,
-                        &p_spec,
-                        &q_spec,
-                        &network.flowgates,
-                        &network.interfaces,
-                        Some(&outaged),
-                        &pvpq_indices,
-                        &pq_indices,
-                        &network.branches,
-                        &network.buses,
-                        network.base_mva,
-                        &bus_map,
-                        options,
-                    );
-                    let mut result = ContingencyResult {
-                        id: ctg.id.clone(),
-                        label: ctg.label.clone(),
-                        branch_indices: ctg.branch_indices.clone(),
-                        generator_indices: ctg.generator_indices.clone(),
-                        tpl_category: ctg.tpl_category,
-                        ..inner
-                    };
-
-                    // B8-1d: FDPF fallback — when NR fails to converge
-                    if !result.converged {
-                        let fdpf_opt = match fallback_fdpf_pool
-                            .lock()
-                            .expect("fallback_fdpf_pool mutex should not be poisoned")
-                            .pop()
-                        {
-                            Some(f) => Some(f),
-                            None => FdpfFactors::new(network).ok(),
                         };
 
-                        if let Some(mut fdpf) = fdpf_opt {
-                            let fdpf_result = fdpf.solve_from_ybus(
-                                &ybus,
-                                &p_spec,
-                                &q_spec,
-                                base_vm,
-                                base_va,
-                                1e-4,
-                                options.fdpf_max_iterations,
-                            );
-
-                            fallback_fdpf_pool
-                                .lock()
-                                .expect("fallback_fdpf_pool mutex should not be poisoned")
-                                .push(fdpf);
-
-                            if let Some(fb_r) = fdpf_result {
-                                let fb_vm = fb_r.vm;
-                                let fb_va = fb_r.va;
-                                let violations = detect_violations_from_parts(
-                                    &network.branches,
-                                    &network.buses,
-                                    network.base_mva,
-                                    &bus_map,
-                                    Some(&outaged),
-                                    &fb_vm,
-                                    &fb_va,
-                                    options,
-                                    &network.flowgates,
-                                    &network.interfaces,
-                                );
-
-                                result.fdpf_fallback = true;
-                                result.status = ContingencyStatus::Approximate;
-                                if options.store_post_voltages {
-                                    result.post_branch_flows =
-                                        Some(crate::violations::compute_branch_flows_mva(
-                                            &network.branches,
-                                            network.base_mva,
-                                            &bus_map,
-                                            Some(&outaged),
-                                            &fb_vm,
-                                            &fb_va,
-                                        ));
-                                    result.post_vm = Some(fb_vm.clone());
-                                    result.post_va = Some(fb_va.clone());
+                        // RAII guard ensures YBus deltas are always unapplied even on unwind.
+                        struct YBusDeltaGuard<'a> {
+                            ybus: &'a mut YBus,
+                            deltas: &'a [[(usize, usize, f64, f64); 4]],
+                        }
+                        impl Drop for YBusDeltaGuard<'_> {
+                            fn drop(&mut self) {
+                                for delta in self.deltas.iter().rev() {
+                                    self.ybus.unapply_deltas(delta);
                                 }
-                                result.violations = violations;
                             }
                         }
+
+                        for delta in deltas {
+                            scratch.ybus.apply_deltas(delta);
+                        }
+                        let ybus_guard = YBusDeltaGuard {
+                            ybus: &mut scratch.ybus,
+                            deltas,
+                        };
+
+                        if options.contingency_flat_start {
+                            scratch.vm.fill(1.0);
+                            scratch.va.fill(0.0);
+                        } else {
+                            scratch.vm.copy_from_slice(base_vm);
+                            scratch.va.copy_from_slice(base_va);
+                        }
+                        let outaged: HashSet<usize> = ctg.branch_indices.iter().copied().collect();
+                        let post_network = if matches!(
+                            options.voltage_stress_mode,
+                            VoltageStressMode::ExactLIndex { .. }
+                        ) {
+                            let mut net = network.clone();
+                            for &br_idx in &ctg.branch_indices {
+                                if br_idx < net.branches.len() {
+                                    net.branches[br_idx].in_service = false;
+                                }
+                            }
+                            Some(net)
+                        } else {
+                            None
+                        };
+
+                        let inner = solve_acpf_inline(
+                            &fused_pattern,
+                            ybus_guard.ybus,
+                            post_network.as_ref(),
+                            klu,
+                            &mut scratch.workspace,
+                            &mut scratch.vm,
+                            &mut scratch.va,
+                            &p_spec,
+                            &q_spec,
+                            &network.flowgates,
+                            &network.interfaces,
+                            Some(&outaged),
+                            &pvpq_indices,
+                            &pq_indices,
+                            &network.branches,
+                            &network.buses,
+                            network.base_mva,
+                            &bus_map,
+                            options,
+                        );
+                        let mut result = ContingencyResult {
+                            id: ctg.id.clone(),
+                            label: ctg.label.clone(),
+                            branch_indices: ctg.branch_indices.clone(),
+                            generator_indices: ctg.generator_indices.clone(),
+                            tpl_category: ctg.tpl_category,
+                            ..inner
+                        };
+
+                        // B8-1d: FDPF fallback — when NR fails to converge
+                        if !result.converged {
+                            let fdpf_opt = match fallback_fdpf_pool
+                                .lock()
+                                .expect("fallback_fdpf_pool mutex should not be poisoned")
+                                .pop()
+                            {
+                                Some(f) => Some(f),
+                                None => FdpfFactors::new(network).ok(),
+                            };
+
+                            if let Some(mut fdpf) = fdpf_opt {
+                                let fdpf_result = fdpf.solve_from_ybus(
+                                    ybus_guard.ybus,
+                                    &p_spec,
+                                    &q_spec,
+                                    base_vm,
+                                    base_va,
+                                    1e-4,
+                                    options.fdpf_max_iterations,
+                                );
+
+                                fallback_fdpf_pool
+                                    .lock()
+                                    .expect("fallback_fdpf_pool mutex should not be poisoned")
+                                    .push(fdpf);
+
+                                if let Some(fb_r) = fdpf_result {
+                                    let fb_vm = fb_r.vm;
+                                    let fb_va = fb_r.va;
+                                    let violations = detect_violations_from_parts(
+                                        &network.branches,
+                                        &network.buses,
+                                        network.base_mva,
+                                        &bus_map,
+                                        Some(&outaged),
+                                        &fb_vm,
+                                        &fb_va,
+                                        options,
+                                        &network.flowgates,
+                                        &network.interfaces,
+                                    );
+
+                                    result.fdpf_fallback = true;
+                                    result.status = ContingencyStatus::Approximate;
+                                    if options.store_post_voltages {
+                                        result.post_branch_flows =
+                                            Some(crate::violations::compute_branch_flows_mva(
+                                                &network.branches,
+                                                network.base_mva,
+                                                &bus_map,
+                                                Some(&outaged),
+                                                &fb_vm,
+                                                &fb_va,
+                                            ));
+                                        result.post_vm = Some(fb_vm.clone());
+                                        result.post_va = Some(fb_va.clone());
+                                    }
+                                    result.violations = violations;
+                                }
+                            }
+                        }
+
+                        result
+                    } else if is_pure_generator_outage(ctg) {
+                        solve_generator_contingency_fast(
+                            network, ctg, &base_ybus, base_vm, base_va, options,
+                        )
+                    } else {
+                        solve_contingency_full_clone(network, ctg, options)
                     }
+                }));
 
-                    result
-                } else if is_pure_generator_outage(ctg) {
-                    solve_generator_contingency_fast(
-                        network, ctg, &base_ybus, base_vm, base_va, options,
-                    )
-                } else {
-                    solve_contingency_full_clone(network, ctg, options)
-                }
-            }));
-
-            let r = match result {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!("Contingency {} panicked: {:?}", ctg.id, e);
-                    ContingencyResult {
-                        id: ctg.id.clone(),
-                        label: ctg.label.clone(),
-                        branch_indices: ctg.branch_indices.clone(),
-                        generator_indices: ctg.generator_indices.clone(),
-                        status: ContingencyStatus::NonConverged,
-                        violations: vec![Violation::NonConvergent {
-                            max_mismatch: f64::INFINITY,
-                            iterations: 0,
-                        }],
-                        tpl_category: ctg.tpl_category,
-                        ..Default::default()
+                let r = match result {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!("Contingency {} panicked: {:?}", ctg.id, e);
+                        ContingencyResult {
+                            id: ctg.id.clone(),
+                            label: ctg.label.clone(),
+                            branch_indices: ctg.branch_indices.clone(),
+                            generator_indices: ctg.generator_indices.clone(),
+                            status: ContingencyStatus::NonConverged,
+                            violations: vec![Violation::NonConvergent {
+                                max_mismatch: f64::INFINITY,
+                                iterations: 0,
+                            }],
+                            tpl_category: ctg.tpl_category,
+                            ..Default::default()
+                        }
                     }
+                };
+
+                // Invoke progress callback
+                if let Some(ref cb) = options.progress_cb {
+                    let done =
+                        progress_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    (cb.0)(done, total_ctgs);
                 }
-            };
 
-            // Invoke progress callback
-            if let Some(ref cb) = options.progress_cb {
-                let done = progress_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                (cb.0)(done, total_ctgs);
-            }
-
-            r
-        })
+                r
+            },
+        )
         .collect()
 }
 

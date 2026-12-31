@@ -136,10 +136,8 @@ pub fn apply_ac_sced_setup(
     // pin_generator_dispatch_bounds that ran earlier. We zero-initialize
     // each profile and rebuild from scratch so the producer_static +
     // reserve shrink + band logic all composes correctly.
-    if include_dispatch_pinning {
-        if let Some(pinning) = &setup.dispatch_pinning {
-            apply_producer_dispatch_pinning(request, source_solution, pinning);
-        }
+    if include_dispatch_pinning && let Some(pinning) = &setup.dispatch_pinning {
+        apply_producer_dispatch_pinning(request, source_solution, pinning);
     }
 
     // Warm start — populate ac_dispatch_warm_start from the source
@@ -147,11 +145,11 @@ pub fn apply_ac_sced_setup(
     // request already carries a non-empty user-provided warm start
     // (e.g. seeded from a reference solution for replay/diagnostic
     // runs); we don't want the executor to clobber it.
-    if let Some(warm_start_cfg) = &setup.warm_start {
-        if request.runtime().ac_dispatch_warm_start.is_empty() {
-            let warm_start = build_ac_dispatch_warm_start(request, source_solution, warm_start_cfg);
-            request.runtime_mut().ac_dispatch_warm_start = warm_start;
-        }
+    if let Some(warm_start_cfg) = &setup.warm_start
+        && request.runtime().ac_dispatch_warm_start.is_empty()
+    {
+        let warm_start = build_ac_dispatch_warm_start(request, source_solution, warm_start_cfg);
+        request.runtime_mut().ac_dispatch_warm_start = warm_start;
     }
 
     // Q locks / fixes — applied last so nothing else overwrites them.

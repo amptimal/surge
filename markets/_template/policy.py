@@ -22,7 +22,7 @@ from dataclasses import dataclass
 class Policy:
     """User-facing policy knobs."""
 
-    lp_solver: str = "highs"
+    lp_solver: str = "xepa"
     log_level: str = "info"
 
     # -- Common optional knobs; uncomment when your market needs them.

@@ -561,6 +561,43 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires XEPA_LIBRARY and HiGHS with SURGE_HIGHS_OPTIONS=presolve=off"]
+    fn xepa_highs_dispatch_and_nodal_price_parity() {
+        use crate::backends::{highs::HiGHSLpSolver, xepa::XepaLpSolver};
+        let xepa = DcOpfRuntime::default().with_lp_solver(Arc::new(XepaLpSolver::new().unwrap()));
+        let highs = DcOpfRuntime::default().with_lp_solver(Arc::new(HiGHSLpSolver::new().unwrap()));
+        let mut failures = Vec::new();
+        let opts = DcOpfOptions {
+            use_pwl_costs: true,
+            tolerance: 1e-9,
+            ..Default::default()
+        };
+        for case in ["case9", "case14", "case30", "case118", "case2383wp"] {
+            let net = surge_io::load(case_path(case)).unwrap();
+            let a = solve_dc_opf_with_runtime(&net, &opts, &xepa).unwrap().opf;
+            let h = solve_dc_opf_with_runtime(&net, &opts, &highs).unwrap().opf;
+            assert!(!a.pricing.lmp.is_empty());
+            assert_eq!(a.pricing.lmp.len(), h.pricing.lmp.len());
+            let price_error = a
+                .pricing
+                .lmp
+                .iter()
+                .zip(&h.pricing.lmp)
+                .map(|(x, y)| {
+                    assert!(x.is_finite() && y.is_finite());
+                    (x - y).abs()
+                })
+                .fold(0_f64, f64::max);
+            let cost_error = (a.total_cost - h.total_cost).abs() / h.total_cost.abs().max(1.);
+            eprintln!("{case} relative cost error {cost_error:e}, max LMP error {price_error:e}");
+            if !(cost_error <= 1e-8 && price_error <= 1e-9) {
+                failures.push(case);
+            }
+        }
+        assert!(failures.is_empty(), "parity failed on {failures:?}");
+    }
+
+    #[test]
     fn test_dc_opf_case2383wp() {
         let net = surge_io::load(case_path("case2383wp")).unwrap();
 

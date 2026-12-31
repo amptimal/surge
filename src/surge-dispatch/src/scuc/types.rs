@@ -33,6 +33,9 @@ pub(crate) struct SecurityDispatchSpec {
     pub preseed_count_per_period: usize,
     /// Ranking method used to pick the top-N pairs when pre-seeding.
     pub preseed_method: SecurityPreseedMethod,
+    /// Pre-seed iter 0 with this many physically stressed N-0 monitored
+    /// branch cuts per period. `0` disables base-case pre-seeding.
+    pub base_preseed_count_per_period: usize,
     /// Strategy for selecting new cuts from each screening pass.
     pub cut_strategy: SecurityCutStrategy,
     /// Optional active-cut cap for the iterative flowgate pool.
@@ -61,6 +64,7 @@ impl Default for SecurityDispatchSpec {
             hvdc_contingency_indices: Vec::new(),
             preseed_count_per_period: 0,
             preseed_method: SecurityPreseedMethod::None,
+            base_preseed_count_per_period: 0,
             cut_strategy: SecurityCutStrategy::Fixed,
             max_active_cuts: None,
             cut_retire_after_rounds: None,

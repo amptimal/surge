@@ -235,8 +235,14 @@ fn build_ac_opf_request(
         }
     };
     let opts = surge_opf::AcOpfOptions {
+        piecewise_linear_epigraph: false,
+        project_ac_start: false,
+        balance_ac_start: false,
+        active_reserves: None,
+        branch_outages: Vec::new(),
         tolerance,
         max_iterations,
+        time_limit_secs: surge_opf::AcOpfOptions::default().time_limit_secs,
         exact_hessian,
         print_level,
         enforce_thermal_limits,

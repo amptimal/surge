@@ -54,6 +54,9 @@ pub struct DispatchStudy {
     pub periods: usize,
     /// Whether N-1 screening was active.
     pub security_enabled: bool,
+    /// The time-coupled AC stage replaced active awards from commitment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ac_active_reserves_cleared: bool,
     /// Workflow provenance when this solve was one stage in a larger market.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<DispatchStageMetadata>,
@@ -67,6 +70,7 @@ impl Default for DispatchStudy {
             commitment: CommitmentPolicyKind::AllCommitted,
             periods: 0,
             security_enabled: false,
+            ac_active_reserves_cleared: false,
             stage: None,
         }
     }
@@ -174,16 +178,31 @@ pub struct SecurityDispatchMetadata {
     pub last_branch_violations: usize,
     /// Number of HVDC-outage violations observed in the last screening pass.
     pub last_hvdc_violations: usize,
+    /// Number of new/unconstrained base-case branch thermal violations
+    /// observed in the last screening pass. Base violations that already
+    /// have an active N-0 cut are not counted here, even if the solve
+    /// still uses slack on that cut; those remain represented in the LP
+    /// and do not block later N-1 separation.
+    #[serde(default)]
+    pub last_base_branch_violations: usize,
     /// Worst branch-outage thermal violation seen in the last screening pass, in p.u.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_branch_violation_pu: Option<f64>,
     /// Worst HVDC-outage thermal violation seen in the last screening pass, in p.u.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hvdc_violation_pu: Option<f64>,
+    /// Worst base-case branch thermal violation seen in the last
+    /// screening pass, in p.u.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_base_branch_violation_pu: Option<f64>,
     /// Number of contingency cuts pre-seeded into iter 0 (before the first
     /// SCUC solve). `0` when pre-seeding is disabled.
     #[serde(default)]
     pub n_preseed_cuts: usize,
+    /// Number of base-case N-0 branch cuts pre-seeded into iter 0 from
+    /// the load-pattern DC PF stress proxy.
+    #[serde(default)]
+    pub n_base_preseed_cuts: usize,
     /// Of the `n_preseed_cuts` pre-seeded pairs, how many turned out to
     /// produce a post-contingency violation on the final converged dispatch
     /// (i.e., would have been re-discovered by the screener). A high ratio
@@ -272,6 +291,10 @@ pub struct SecuritySetupTimings {
 /// without having to replay `capture_solver_log=true`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityIterationReport {
+    /// This dispatch already failed the branch contingency screen, so
+    /// its fixed-commitment pricing LP was unnecessary.
+    #[serde(default)]
+    pub pricing_deferred: bool,
     /// Zero-based outer-loop iteration index.
     pub iter: usize,
     /// Cloning `network` and extending it with accumulated security
@@ -299,6 +322,14 @@ pub struct SecurityIterationReport {
     pub n_branch_violations: usize,
     /// HVDC N-1 violations observed in this iteration's screen.
     pub n_hvdc_violations: usize,
+    /// New/unconstrained base-case branch thermal violations observed
+    /// in this iteration's screen. If non-zero, the iteration adds N-0
+    /// PTDF flowgate cuts first and defers N-1 separation until the next
+    /// solve. Base violations that already have active cuts are not
+    /// counted here, so unavoidable/slacked N-0 cuts do not hold the
+    /// security loop hostage.
+    #[serde(default)]
+    pub n_base_branch_violations: usize,
     /// Worst branch-outage thermal violation in p.u. (None when no
     /// violations were found).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,6 +338,54 @@ pub struct SecurityIterationReport {
     /// violations were found).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hvdc_violation_pu: Option<f64>,
+    /// Worst base-case branch thermal violation in p.u. (None when no
+    /// base-case violations were found).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_base_branch_violation_pu: Option<f64>,
+    /// Effective new-cut cap used for this iteration after applying
+    /// the fixed/adaptive cut-selection policy. `0` on converged
+    /// iterations that add no cuts.
+    #[serde(default)]
+    pub cut_cap: usize,
+    /// Number of branch-violation candidates retained after bounded
+    /// severity screening. This can be smaller than
+    /// `n_branch_violations` when the candidate list was capped to
+    /// avoid materializing every violated pair.
+    #[serde(default)]
+    pub retained_branch_candidates: usize,
+    /// Number of HVDC-violation candidates available for cut selection.
+    #[serde(default)]
+    pub retained_hvdc_candidates: usize,
+    /// Number of base-case branch violation candidates retained after
+    /// bounded severity screening.
+    #[serde(default)]
+    pub retained_base_branch_candidates: usize,
+    /// Base-case branch cuts added by this iteration.
+    #[serde(default)]
+    pub selected_base_branch_cuts: usize,
+    /// Branch cuts added by this iteration.
+    #[serde(default)]
+    pub selected_branch_cuts: usize,
+    /// HVDC cuts added by this iteration.
+    #[serde(default)]
+    pub selected_hvdc_cuts: usize,
+    /// Per-period cut counts selected in this iteration. Empty on
+    /// converged iterations and old reports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_cuts_by_period: Vec<SecurityPeriodCutSummary>,
+    /// Highest-severity branch cuts selected in this iteration. Capped
+    /// to a small diagnostic sample so reports stay compact on large
+    /// networks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_selected_branch_cuts: Vec<SelectedBranchSecurityCut>,
+    /// Highest-severity base-case branch cuts selected in this
+    /// iteration. Capped to a small diagnostic sample.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_selected_base_branch_cuts: Vec<SelectedBaseBranchSecurityCut>,
+    /// Highest-severity HVDC cuts selected in this iteration. Capped to
+    /// a small diagnostic sample.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_selected_hvdc_cuts: Vec<SelectedHvdcSecurityCut>,
     /// Cuts added by this iteration (branch + HVDC, capped by
     /// `max_cuts_per_iteration`). `0` on the converged iteration.
     pub new_cuts: usize,
@@ -335,6 +414,75 @@ pub struct SecurityIterationReport {
     /// should stabilize across iters).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sys_row_loss_telemetry: Option<SecurityIterationLossTelemetry>,
+}
+
+/// Per-period summary of cuts selected during one SCUC security
+/// iteration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SecurityPeriodCutSummary {
+    pub period: usize,
+    #[serde(default)]
+    pub selected_base_branch_cuts: usize,
+    #[serde(default)]
+    pub selected_branch_cuts: usize,
+    #[serde(default)]
+    pub selected_hvdc_cuts: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_selected_branch_severity_pu: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_selected_hvdc_severity_pu: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_selected_base_branch_severity_pu: Option<f64>,
+}
+
+/// Diagnostic identity for a base-case branch cut selected by the
+/// iterative security screener.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectedBaseBranchSecurityCut {
+    pub period: usize,
+    pub monitored_from_bus: u32,
+    pub monitored_to_bus: u32,
+    pub monitored_circuit: String,
+    pub severity_pu: f64,
+    pub limit_mw: f64,
+    /// `"upper"` when the positive monitored-flow limit was breached,
+    /// `"lower"` when the negative side was breached.
+    pub breach_side: String,
+}
+
+/// Diagnostic identity for a branch N-1 cut selected by the iterative
+/// security screener.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectedBranchSecurityCut {
+    pub period: usize,
+    pub outage_from_bus: u32,
+    pub outage_to_bus: u32,
+    pub outage_circuit: String,
+    pub monitored_from_bus: u32,
+    pub monitored_to_bus: u32,
+    pub monitored_circuit: String,
+    pub severity_pu: f64,
+    pub limit_mw: f64,
+    /// `"upper"` when the positive monitored-flow limit was breached,
+    /// `"lower"` when the negative side was breached.
+    pub breach_side: String,
+}
+
+/// Diagnostic identity for an HVDC-outage cut selected by the iterative
+/// security screener.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectedHvdcSecurityCut {
+    pub period: usize,
+    pub hvdc_link_idx: usize,
+    pub hvdc_link_name: String,
+    pub monitored_from_bus: u32,
+    pub monitored_to_bus: u32,
+    pub monitored_circuit: String,
+    pub severity_pu: f64,
+    pub limit_mw: f64,
+    /// `"upper"` when the positive monitored-flow limit was breached,
+    /// `"lower"` when the negative side was breached.
+    pub breach_side: String,
 }
 
 /// Per-period system-row loss telemetry attached to each
@@ -492,12 +640,11 @@ pub struct DispatchDiagnostics {
     /// for periods whose backend returns no trace.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ac_opf_stats: Vec<crate::sced::ac::AcOpfStats>,
-    /// Commitment (SCUC) MIP progress trace. Populated only when the
-    /// caller supplied a `mip_gap_schedule` on the commitment options
-    /// and the LP/MIP backend supports progress callbacks (Gurobi today).
-    /// Holds the schedule, per-event samples of `(time, incumbent, bound,
-    /// gap, target)`, and the final termination reason — intended for
-    /// post-mortem "gap vs time" analysis and schedule tuning.
+    /// Commitment (SCUC) MIP progress trace and post-solve telemetry.
+    /// HiGHS populates model-size / node / gap stats for every MIP solve;
+    /// per-event samples of `(time, incumbent, bound, gap, target)` are
+    /// populated when the caller supplied a `mip_gap_schedule` on the
+    /// commitment options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commitment_mip_trace: Option<surge_opf::backends::MipTrace>,
 }
@@ -1333,6 +1480,11 @@ impl DispatchPeriodResult {
     /// Per-period switched-shunt dispatch as `(control_id, bus_number, b_continuous_pu, b_rounded_pu)`.
     pub fn switched_shunt_dispatch(&self) -> &[(String, u32, f64, f64)] {
         &self.switched_shunt_dispatch
+    }
+
+    /// Branch service flags in network order, when a switching schedule was used.
+    pub fn cleared_branch_states(&self) -> &[bool] {
+        &self.branch_commitment_state
     }
 
     /// Per-period transformer tap dispatch as `(branch_idx, tap_continuous, tap_rounded)`.

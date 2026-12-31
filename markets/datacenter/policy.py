@@ -33,9 +33,9 @@ PERIOD_COUPLINGS = ("coupled", "sequential")
 class DataCenterPolicy:
     """Solver / formulation knobs for a datacenter SCUC solve.
 
-    Defaults run a time-coupled SCUC MIP with HiGHS. Switch to Gurobi
-    via ``lp_solver="gurobi"`` for larger fleets or tighter MIP gap
-    targets.
+    Defaults run a time-coupled SCUC MIP with built-in Xepa. Switch to
+    Gurobi via ``lp_solver="gurobi"`` or HiGHS via ``lp_solver="highs"``
+    if desired.
     """
 
     #: ``"optimize"`` (default) solves SCUC commitment endogenously.
@@ -51,7 +51,7 @@ class DataCenterPolicy:
     period_coupling: str = "coupled"
 
     #: LP/MIP solver backend.
-    lp_solver: str = "highs"
+    lp_solver: str = "xepa"
 
     #: Relative MIP optimality gap for the SCUC commitment optimizer.
     mip_rel_gap: float = 1e-3

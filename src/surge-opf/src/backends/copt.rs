@@ -94,8 +94,12 @@ mod impl_ {
     // uses `-o json`, this contaminates the JSON output.  We temporarily redirect
     // fd 1 to /dev/null around environment creation.
     #[cfg(unix)]
+    static COPT_STDOUT_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
     struct StdoutSuppressor {
         saved_fd: c_int,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     #[cfg(unix)]
@@ -103,12 +107,13 @@ mod impl_ {
         fn dup(fd: c_int) -> c_int;
         fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
         fn close(fd: c_int) -> c_int;
-        fn open(path: *const c_char, oflag: c_int) -> c_int;
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     }
 
     #[cfg(unix)]
     impl StdoutSuppressor {
         fn new() -> Option<Self> {
+            let lock = COPT_STDOUT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
             unsafe {
                 let saved = dup(1);
                 if saved < 0 {
@@ -118,7 +123,10 @@ mod impl_ {
                 if devnull >= 0 {
                     dup2(devnull, 1);
                     close(devnull);
-                    Some(Self { saved_fd: saved })
+                    Some(Self {
+                        saved_fd: saved,
+                        _lock: lock,
+                    })
                 } else {
                     close(saved);
                     None
@@ -587,10 +595,10 @@ mod impl_ {
         context: &str,
         rc: c_int,
     ) -> String {
-        if rc == ffi::COPT_RETCODE_LICENSE {
-            if let Some(msg) = copt_license_message(lib, env) {
-                return format!("{context} failed (rc={rc}): {msg}");
-            }
+        if rc == ffi::COPT_RETCODE_LICENSE
+            && let Some(msg) = copt_license_message(lib, env)
+        {
+            return format!("{context} failed (rc={rc}): {msg}");
         }
         format!("{context} failed (rc={rc})")
     }
@@ -601,7 +609,7 @@ mod impl_ {
     ///
     /// Loaded at runtime via libloading — no link-time dependency on libcopt.
     pub struct CoptLpSolver {
-        env: ffi::CoptEnvPtr,
+        env: std::sync::Mutex<ffi::CoptEnvPtr>,
         lib: Arc<CoptLib>,
     }
 
@@ -611,13 +619,19 @@ mod impl_ {
         }
     }
 
+    // SAFETY: `env` is serialized behind a `Mutex`, so no two threads ever
+    // invoke COPT C API routines against the same `copt_env` concurrently.
     unsafe impl Send for CoptLpSolver {}
     unsafe impl Sync for CoptLpSolver {}
 
     impl Drop for CoptLpSolver {
         fn drop(&mut self) {
-            unsafe {
-                (self.lib.COPT_DeleteEnv)(&mut self.env as *mut _);
+            if let Ok(mut guard) = self.env.lock()
+                && !guard.is_null()
+            {
+                unsafe {
+                    (self.lib.COPT_DeleteEnv)(&mut *guard as *mut _);
+                }
             }
         }
     }
@@ -640,7 +654,10 @@ mod impl_ {
                      Only COPT 8.x (libcopt.so) is supported."
                 ));
             }
-            Ok(Self { env, lib })
+            Ok(Self {
+                env: std::sync::Mutex::new(env),
+                lib,
+            })
         }
     }
 
@@ -654,7 +671,11 @@ mod impl_ {
         }
 
         fn solve(&self, prob: &SparseProblem, opts: &LpOptions) -> Result<LpResult, String> {
-            unsafe { lp_solve_inner(&self.lib, self.env, prob, opts) }
+            let env = self
+                .env
+                .lock()
+                .map_err(|_| "COPT LP environment mutex poisoned".to_string())?;
+            unsafe { lp_solve_inner(&self.lib, *env, prob, opts) }
         }
     }
 
@@ -856,7 +877,11 @@ mod impl_ {
                     let row = qi[k] as usize;
                     q_row_t.push(row as c_int);
                     q_col_t.push(j as c_int);
-                    q_val_t.push(qv[k] * 0.5);
+                    // Upper-triangular Q for 0.5*x'Qx: diagonal contributes 0.5*q_ii*x_i^2,
+                    // while each off-diagonal (i < j) already represents both (i,j) and (j,i)
+                    // (0.5*(q_ij + q_ji)*x_i*x_j = q_ij*x_i*x_j).
+                    let scale = if row == j { 0.5 } else { 1.0 };
+                    q_val_t.push(qv[k] * scale);
                 }
             }
 
@@ -978,7 +1003,7 @@ mod impl_ {
     ///
     /// Used by the SOCP-OPF QCQP path.  Falls back to Ipopt NLP when unavailable.
     pub struct CoptQcqpSolver {
-        env: ffi::CoptEnvPtr,
+        env: std::sync::Mutex<ffi::CoptEnvPtr>,
         lib: Arc<CoptLib>,
     }
 
@@ -988,13 +1013,19 @@ mod impl_ {
         }
     }
 
+    // SAFETY: `env` is serialized behind a `Mutex`, so no two threads ever
+    // invoke COPT C API routines against the same `copt_env` concurrently.
     unsafe impl Send for CoptQcqpSolver {}
     unsafe impl Sync for CoptQcqpSolver {}
 
     impl Drop for CoptQcqpSolver {
         fn drop(&mut self) {
-            unsafe {
-                (self.lib.COPT_DeleteEnv)(&mut self.env as *mut _);
+            if let Ok(mut guard) = self.env.lock()
+                && !guard.is_null()
+            {
+                unsafe {
+                    (self.lib.COPT_DeleteEnv)(&mut *guard as *mut _);
+                }
             }
         }
     }
@@ -1015,7 +1046,10 @@ mod impl_ {
                      Only COPT 8.x (libcopt.so) is supported."
                 ));
             }
-            Ok(Self { env, lib })
+            Ok(Self {
+                env: std::sync::Mutex::new(env),
+                lib,
+            })
         }
     }
 
@@ -1029,7 +1063,11 @@ mod impl_ {
             prob: &crate::backends::QcqpProblem,
             opts: &crate::backends::LpOptions,
         ) -> Result<crate::backends::QcqpResult, String> {
-            unsafe { qcqp_solve_inner(&self.lib, self.env, prob, opts) }
+            let env = self
+                .env
+                .lock()
+                .map_err(|_| "COPT QCQP environment mutex poisoned".to_string())?;
+            unsafe { qcqp_solve_inner(&self.lib, *env, prob, opts) }
         }
     }
 
@@ -1192,9 +1230,11 @@ mod impl_ {
             let mut q_val_t = Vec::with_capacity(n_q);
             for j in 0..base.n_col {
                 for k in (qs[j] as usize)..(qs[j + 1] as usize) {
+                    let row = qi[k] as usize;
                     q_row_t.push(qi[k]);
                     q_col_t.push(j as i32);
-                    q_val_t.push(qv[k] * 0.5);
+                    let scale = if row == j { 0.5 } else { 1.0 };
+                    q_val_t.push(qv[k] * scale);
                 }
             }
             let rc = COPT_SetQuadObj(
@@ -1877,7 +1917,9 @@ mod impl_ {
                     row_hi.as_ptr(),
                     init_x.as_ptr(),
                     opts.print_level,
-                    0.0_f64, // no time limit (NlpOptions has no time_limit field)
+                    opts.time_limit_secs
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(0.0_f64),
                     opts.tolerance,
                     opts.max_iterations as c_int,
                     &fns,

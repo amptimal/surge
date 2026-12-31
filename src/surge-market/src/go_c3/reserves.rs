@@ -29,7 +29,6 @@ use surge_network::market::{ReserveKind, ReserveOffer, ReserveProduct, ZonalRese
 
 use crate::reserves::{
     ReserveProductSpec, reactive_headroom_product, reserve_product_from_catalog,
-    zonal_requirement_from_largest_unit, zonal_requirement_from_load_fraction,
     zonal_requirement_from_series,
 };
 
@@ -42,10 +41,6 @@ pub(super) struct GoC3ReserveEntry {
     /// [`GoC3ReactiveZonalReserve`] that holds the zone's $/pu-h
     /// shortfall cost for this product.
     pub go_vio_cost_key: &'static str,
-    /// Optional field name on [`GoC3ActiveZonalReserve`] that holds
-    /// the zone's fraction coefficient (e.g. `REG_UP`, `SYN`). If
-    /// `Some`, the zonal requirement uses the fraction rule.
-    pub go_fraction_key: Option<&'static str>,
     /// Optional time-series key on [`GoC3ActiveReserveTimeSeries`] /
     /// [`GoC3ReactiveReserveTimeSeries`] that holds the zone's
     /// exogenous per-period requirement (pu). If `Some`, the zonal
@@ -63,48 +58,14 @@ pub(super) struct GoC3ReserveEntry {
     pub skip_for_producers: bool,
 }
 
-/// The canonical GO C3 reserve catalog.
-///
-/// The entries are populated from the standard canonical spec
-/// shorthands plus GO-C3-specific field accessors.
-///
-/// GO C3 uses a *cascaded* reserve-shortfall model (C3DataUtilities
-/// `evaluation.eval_prz_t_z_{rgu,scr,nsc}`): the residual unmet
-/// requirement from REG_UP carries into the SCR balance, and then into
-/// the NSC balance. Only direct SCR awards reduce SCR demand — REG_UP
-/// awards only help SCR if they over-provision REG_UP first (producing
-/// a negative carry-over). The generic catalog's `balance_products`
-/// substitution mechanism ("sum across listed products meets demand")
-/// doesn't model the cascade faithfully: the LP sees `SYN + REG_UP`
-/// awards as directly interchangeable at any level, so it allocates
-/// just enough REG_UP to meet REG_UP demand plus "enough SYN" to
-/// substitute into SCR — validator then scores a shortfall because
-/// from its perspective, REG_UP was just-met (no leftover) and SCR
-/// awards alone fall short. Strip `balance_products` for SYN and NSYN
-/// to force the LP to cover their demand directly, matching the
-/// validator's accounting. RAMPING_RESERVE_* products keep their
-/// balance_products because the validator's RRU/RRD evaluators add
-/// on/off awards together (not a cascade — see
-/// `evaluation.eval_prz_t_z_{rru,rrd}`), so the substitution pattern
-/// matches.
-fn goc3_cascade_synchronized() -> ReserveProductSpec {
-    let mut spec = ReserveProductSpec::synchronized();
-    spec.balance_products.clear();
-    spec
-}
-
-fn goc3_cascade_non_synchronized() -> ReserveProductSpec {
-    let mut spec = ReserveProductSpec::non_synchronized();
-    spec.balance_products.clear();
-    spec
-}
-
+/// The evaluator carries the signed regulation balance into spin and then
+/// non-spin. The canonical products include the cumulative awards on the
+/// left. `build_real_zone_requirements` supplies the cumulative right side.
 pub(super) fn catalog() -> Vec<GoC3ReserveEntry> {
     vec![
         GoC3ReserveEntry {
             canonical: ReserveProductSpec::regulation_up(),
             go_vio_cost_key: "REG_UP_vio_cost",
-            go_fraction_key: Some("REG_UP"),
             go_ts_key: None,
             device_cap_getter: |d| d.p_reg_res_up_ub,
             device_cost_ts_getter: |ts| ts.p_reg_res_up_cost.as_slice(),
@@ -113,25 +74,22 @@ pub(super) fn catalog() -> Vec<GoC3ReserveEntry> {
         GoC3ReserveEntry {
             canonical: ReserveProductSpec::regulation_down(),
             go_vio_cost_key: "REG_DOWN_vio_cost",
-            go_fraction_key: Some("REG_DOWN"),
             go_ts_key: None,
             device_cap_getter: |d| d.p_reg_res_down_ub,
             device_cost_ts_getter: |ts| ts.p_reg_res_down_cost.as_slice(),
             skip_for_producers: false,
         },
         GoC3ReserveEntry {
-            canonical: goc3_cascade_synchronized(),
+            canonical: ReserveProductSpec::synchronized(),
             go_vio_cost_key: "SYN_vio_cost",
-            go_fraction_key: Some("SYN"),
             go_ts_key: None,
             device_cap_getter: |d| d.p_syn_res_ub,
             device_cost_ts_getter: |ts| ts.p_syn_res_cost.as_slice(),
             skip_for_producers: false,
         },
         GoC3ReserveEntry {
-            canonical: goc3_cascade_non_synchronized(),
+            canonical: ReserveProductSpec::non_synchronized(),
             go_vio_cost_key: "NSYN_vio_cost",
-            go_fraction_key: Some("NSYN"),
             go_ts_key: None,
             device_cap_getter: |d| d.p_nsyn_res_ub,
             device_cost_ts_getter: |ts| ts.p_nsyn_res_cost.as_slice(),
@@ -140,7 +98,6 @@ pub(super) fn catalog() -> Vec<GoC3ReserveEntry> {
         GoC3ReserveEntry {
             canonical: ReserveProductSpec::ramping_up_online(),
             go_vio_cost_key: "RAMPING_RESERVE_UP_vio_cost",
-            go_fraction_key: None,
             go_ts_key: Some("RAMPING_RESERVE_UP"),
             device_cap_getter: |d| d.p_ramp_res_up_online_ub,
             device_cost_ts_getter: |ts| ts.p_ramp_res_up_online_cost.as_slice(),
@@ -149,7 +106,6 @@ pub(super) fn catalog() -> Vec<GoC3ReserveEntry> {
         GoC3ReserveEntry {
             canonical: ReserveProductSpec::ramping_up_offline(),
             go_vio_cost_key: "RAMPING_RESERVE_UP_vio_cost",
-            go_fraction_key: None,
             go_ts_key: Some("RAMPING_RESERVE_UP"),
             device_cap_getter: |d| d.p_ramp_res_up_offline_ub,
             device_cost_ts_getter: |ts| ts.p_ramp_res_up_offline_cost.as_slice(),
@@ -158,7 +114,6 @@ pub(super) fn catalog() -> Vec<GoC3ReserveEntry> {
         GoC3ReserveEntry {
             canonical: ReserveProductSpec::ramping_down_online(),
             go_vio_cost_key: "RAMPING_RESERVE_DOWN_vio_cost",
-            go_fraction_key: None,
             go_ts_key: Some("RAMPING_RESERVE_DOWN"),
             device_cap_getter: |d| d.p_ramp_res_down_online_ub,
             device_cost_ts_getter: |ts| ts.p_ramp_res_down_online_cost.as_slice(),
@@ -167,7 +122,6 @@ pub(super) fn catalog() -> Vec<GoC3ReserveEntry> {
         GoC3ReserveEntry {
             canonical: ReserveProductSpec::ramping_down_offline(),
             go_vio_cost_key: "RAMPING_RESERVE_DOWN_vio_cost",
-            go_fraction_key: None,
             go_ts_key: Some("RAMPING_RESERVE_DOWN"),
             device_cap_getter: |_d| 0.0,
             device_cost_ts_getter: |ts| ts.p_ramp_res_down_offline_cost.as_slice(),
@@ -176,7 +130,6 @@ pub(super) fn catalog() -> Vec<GoC3ReserveEntry> {
         GoC3ReserveEntry {
             canonical: ReserveProductSpec::reactive_up(),
             go_vio_cost_key: "REACT_UP_vio_cost",
-            go_fraction_key: None,
             go_ts_key: Some("REACT_UP"),
             device_cap_getter: |_d| 0.0,
             device_cost_ts_getter: |ts| ts.q_res_up_cost.as_slice(),
@@ -185,7 +138,6 @@ pub(super) fn catalog() -> Vec<GoC3ReserveEntry> {
         GoC3ReserveEntry {
             canonical: ReserveProductSpec::reactive_down(),
             go_vio_cost_key: "REACT_DOWN_vio_cost",
-            go_fraction_key: None,
             go_ts_key: Some("REACT_DOWN"),
             device_cap_getter: |_d| 0.0,
             device_cost_ts_getter: |ts| ts.q_res_down_cost.as_slice(),
@@ -204,6 +156,7 @@ pub(super) fn catalog() -> Vec<GoC3ReserveEntry> {
 pub(super) fn build_reserves(
     problem: &GoC3Problem,
     context: &GoC3Context,
+    fixed_load_mw: &HashMap<u32, Vec<f64>>,
     base_mva: f64,
     periods: usize,
     penalty_multiplier: f64,
@@ -261,6 +214,20 @@ pub(super) fn build_reserves(
         }
     }
 
+    // Use the same MW floors as the bus profiles. Dispatchable blocks
+    // represent only consumption above these floors. A bus can belong
+    // to several zones, each of which counts its entire load.
+    let mut fixed_by_zone = HashMap::new();
+    for (&uid, buses) in &active_zone_buses {
+        let mut total = vec![0.; periods];
+        for series in buses.iter().filter_map(|bus| fixed_load_mw.get(bus)) {
+            for (value, mw) in total.iter_mut().zip(series) {
+                *value += mw;
+            }
+        }
+        fixed_by_zone.insert(uid, total);
+    }
+
     for entry in &entries {
         if !active_product_ids.contains(entry.canonical.id.as_str()) {
             continue;
@@ -302,6 +269,7 @@ pub(super) fn build_reserves(
                 problem,
                 &active_zone_uid_to_area,
                 &active_zone_buses,
+                &fixed_by_zone,
                 base_mva,
                 periods,
                 penalty_multiplier,
@@ -332,6 +300,7 @@ fn build_real_zone_requirements(
     problem: &GoC3Problem,
     zone_uid_to_area: &HashMap<&str, usize>,
     zone_buses: &HashMap<&str, Vec<u32>>,
+    fixed_by_zone: &HashMap<&str, Vec<f64>>,
     base_mva: f64,
     periods: usize,
     penalty_multiplier: f64,
@@ -352,30 +321,7 @@ fn build_real_zone_requirements(
             / base_mva.max(1.0);
         let participant_buses = zone_buses.get(zone.uid.as_str()).cloned();
 
-        let requirement = if let Some(fraction_key) = entry.go_fraction_key {
-            let sigma = zone_fraction(zone, fraction_key);
-            if sigma <= 0.0 {
-                continue;
-            }
-            match entry.canonical.id.as_str() {
-                "reg_up" | "reg_down" => Some(zonal_requirement_from_load_fraction(
-                    area_id,
-                    entry.canonical.id.clone(),
-                    sigma,
-                    periods,
-                    participant_buses,
-                    shortfall,
-                )),
-                "syn" | "nsyn" => Some(zonal_requirement_from_largest_unit(
-                    area_id,
-                    entry.canonical.id.clone(),
-                    sigma,
-                    participant_buses,
-                    shortfall,
-                )),
-                _ => None,
-            }
-        } else if let Some(ts_key) = entry.go_ts_key {
+        let requirement = if let Some(ts_key) = entry.go_ts_key {
             let zone_ts = zone_ts_by_uid.get(zone.uid.as_str()).copied();
             let mut vals = vec![0.0; periods];
             if let Some(series) = zone_ts.map(|ts| ts_values_for_key(ts, ts_key)) {
@@ -395,7 +341,32 @@ fn build_real_zone_requirements(
                 None
             }
         } else {
-            None
+            // The evaluator clips only the charged shortfall. A surplus
+            // or deficit in an earlier product carries through unchanged,
+            // even when the next product's own fraction is zero.
+            let (load, peak) = match entry.canonical.id.as_str() {
+                "reg_up" => (zone.REG_UP, 0.),
+                "reg_down" => (zone.REG_DOWN, 0.),
+                "syn" => (zone.REG_UP, zone.SYN),
+                "nsyn" => (zone.REG_UP, zone.SYN + zone.NSYN),
+                _ => continue,
+            };
+            if load == 0. && peak == 0. {
+                continue;
+            }
+            let mut req = zonal_requirement_from_series(
+                area_id,
+                entry.canonical.id.clone(),
+                fixed_by_zone.get(zone.uid.as_str()).map_or_else(
+                    || vec![0.; periods],
+                    |series| series.iter().map(|mw| load * mw).collect(),
+                ),
+                participant_buses,
+                shortfall,
+            );
+            req.served_dispatchable_load_coefficient = (load > 0.).then_some(load);
+            req.largest_generator_dispatch_coefficient = (peak > 0.).then_some(peak);
+            Some(req)
         };
 
         if let Some(req) = requirement {
@@ -555,17 +526,6 @@ fn reactive_zone_vio_cost(zone: &GoC3ReactiveZonalReserve, key: &str) -> f64 {
 }
 
 #[allow(non_snake_case)]
-fn zone_fraction(zone: &GoC3ActiveZonalReserve, key: &str) -> f64 {
-    match key {
-        "REG_UP" => zone.REG_UP,
-        "REG_DOWN" => zone.REG_DOWN,
-        "SYN" => zone.SYN,
-        "NSYN" => zone.NSYN,
-        _ => 0.0,
-    }
-}
-
-#[allow(non_snake_case)]
 fn ts_values_for_key(ts: &GoC3ActiveReserveTimeSeries, key: &str) -> Vec<f64> {
     match key {
         "RAMPING_RESERVE_UP" => ts.RAMPING_RESERVE_UP.clone(),
@@ -575,5 +535,265 @@ fn ts_values_for_key(ts: &GoC3ActiveReserveTimeSeries, key: &str) -> Vec<f64> {
         "REG_UP" => ts.REG_UP.clone(),
         "REG_DOWN" => ts.REG_DOWN.clone(),
         _ => Vec::new(),
+    }
+}
+
+/// The AC model uses native pu quantities and the evaluator's actual
+/// shortfall prices, independently of any SCUC penalty multiplier.
+pub(super) fn ac_reserve_market(
+    problem: &GoC3Problem,
+    network: &surge_network::Network,
+    context: &GoC3Context,
+    request: &surge_dispatch::DispatchRequest,
+) -> Result<surge_opf::ac::horizon::reserves::Market, super::GoC3DispatchError> {
+    use surge_opf::ac::horizon::reserves::{Device, Market, Resource, Zone};
+    let periods = problem.time_series_input.general.time_periods;
+    let zone_indices: HashMap<_, _> = problem
+        .network
+        .active_zonal_reserve
+        .iter()
+        .enumerate()
+        .map(|(i, z)| (z.uid.as_str(), i))
+        .collect();
+    let by_bus: HashMap<_, Vec<_>> = problem
+        .network
+        .bus
+        .iter()
+        .map(|b| {
+            (
+                b.uid.as_str(),
+                b.active_reserve_uids
+                    .iter()
+                    .filter_map(|id| zone_indices.get(id.as_str()).copied())
+                    .collect(),
+            )
+        })
+        .collect();
+    let zones = problem
+        .network
+        .active_zonal_reserve
+        .iter()
+        .map(|z| {
+            let series = problem
+                .time_series_input
+                .active_zonal_reserve
+                .iter()
+                .find(|r| r.uid == z.uid);
+            Zone {
+                id: z.uid.clone(),
+                regulation: [z.REG_UP, z.REG_DOWN],
+                contingency: [z.SYN, z.NSYN],
+                penalties: [
+                    z.REG_UP_vio_cost,
+                    z.REG_DOWN_vio_cost,
+                    z.SYN_vio_cost,
+                    z.NSYN_vio_cost,
+                    z.RAMPING_RESERVE_UP_vio_cost,
+                    z.RAMPING_RESERVE_DOWN_vio_cost,
+                ],
+                ramp: (0..periods)
+                    .map(|t| {
+                        [
+                            series
+                                .and_then(|s| s.RAMPING_RESERVE_UP.get(t))
+                                .copied()
+                                .unwrap_or_default(),
+                            series
+                                .and_then(|s| s.RAMPING_RESERVE_DOWN.get(t))
+                                .copied()
+                                .unwrap_or_default(),
+                        ]
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    let schedules: HashMap<_, _> = problem
+        .time_series_input
+        .simple_dispatchable_device
+        .iter()
+        .map(|s| (s.uid.as_str(), s))
+        .collect();
+    let generators: HashMap<_, _> = network
+        .generators
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (g.id.as_str(), i))
+        .collect();
+    let mut blocks_by_uid: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, d) in request.market().dispatchable_loads.iter().enumerate() {
+        if let Some(group) = d.reserve_group.as_deref() {
+            blocks_by_uid.entry(group).or_default().push(i);
+        }
+    }
+    let mut devices = Vec::new();
+    for d in &problem.network.simple_dispatchable_device {
+        let ts = schedules.get(d.uid.as_str()).ok_or_else(|| {
+            super::GoC3DispatchError::Export(format!("missing reserve series for {}", d.uid))
+        })?;
+        let resource = if d.device_type == GoC3DeviceType::Consumer {
+            Resource::Demand {
+                blocks: blocks_by_uid.remove(d.uid.as_str()).unwrap_or_default(),
+                fixed: context
+                    .device_fixed_p_series_pu
+                    .get(&d.uid)
+                    .cloned()
+                    .unwrap_or_else(|| ts.p_lb.clone()),
+            }
+        } else {
+            let &i = generators.get(d.uid.as_str()).ok_or_else(|| {
+                super::GoC3DispatchError::Export(format!("missing reserve producer {}", d.uid))
+            })?;
+            Resource::Generator(i)
+        };
+        let prices = (0..periods)
+            .map(|t| {
+                [
+                    &ts.p_reg_res_up_cost,
+                    &ts.p_reg_res_down_cost,
+                    &ts.p_syn_res_cost,
+                    &ts.p_nsyn_res_cost,
+                    &ts.p_ramp_res_up_online_cost,
+                    &ts.p_ramp_res_down_online_cost,
+                    &ts.p_ramp_res_up_offline_cost,
+                    &ts.p_ramp_res_down_offline_cost,
+                ]
+                .map(|v| v.get(t).copied().unwrap_or_default())
+            })
+            .collect();
+        devices.push(Device {
+            id: match &resource {
+                Resource::Demand { blocks, .. } if !blocks.is_empty() => {
+                    request.market().dispatchable_loads[blocks[0]]
+                        .resource_id
+                        .clone()
+                }
+                _ => d.uid.clone(),
+            },
+            resource,
+            zones: by_bus.get(d.bus.as_str()).cloned().unwrap_or_default(),
+            lower: ts.p_lb.clone(),
+            upper: ts.p_ub.clone(),
+            prices,
+            limits: [
+                d.p_reg_res_up_ub,
+                d.p_reg_res_down_ub,
+                d.p_syn_res_ub,
+                d.p_nsyn_res_ub,
+                d.p_ramp_res_up_online_ub,
+                d.p_ramp_res_down_online_ub,
+                d.p_ramp_res_up_offline_ub,
+                d.p_ramp_res_down_offline_ub,
+            ],
+        });
+    }
+    Ok(Market { devices, zones })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::go_c3::bus_profiles::aggregate_consumer_bus_profiles;
+    use surge_network::market::QualificationRule;
+
+    fn market() -> (Vec<ReserveProduct>, Vec<ZonalReserveRequirement>) {
+        let problem: GoC3Problem = serde_json::from_value(serde_json::json!({
+            "network": {
+                "general": {"base_norm_mva": 50.0},
+                "bus": [
+                    {"uid":"a","active_reserve_uids":["both","fixed"]},
+                    {"uid":"b","active_reserve_uids":["both","flex"]}
+                ],
+                "simple_dispatchable_device": [
+                    {"uid":"f","bus":"a","device_type":"consumer"},
+                    {"uid":"v","bus":"b","device_type":"consumer"}
+                ],
+                "active_zonal_reserve": [
+                    {"uid":"both","REG_UP":0.25,"REG_DOWN":0.5,"SYN":1.0,"NSYN":0.5,
+                    "REG_UP_vio_cost":100.0,"REG_DOWN_vio_cost":100.0,
+                    "SYN_vio_cost":500.0,"NSYN_vio_cost":250.0},
+                    {"uid":"fixed","REG_UP":0.25,"SYN_vio_cost":500.0,"NSYN_vio_cost":250.0},
+                    {"uid":"flex","REG_UP":0.5,"SYN":1.0,"NSYN_vio_cost":250.0}
+                ]
+            },
+            "time_series_input": {
+                "general":{"time_periods":2,"interval_duration":[0.25,1.0]},
+                "simple_dispatchable_device":[
+                    {"uid":"f","p_lb":[2.0,3.0],"p_ub":[2.0,3.0]},
+                    {"uid":"v","p_lb":[0.0,0.0],"p_ub":[2.0,2.0]}
+                ]
+            },
+            "reliability":{}
+        }))
+        .unwrap();
+        let context = GoC3Context {
+            bus_uid_to_number: HashMap::from([("a".into(), 10), ("b".into(), 20)]),
+            reserve_product_ids: ["reg_up", "reg_down", "syn", "nsyn"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        };
+        let profiles = aggregate_consumer_bus_profiles(&problem, &context, &Default::default());
+        build_reserves(&problem, &context, &profiles.p_by_bus, 50., 2, 1.)
+    }
+
+    #[test]
+    fn cumulative_requirements_use_fixed_mw_and_served_blocks_once() {
+        let (products, rows) = market();
+        let row = |id: &str| {
+            rows.iter()
+                .find(|r| r.zone_id == 1 && r.product_id == id)
+                .unwrap()
+        };
+        assert_eq!(
+            row("reg_up").per_period_mw.as_deref(),
+            Some(&[25., 37.5][..])
+        );
+        assert_eq!(
+            row("reg_down").per_period_mw.as_deref(),
+            Some(&[50., 75.][..])
+        );
+        assert_eq!(
+            row("reg_down").served_dispatchable_load_coefficient,
+            Some(0.5)
+        );
+        // 100 MW fixed plus 40 MW served, with an 80 MW largest generator.
+        let rhs = |r: &ZonalReserveRequirement| {
+            r.per_period_mw.as_ref().unwrap()[0]
+                + r.served_dispatchable_load_coefficient.unwrap() * 40.
+                + r.largest_generator_dispatch_coefficient.unwrap_or_default() * 80.
+        };
+        assert_eq!(rhs(row("reg_up")), 35.);
+        assert_eq!(rhs(row("syn")), 115.);
+        assert_eq!(rhs(row("nsyn")), 155.);
+        assert_eq!(row("nsyn").shortfall_cost_per_unit, Some(5.));
+        let product = |id: &str| products.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(product("syn").balance_products, ["reg_up"]);
+        assert_eq!(product("nsyn").balance_products, ["reg_up", "syn"]);
+        assert!(matches!(
+            product("nsyn").qualification,
+            QualificationRule::OfflineQuickStart
+        ));
+    }
+
+    #[test]
+    fn overlapping_zones_keep_carried_requirements_at_zero_own_fraction() {
+        let (_, rows) = market();
+        for id in ["syn", "nsyn"] {
+            let fixed = rows
+                .iter()
+                .find(|r| r.zone_id == 2 && r.product_id == id)
+                .unwrap();
+            assert_eq!(fixed.per_period_mw.as_deref(), Some(&[25., 37.5][..]));
+            assert_eq!(fixed.largest_generator_dispatch_coefficient, None);
+            assert_eq!(fixed.participant_bus_numbers.as_deref(), Some(&[10][..]));
+        }
+        let flex = rows
+            .iter()
+            .find(|r| r.zone_id == 3 && r.product_id == "nsyn")
+            .unwrap();
+        assert_eq!(flex.per_period_mw.as_deref(), Some(&[0., 0.][..]));
+        assert_eq!(flex.served_dispatchable_load_coefficient, Some(0.5));
+        assert_eq!(flex.largest_generator_dispatch_coefficient, Some(1.));
     }
 }

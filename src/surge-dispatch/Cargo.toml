@@ -34,8 +34,9 @@ arrow-array = { version = "57.3.0", optional = true }
 arrow-schema = { version = "57.3.0", optional = true }
 
 [features]
-default = []
+default = ["xepa"]
 parquet = ["dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
+xepa = ["surge-opf/xepa"]
 
 [dev-dependencies]
 anyhow.workspace = true

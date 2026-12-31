@@ -155,18 +155,21 @@ pub fn parse_str(content: &str) -> Result<Network, UcteError> {
                 //   Position 25:  space
                 //   Position 26+: numeric fields (Vm kV, Va deg, Pd, Qd, Pg, Qg, ...)
 
-                if raw.len() < 8 {
+                let char_byte_idx = |s: &str, char_pos: usize| -> Option<usize> {
+                    s.char_indices().nth(char_pos).map(|(b, _)| b)
+                };
+                let Some(split8) = char_byte_idx(raw, 8) else {
                     continue;
-                }
+                };
 
-                let node_id = raw[..8].trim().to_string();
+                let node_id = raw[..split8].trim().to_string();
                 if node_id.is_empty() {
                     continue;
                 }
 
                 // Detect format by testing whether field at offset 9 looks like
                 // the beginning of a float (simple format) or text (full UCTE format).
-                let parts: Vec<&str> = raw[8..].split_whitespace().collect();
+                let parts: Vec<&str> = raw[split8..].split_whitespace().collect();
                 if parts.is_empty() {
                     continue;
                 }
@@ -178,8 +181,8 @@ pub fn parse_str(content: &str) -> Result<Network, UcteError> {
                     // Full UCTE-DEF fixed-width format
                     let status = parse_required_digit_at(raw, 22, line_num, "status")?;
                     let node_type_code = parse_required_digit_at(raw, 24, line_num, "node_type")?;
-                    let numeric: Vec<&str> = if raw.len() > 26 {
-                        raw[26..].split_whitespace().collect()
+                    let numeric: Vec<&str> = if let Some(split26) = char_byte_idx(raw, 26) {
+                        raw[split26..].split_whitespace().collect()
                     } else {
                         vec![]
                     };

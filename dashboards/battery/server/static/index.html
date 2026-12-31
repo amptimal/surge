@@ -13,6 +13,13 @@
 <body>
 
 <nav class="top-nav">
+  <button class="drawer-open-btn" id="drawer-open-btn" type="button" aria-label="Open configuration">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <line x1="4" y1="7" x2="20" y2="7"></line>
+      <line x1="4" y1="12" x2="20" y2="12"></line>
+      <line x1="4" y1="17" x2="20" y2="17"></line>
+    </svg>
+  </button>
   <a class="nav-logo" href="/">
     <svg width="22" height="22" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <circle cx="256" cy="256" r="180" fill="none" stroke="#a78bfa" stroke-width="32"/>
@@ -48,9 +55,9 @@
   <div class="mode-hint" id="mode-hint"></div>
   <div class="solve-bar-right">
     <div id="solve-status" class="solve-status">ready</div>
-    <div class="mc-group" title="Monte Carlo over per-period price distributions">
+    <div class="mc-group" title="Monte Carlo over per-period price distributions (max 10 runs, ≤500 periods per run)">
       <label>Runs</label>
-      <input type="number" id="inp-mc-n" min="2" max="500" step="1" value="10">
+      <input type="number" id="inp-mc-n" min="2" max="10" step="1" value="10">
       <button id="btn-mc" class="ghost-btn-sm" type="button">🎲 Run</button>
     </div>
     <div class="net-rev-wrap">
@@ -67,6 +74,8 @@
   <span id="error-banner-text"></span>
   <button id="error-banner-close" class="error-banner-close" aria-label="Dismiss">×</button>
 </div>
+
+<div class="drawer-backdrop" id="drawer-backdrop" aria-hidden="true"></div>
 
 <main class="shell">
 

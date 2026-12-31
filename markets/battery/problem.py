@@ -66,26 +66,7 @@ from surge.market import (
 )
 
 
-def _decouple_product(p: ReserveProductDef) -> ReserveProductDef:
-    """Strip ``balance_products`` and ``shared_limit_products`` from a
-    standard ISO reserve product definition.
-
-    The ISO templates (e.g. SPINNING) declare that reg-up awards can
-    substitute for spin's zonal requirement (``balance_products =
-    ("reg_up",)``). In an ISO clearing engine that keeps the system
-    whole at minimum penalty, this is correct — a single MW of reg-up
-    is a higher-quality service that also covers spin demand. But for a
-    single-asset battery operator's price-taker view, the
-    substitution-ladder credits the same MW twice (it reduces *both*
-    reg-up and spin slack penalties), so the LP picks reg-up over spin
-    even when spin's per-product price is higher. The operator's
-    actual revenue is per-product price × award, with no
-    cross-coupling — so we strip the ladder before handing the products
-    to the LP. Cross-product physical headroom is still enforced by the
-    SCUC's cross-headroom row family (sums all Up-direction awards),
-    which doesn't depend on ``shared_limit_products``.
-    """
-    return dataclasses.replace(p, balance_products=(), shared_limit_products=())
+from markets._shared import decouple_reserve_product as _decouple_product
 
 
 # ---------------------------------------------------------------------------
@@ -319,12 +300,17 @@ class BatteryProblem:
 
     def build_network(
         self,
+        policy: BatteryPolicy | None = None,
         *,
-        dispatch_mode: str = "optimal_foresight",
+        dispatch_mode: str | None = None,
         initial_soc_override_mwh: float | None = None,
         period_index: int | None = None,
     ) -> Any:
         """Construct the single-bus surge.Network for this site.
+
+        Accepts ``policy`` per the :class:`surge.market.MarketProblem`
+        protocol; ``dispatch_mode`` overrides ``policy.dispatch_mode`` when
+        explicitly provided (defaults to ``"optimal_foresight"``).
 
         ``dispatch_mode``:
           * ``"optimal_foresight"`` — BESS uses cost-minimisation
@@ -339,6 +325,10 @@ class BatteryProblem:
         ``initial_soc_override_mwh`` is used by sequential mode to
         carry SOC forward from the previous period.
         """
+        if dispatch_mode is None:
+            dispatch_mode = (
+                policy.dispatch_mode if policy is not None else "optimal_foresight"
+            )
         import surge  # type: ignore
         from surge import StorageParams
 

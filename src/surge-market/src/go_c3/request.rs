@@ -105,6 +105,7 @@ pub fn build_dispatch_request(
     let (reserve_products, zonal_reserve_requirements) = build_reserves(
         problem,
         context,
+        &bus_profile_data.p_by_bus,
         base_mva,
         periods,
         policy.scuc_reserve_penalty_multiplier,
@@ -156,7 +157,18 @@ pub fn build_dispatch_request(
             continue;
         };
 
-        if is_zero_mw_producer(ts) {
+        // Zero dispatch is compatible with either commitment state. Only
+        // omit the UC data when status has no temporal or economic effect.
+        if is_zero_mw_producer(ts)
+            && device.in_service_time_lb == 0.
+            && device.down_time_lb == 0.
+            && device.startups_ub.is_empty()
+            && device.on_cost == 0.
+            && device.startup_cost == 0.
+            && device.shutdown_cost == 0.
+            && ts.on_status_lb.iter().all(|&v| v == 0.)
+            && ts.on_status_ub.iter().all(|&v| v == 1.)
+        {
             emit_zero_mw_producer(
                 device,
                 ts,
@@ -401,10 +413,10 @@ pub fn build_dispatch_request(
     // Security screening is DC-only — the canonical AC SCED stage
     // runs without contingency constraints and lets the outer
     // workflow re-invoke SCUC if security feedback is needed.
-    if matches!(formulation, Formulation::Dc) {
-        if let Some(security) = build_security_screening(problem, context, policy) {
-            network.security = Some(security);
-        }
+    if matches!(formulation, Formulation::Dc)
+        && let Some(security) = build_security_screening(problem, context, policy)
+    {
+        network.security = Some(security);
     }
     network.thermal_limits.enforce = !policy.disable_scuc_thermal_limits;
     network.ramping.enforcement = ConstraintEnforcement::Hard;
@@ -486,7 +498,14 @@ pub fn build_dispatch_request(
             ics.sort_by(|a, b| a.resource_id.cmp(&b.resource_id));
             let options = CommitmentOptions {
                 initial_conditions: ics,
-                warm_start_commitment: Vec::new(),
+                warm_start_commitment: policy
+                    .scuc_commitment_warm_start
+                    .iter()
+                    .map(|entry| ResourcePeriodCommitment {
+                        resource_id: entry.resource_id.clone(),
+                        periods: entry.periods.clone(),
+                    })
+                    .collect(),
                 time_limit_secs: policy.commitment_time_limit_secs,
                 mip_rel_gap: policy.commitment_mip_rel_gap,
                 mip_gap_schedule: policy.commitment_mip_gap_schedule.clone(),
@@ -512,20 +531,21 @@ pub fn build_dispatch_request(
         scuc_firm_bus_balance_slacks: policy.scuc_firm_bus_balance_slacks,
         scuc_firm_branch_thermal_slacks: policy.scuc_firm_branch_thermal_slacks,
         scuc_disable_bus_power_balance: policy.scuc_disable_bus_power_balance,
+        capture_model_diagnostics: policy.capture_model_diagnostics,
         ..DispatchRuntime::default()
     };
-    if matches!(formulation, Formulation::Ac) {
-        if let Some(vio) = &problem.network.violation_cost {
-            let base = base_mva.max(1.0);
-            let ac_opf = AcOpfOptions {
-                bus_active_power_balance_slack_penalty_per_mw: vio.p_bus_vio_cost / base,
-                bus_reactive_power_balance_slack_penalty_per_mvar: vio.q_bus_vio_cost / base,
-                thermal_limit_slack_penalty_per_mva: (vio.s_vio_cost / base)
-                    * policy.sced_thermal_penalty_multiplier,
-                ..AcOpfOptions::default()
-            };
-            runtime.ac_opf = Some(ac_opf);
-        }
+    if matches!(formulation, Formulation::Ac)
+        && let Some(vio) = &problem.network.violation_cost
+    {
+        let base = base_mva.max(1.0);
+        let ac_opf = AcOpfOptions {
+            bus_active_power_balance_slack_penalty_per_mw: vio.p_bus_vio_cost / base,
+            bus_reactive_power_balance_slack_penalty_per_mvar: vio.q_bus_vio_cost / base,
+            thermal_limit_slack_penalty_per_mva: (vio.s_vio_cost / base)
+                * policy.sced_thermal_penalty_multiplier,
+            ..AcOpfOptions::default()
+        };
+        runtime.ac_opf = Some(ac_opf);
     }
 
     // ── State ────────────────────────────────────────────────────────────
@@ -537,9 +557,9 @@ pub fn build_dispatch_request(
         },
     };
 
-    // AC dispatch requires period-by-period coupling (the AC kernel
-    // validates this invariant). DC defaults to time-coupled.
+    // Joint AC keeps the independent solves as initial points.
     let coupling = match formulation {
+        Formulation::Ac if policy.ac_sced_time_coupled => IntervalCoupling::TimeCoupled,
         Formulation::Ac => IntervalCoupling::PeriodByPeriod,
         Formulation::Dc => IntervalCoupling::TimeCoupled,
     };
@@ -656,20 +676,7 @@ fn build_producer_device(
     Option<GeneratorDerateProfile>,
     Option<GeneratorReserveOfferSchedule>,
 ) {
-    // Startup tiers: GO layout is [(cost_adjustment, max_offline_hours)] pairs.
-    let startup_pairs: Vec<(f64, f64)> = device
-        .startup_states
-        .iter()
-        .filter_map(|pair| {
-            if pair.len() < 2 {
-                None
-            } else {
-                Some((pair[1], pair[0]))
-            }
-        })
-        .collect();
-    let startup_tiers =
-        crate::commitment::startup_tiers_from_piecewise(device.startup_cost, &startup_pairs);
+    let startup_tiers = device.startup_tiers();
 
     let mut p_min = Vec::with_capacity(periods);
     let mut p_max = Vec::with_capacity(periods);
@@ -823,31 +830,28 @@ fn build_security_screening(
         // whose upfront LP growth scaled to millions of rows on
         // 562-contingency workloads (617-bus D1).
         embedding: SecurityEmbedding::IterativeScreening,
-        // Policy-controlled outer iteration cap. Default 5 is enough for
-        // typical N-1 convergence on GO-C3 cases (73-bus D1/345
-        // converges in 3, 617-bus D1/002 in 3); headroom above ~5
-        // usually means the cut sequence is cycling rather than
-        // converging, which is worth warning on rather than silently
-        // absorbing. Bump up (or down) via policy if a case
-        // legitimately needs it.
+        // Policy-controlled outer iteration cap. The GO C3 default keeps
+        // enough headroom for bounded severe-cut waves to converge on the
+        // hard 617-bus family without falling back to all-cuts model
+        // growth.
         max_iterations: policy.scuc_security_max_iterations,
         violation_tolerance_pu: 0.01,
-        // Policy-controlled per-iteration cut cap. Default 10_000 is
-        // matched to the preseed budget so post-solve screening can
-        // absorb a full structural wave of binding pairs in a single
-        // iteration. At this scale we trade iterative parsimony for
-        // wall-time convergence: the MIP carries a larger constant-row
-        // budget but iterates fewer times, which on 73-bus D1 cuts
-        // total SCUC wall by ~50% on contingency-active scenarios.
+        // Policy-controlled per-iteration cut cap. Default GO C3 policy
+        // keeps a 2.5k ceiling for huge observed violation waves, then
+        // adaptive selection drops to 1k targeted waves once the remaining
+        // violated set is below the threshold. That preserves the 617-bus
+        // hard-case win from severe 1k waves while avoiding under-reaction
+        // when a 2000-bus screen surfaces hundreds of thousands of pairs.
         max_cuts_per_iteration: policy.scuc_security_max_cuts_per_iteration,
         branch_contingencies,
         hvdc_contingencies,
         preseed_count_per_period: policy.scuc_security_preseed_count_per_period,
         preseed_method: if policy.scuc_security_preseed_count_per_period > 0 {
-            surge_dispatch::SecurityPreseedMethod::MaxLodfTopology
+            surge_dispatch::SecurityPreseedMethod::EconomicDispatchProxy
         } else {
             surge_dispatch::SecurityPreseedMethod::None
         },
+        base_preseed_count_per_period: policy.scuc_security_base_preseed_count_per_period,
         cut_strategy: match policy.scuc_security_cut_strategy {
             GoC3SecurityCutStrategy::Fixed => surge_dispatch::SecurityCutStrategy::Fixed,
             GoC3SecurityCutStrategy::Adaptive => surge_dispatch::SecurityCutStrategy::Adaptive,

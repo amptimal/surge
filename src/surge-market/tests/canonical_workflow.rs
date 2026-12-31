@@ -146,7 +146,10 @@ fn canonical_two_stage_workflow_commitment_and_pin_handoff() {
         );
         return;
     }
-    let network = surge_io::matpower::load(&case9_path).expect("load case9.m");
+    let mut network = surge_io::matpower::load(&case9_path).expect("load case9.m");
+    // Match the synthetic offer and commitment IDs in build_uc_request.
+    network.generators[0].id = "gen_cheap".into();
+    network.generators[1].id = "gen_expensive".into();
 
     let periods = 3;
     let model = DispatchModel::prepare(&network).expect("prepare DispatchModel");

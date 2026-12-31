@@ -22,6 +22,13 @@
 
   // ------------------------------------------------------------ DOM
   const $ = (id) => document.getElementById(id);
+  const escapeHtml = (s) =>
+    String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
 
   // Each x_t is the start time of period t and the value y_t holds for
   // the entire [x_t, x_{t+1}) interval — interpolated lines slope
@@ -174,12 +181,38 @@
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => activateTab(btn.dataset.tab));
     });
+    const isMobile = () => window.matchMedia("(max-width: 860px)").matches;
     const sidebarToggle = $("sidebar-toggle");
+    const shell = document.querySelector(".shell");
     if (sidebarToggle) {
       sidebarToggle.addEventListener("click", () => {
-        $("sidebar").classList.toggle("is-collapsed");
+        if (isMobile()) {
+          document.body.classList.remove("drawer-open");
+          return;
+        }
+        if (shell) shell.classList.toggle("sidebar-collapsed");
       });
     }
+    const drawerOpenBtn = $("drawer-open-btn");
+    if (drawerOpenBtn) {
+      drawerOpenBtn.addEventListener("click", () => {
+        document.body.classList.add("drawer-open");
+      });
+    }
+    const drawerBackdrop = $("drawer-backdrop");
+    if (drawerBackdrop) {
+      drawerBackdrop.addEventListener("click", () => {
+        document.body.classList.remove("drawer-open");
+      });
+    }
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && document.body.classList.contains("drawer-open")) {
+        document.body.classList.remove("drawer-open");
+      }
+    });
+    window.addEventListener("resize", () => {
+      if (!isMobile()) document.body.classList.remove("drawer-open");
+    });
     $("btn-add-tier").addEventListener("click", addTier);
   }
 
@@ -248,13 +281,20 @@
     bindFourCp(s.four_cp);
     bindPolicy(s.policy);
 
-    // Mode selectors
-    $("sel-commitment-mode").value = s.policy.commitment_mode;
-    $("sel-period-coupling").value = s.policy.period_coupling;
-    $("sel-lp-solver").value = s.policy.lp_solver;
-    [["sel-commitment-mode", "commitment_mode"], ["sel-period-coupling", "period_coupling"], ["sel-lp-solver", "lp_solver"]].forEach(
-      ([id, key]) => $(id).addEventListener("change", (e) => { STATE.scenario.policy[key] = e.target.value; }),
-    );
+    // Mode selectors. The lp-solver dropdown is intentionally absent
+    // in the public deployment (HiGHS is the only solver shipped); we
+    // keep the policy.lp_solver value the server returns.
+    const modeBindings = [
+      ["sel-commitment-mode", "commitment_mode"],
+      ["sel-period-coupling", "period_coupling"],
+      ["sel-lp-solver", "lp_solver"],
+    ];
+    modeBindings.forEach(([id, key]) => {
+      const el = $(id);
+      if (!el) return;
+      el.value = s.policy[key];
+      el.addEventListener("change", (e) => { STATE.scenario.policy[key] = e.target.value; });
+    });
   }
 
   function renderTiers(tiers) {
@@ -268,11 +308,11 @@
     row.className = "tier-row";
     row.innerHTML = `
       <div class="tier-head">
-        <input type="text" class="tier-id" value="${tier.tier_id}" placeholder="tier-id">
+        <input type="text" class="tier-id" value="${escapeHtml(tier.tier_id)}" placeholder="tier-id">
         <button class="tier-remove" type="button" aria-label="remove">×</button>
       </div>
-      <label class="field-row"><span class="field-label">Capacity <em>MW</em></span><input type="number" class="tier-mw" min="0" step="10" value="${tier.capacity_mw}"></label>
-      <label class="field-row"><span class="field-label">VOLL <em>$/MWh</em></span><input type="number" class="tier-voll" min="0" step="1" value="${tier.voll_per_mwh}"></label>
+      <label class="field-row"><span class="field-label">Capacity <em>MW</em></span><input type="number" class="tier-mw" min="0" step="10" value="${escapeHtml(tier.capacity_mw)}"></label>
+      <label class="field-row"><span class="field-label">VOLL <em>$/MWh</em></span><input type="number" class="tier-voll" min="0" step="1" value="${escapeHtml(tier.voll_per_mwh)}"></label>
     `;
     row.querySelector(".tier-id").addEventListener("change", (e) => {
       STATE.scenario.site.it_load.tiers[idx].tier_id = e.target.value || `tier_${idx}`;
@@ -440,8 +480,8 @@
       row.className = "as-row";
       row.innerHTML = `
         <input type="checkbox" checked>
-        <div class="as-name">${ap.title}</div>
-        <input type="number" min="0" step="0.5" value="${ap.price_forecast_per_mwh[0] ?? 0}" title="flat price ($/MWh)">
+        <div class="as-name">${escapeHtml(ap.title)}</div>
+        <input type="number" min="0" step="0.5" value="${escapeHtml(ap.price_forecast_per_mwh[0] ?? 0)}" title="flat price ($/MWh)">
       `;
       const [enable, , price] = row.querySelectorAll("input,div");
       const enableEl = row.querySelector('input[type="checkbox"]');
@@ -468,12 +508,24 @@
   }
 
   function bindPolicy(p) {
-    $("inp-mip-gap").value = p.mip_rel_gap;
-    $("inp-mip-time").value = p.mip_time_limit_secs;
-    $("inp-enforce-reserve").checked = !!p.enforce_reserve_capacity;
-    $("inp-mip-gap").addEventListener("change", (e) => { p.mip_rel_gap = Number(e.target.value); });
-    $("inp-mip-time").addEventListener("change", (e) => { p.mip_time_limit_secs = Number(e.target.value); });
-    $("inp-enforce-reserve").addEventListener("change", (e) => { p.enforce_reserve_capacity = e.target.checked; });
+    // Sidebar solver knobs are absent in the public deployment. Bind
+    // only what's present so removing the sidebar section doesn't
+    // throw on element-not-found.
+    const bindNum = (id, key) => {
+      const el = $(id);
+      if (!el) return;
+      el.value = p[key];
+      el.addEventListener("change", (e) => { p[key] = Number(e.target.value); });
+    };
+    const bindCheck = (id, key) => {
+      const el = $(id);
+      if (!el) return;
+      el.checked = !!p[key];
+      el.addEventListener("change", (e) => { p[key] = e.target.checked; });
+    };
+    bindNum("inp-mip-gap", "mip_rel_gap");
+    bindNum("inp-mip-time", "mip_time_limit_secs");
+    bindCheck("inp-enforce-reserve", "enforce_reserve_capacity");
   }
 
   // ------------------------------------------------------------ Solve
@@ -1621,7 +1673,7 @@
     const chartEl = $(opts.chartId);
     if (!chartEl) return;
     if (!opts.enabled || !Array.isArray(opts.values)) {
-      chartEl.innerHTML = `<div style="padding:1.2rem; color:var(--text-dim); font-size:0.8rem; text-align:center;">${opts.label} disabled — enable in the sidebar to forecast it.</div>`;
+      chartEl.innerHTML = `<div style="padding:1.2rem; color:var(--text-dim); font-size:0.8rem; text-align:center;">${escapeHtml(opts.label)} disabled — enable in the sidebar to forecast it.</div>`;
       return;
     }
     if (typeof window.EditableLineChart !== "function") {

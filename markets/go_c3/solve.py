@@ -20,9 +20,10 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from surge.market import run_market_solve
 
@@ -68,6 +69,48 @@ _AC_OPF_STAT_KEYS = (
     "final_mu",
     "converged",
 )
+
+
+def _effective_policy_for_problem(problem: GoC3Problem, policy: GoC3Policy) -> GoC3Policy:
+    """Apply solve-time defaults that depend on problem scale and solver.
+
+    HiGHS often needs an explicit MIP start on large / root-heavy SCUCs to
+    get any incumbent before the root LP work exhausts the useful wall budget.
+    Keep the cheap system-row short-horizon path unchanged, but turn the
+    warm-start pipeline back on for the hard root shapes we benchmark: per-bus
+    power balance, preseeded cuts, and long horizons.
+    """
+    if policy.lp_solver.lower() != "highs" or not policy.disable_scuc_warm_start:
+        return policy
+    if policy.scuc_commitment_warm_start:
+        logger.info(
+            "HiGHS SCUC root: keeping helper warm-start pipeline disabled "
+            "because an explicit commitment start is available"
+        )
+        return policy
+    if policy.scuc_copperplate or (policy.disable_scuc_thermal_limits and policy.disable_flowgates):
+        logger.info(
+            "HiGHS SCUC root: keeping helper warm-start pipeline disabled "
+            "for simplified surrogate commitment solve"
+        )
+        return policy
+    hard_root_shape = (
+        not policy.scuc_disable_bus_power_balance
+        or policy.scuc_security_preseed_count_per_period > 0
+        or policy.scuc_security_base_preseed_count_per_period > 0
+        or problem.periods >= 36
+    )
+    if not hard_root_shape:
+        return policy
+    logger.info(
+        "HiGHS SCUC root: enabling warm-start pipeline for hard root shape "
+        "(periods=%s, bus_power_balance=%s, preseed=%s, base_preseed=%s)",
+        problem.periods,
+        not policy.scuc_disable_bus_power_balance,
+        policy.scuc_security_preseed_count_per_period,
+        policy.scuc_security_base_preseed_count_per_period,
+    )
+    return replace(policy, disable_scuc_warm_start=False)
 
 
 @dataclass
@@ -132,13 +175,34 @@ def _extract_scuc_security_report(workflow_result: dict | None) -> dict | None:
                     "repair_theta_secs": entry.get("repair_theta_secs", 0.0),
                     "screen_secs": entry.get("screen_secs"),
                     "cut_build_secs": entry.get("cut_build_secs", 0.0),
+                    "cut_cap": entry.get("cut_cap"),
+                    "retained_branch_candidates": entry.get("retained_branch_candidates"),
+                    "retained_hvdc_candidates": entry.get("retained_hvdc_candidates"),
+                    "selected_branch_cuts": entry.get("selected_branch_cuts"),
+                    "selected_hvdc_cuts": entry.get("selected_hvdc_cuts"),
+                    "selected_cuts_by_period": entry.get("selected_cuts_by_period") or [],
+                    "top_selected_branch_cuts": entry.get("top_selected_branch_cuts") or [],
+                    "top_selected_hvdc_cuts": entry.get("top_selected_hvdc_cuts") or [],
                     "new_cuts": entry.get("new_cuts"),
                     "active_cuts": entry.get("active_cuts"),
                     "retired_cuts": entry.get("retired_cuts", 0),
+                    "n_base_branch_violations": entry.get("n_base_branch_violations", 0),
+                    "unconstrained_base_branch_violations": entry.get(
+                        "n_base_branch_violations", 0
+                    ),
                     "n_branch_violations": entry.get("n_branch_violations"),
                     "n_hvdc_violations": entry.get("n_hvdc_violations"),
+                    "max_base_branch_violation_pu": entry.get("max_base_branch_violation_pu"),
                     "max_branch_violation_pu": entry.get("max_branch_violation_pu"),
                     "max_hvdc_violation_pu": entry.get("max_hvdc_violation_pu"),
+                    "retained_base_branch_candidates": entry.get(
+                        "retained_base_branch_candidates", 0
+                    ),
+                    "selected_base_branch_cuts": entry.get("selected_base_branch_cuts", 0),
+                    "top_selected_base_branch_cuts": entry.get(
+                        "top_selected_base_branch_cuts"
+                    )
+                    or [],
                     "inner_mip_trace": trimmed_trace,
                     # System-row loss telemetry (None on `Static` mode or
                     # per-bus path). Surfaces realized vs blended total
@@ -156,11 +220,59 @@ def _extract_scuc_security_report(workflow_result: dict | None) -> dict | None:
             "converged": security.get("converged"),
             "last_branch_violations": security.get("last_branch_violations"),
             "last_hvdc_violations": security.get("last_hvdc_violations"),
+            "last_base_branch_violations": security.get("last_base_branch_violations", 0),
+            "last_unconstrained_base_branch_violations": security.get(
+                "last_base_branch_violations", 0
+            ),
             "max_branch_violation_pu": security.get("max_branch_violation_pu"),
             "max_hvdc_violation_pu": security.get("max_hvdc_violation_pu"),
+            "max_base_branch_violation_pu": security.get("max_base_branch_violation_pu"),
             "n_preseed_cuts": security.get("n_preseed_cuts", 0),
+            "n_base_preseed_cuts": security.get("n_base_preseed_cuts", 0),
             "setup_timings_secs": security.get("setup_timings_secs"),
             "per_iteration": per_iteration,
+        }
+    return None
+
+
+def _extract_scuc_model_diagnostic(workflow_result: dict | None) -> dict | None:
+    """Return a compact SCUC model diagnostic for root-performance runs."""
+    if not workflow_result:
+        return None
+    for stage in workflow_result.get("stages") or []:
+        if stage.get("stage_id") != "scuc":
+            continue
+        solution = stage.get("solution") or {}
+        diagnostics = solution.get("model_diagnostics") or []
+        if not diagnostics:
+            return None
+        for diag in diagnostics:
+            if diag.get("stage") == "scuc_commitment":
+                selected = diag
+                break
+        else:
+            selected = diagnostics[0]
+
+        families = selected.get("constraint_families") or []
+        by_rows = sorted(
+            (item for item in families if isinstance(item, dict)),
+            key=lambda item: item.get("n_rows") or 0,
+            reverse=True,
+        )
+        by_shadow = sorted(
+            (item for item in families if isinstance(item, dict)),
+            key=lambda item: abs(item.get("max_abs_shadow_price") or 0.0),
+            reverse=True,
+        )
+        active_penalties = selected.get("active_penalties") or []
+        return {
+            "stage": selected.get("stage"),
+            "model_stats": selected.get("model_stats"),
+            "solver_stats": selected.get("solver_stats"),
+            "largest_constraint_families": by_rows[:10],
+            "highest_shadow_constraint_families": by_shadow[:10],
+            "top_active_penalties": active_penalties[:20],
+            "n_active_penalties": len(active_penalties),
         }
     return None
 
@@ -189,11 +301,28 @@ def _extract_ac_opf_stats(workflow_result: dict | None) -> list[dict] | None:
     return None
 
 
+def _write_artifact(path: Path, payload: Any) -> None:
+    """Publish complete JSON and avoid a second full-size copy of large traces."""
+    data = json.dumps(payload)
+    chunk = 4 * 1024 * 1024
+    temp = path.with_suffix(".json.tmp")
+    try:
+        with temp.open("w", encoding="utf-8") as out:
+            for offset in range(0, len(data), chunk):
+                out.write(data[offset : offset + chunk])
+            out.write("\n")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def _run_pass(
     *,
     problem: GoC3Problem,
     policy: GoC3Policy,
     go_c3_native,
+    ac_feedback: Path | Literal["initial"] | None = None,
+    on_export: Callable[[], None] | None = None,
 ) -> _GoC3Outcome:
     """One pass of the canonical workflow.
 
@@ -205,7 +334,10 @@ def _run_pass(
     try:
         logger.info("Native solve: building canonical workflow")
         t0 = time.perf_counter()
-        wf = go_c3_native.build_workflow(problem, policy_dict)
+        if ac_feedback is None:
+            wf = go_c3_native.build_workflow(problem, policy_dict)
+        else:
+            wf = go_c3_native.build_workflow(problem, policy_dict, ac_feedback=ac_feedback)
         timings["build_workflow"] = time.perf_counter() - t0
         logger.info("Native solve: workflow stages %s", wf.stages())
 
@@ -242,12 +374,18 @@ def _run_pass(
             final_solution = wr["stages"][0]["solution"]
             dc_res = None
         else:
-            stage_idx = -1 if policy.ac_reconcile_mode == "ac_dispatch" else 0
+            stage_idx = (
+                -1
+                if policy.ac_reconcile_mode in ("ac_dispatch", "dc_dispatch")
+                else 0
+            )
             final_solution = wr["stages"][stage_idx]["solution"]
             dc_res = None
             if policy.ac_reconcile_mode == "ac_dispatch" and len(wr["stages"]) > 1:
                 dc_res = wr["stages"][0]["solution"]
 
+        if on_export is not None:
+            on_export()
         logger.info("Native solve: exporting solution")
         t0 = time.perf_counter()
         exp = go_c3_native.export(
@@ -285,7 +423,9 @@ def solve(
     workdir: Path,
     *,
     policy: GoC3Policy | None = None,
+    on_export: Callable[[], None] | None = None,
     label: str | None = None,
+    ac_feedback: Path | Literal["initial"] | None = None,
 ) -> dict[str, Any]:
     """Solve a GO C3 scenario and write the market artifacts to *workdir*.
 
@@ -293,6 +433,13 @@ def solve(
     :mod:`surge.market.go_c3`. One pass, no retries — operational
     workarounds (e.g. retry with a reactive-support pin) live in
     :mod:`benchmarks.go_c3.runner`.
+
+    Optional *ac_feedback* points to an earlier AC solution.json for this
+    problem or accepts ``"initial"`` for the input AC state.
+    Use a separate workdir so a failed trial preserves the incumbent.
+
+    If supplied, on_export runs once after the solver succeeds and before
+    conversion or file I/O begins. Failed solves do not signal export.
 
     Writes four files to *workdir*:
 
@@ -307,22 +454,26 @@ def solve(
     """
     import surge.market.go_c3 as go_c3_native
 
-    policy = policy or GoC3Policy()
+    policy = _effective_policy_for_problem(problem, policy or GoC3Policy())
 
     def build() -> _GoC3Outcome:
-        return _run_pass(problem=problem, policy=policy, go_c3_native=go_c3_native)
+        return _run_pass(
+            problem=problem,
+            policy=policy,
+            go_c3_native=go_c3_native,
+            ac_feedback=ac_feedback,
+            on_export=on_export,
+        )
 
     def artifacts_from(outcome: _GoC3Outcome, workdir: Path) -> dict[str, Path | None]:
         artifacts: dict[str, Path | None] = {"solve_log": workdir / "solve.log"}
         if outcome.exported is not None:
             solution_path = workdir / "solution.json"
-            solution_path.write_text(json.dumps(outcome.exported) + "\n", encoding="utf-8")
+            _write_artifact(solution_path, outcome.exported)
             artifacts["solution"] = solution_path
         if outcome.workflow_result is not None:
             wf_path = workdir / "workflow-result.json"
-            wf_path.write_text(
-                json.dumps(outcome.workflow_result) + "\n", encoding="utf-8"
-            )
+            _write_artifact(wf_path, outcome.workflow_result)
             artifacts["workflow_result"] = wf_path
         return artifacts
 
@@ -339,8 +490,11 @@ def solve(
             ),
             "scuc_mip_stats": _extract_scuc_mip_stats(wr),
             "scuc_security_report": _extract_scuc_security_report(wr),
+            "scuc_model_diagnostic": _extract_scuc_model_diagnostic(wr),
             "ac_opf_stats": _extract_ac_opf_stats(wr),
         }
+        if ac_feedback is not None:
+            extras["ac_feedback"] = str(ac_feedback)
         if wr is not None:
             extras["stage_timings_secs"] = [
                 {"stage_id": stage["stage_id"], "timings": stage.get("timings")}

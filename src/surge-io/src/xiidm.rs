@@ -913,12 +913,12 @@ fn parse_str(content: &str) -> Result<Network, Error> {
 
         // Resolve deferred loads
         for dl in deferred_loads {
-            if let Some(&bus) = mapping.connectivity_node_to_bus.get(&dl.cn_id) {
-                if dl.p0.abs() > 1e-10 || dl.q0.abs() > 1e-10 {
-                    let mut load = Load::new(bus, dl.p0, dl.q0);
-                    load.id = dl.id;
-                    network.loads.push(load);
-                }
+            if let Some(&bus) = mapping.connectivity_node_to_bus.get(&dl.cn_id)
+                && (dl.p0.abs() > 1e-10 || dl.q0.abs() > 1e-10)
+            {
+                let mut load = Load::new(bus, dl.p0, dl.q0);
+                load.id = dl.id;
+                network.loads.push(load);
             }
         }
 

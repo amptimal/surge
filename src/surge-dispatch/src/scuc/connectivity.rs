@@ -9,22 +9,12 @@
 //!   for every t ∈ T (and for every k ∈ K under contingency).
 //! ```
 //!
-//! This module provides two services:
-//!
-//!   1. `check_period_connectivity` — given a switching state (per-branch
-//!      `u^on_jt` vector), an optional outaged AC branch, and the per-period
-//!      network snapshot, return the cut set of branches whose addition would
-//!      re-connect the graph when it's currently disconnected, or `None` if
-//!      connected.
-//!
-//!   2. `build_connectivity_cut_row` — given a cut set of branch local
-//!      indices and a period, emit a `Σ u^on_jt ≥ 1` row over those
-//!      branches, ready to write into the SCUC LP triplets.
-//!
-//! The intended use is in the security iteration loop: after each MIP
-//! solve, the loop reads the per-period switching state from the
-//! solution, calls `check_period_connectivity`, and if any period is
-//! disconnected, calls `build_connectivity_cut_row` and re-solves.
+//! After each switching solve, build one `PeriodConnectivity` from each
+//! period's cleared network. Its bridge index checks the base case and
+//! every requested outage without rebuilding the graph. A disconnected
+//! case yields the open branches that can join separate components.
+//! `IndexedConnectivityCut` turns each nonempty set into an LP row
+//! requiring at least one of those branches to be on at that time.
 //!
 //! When `allow_branch_switching = false` (the default), the bounds
 //! layer pins every branch commitment to its static `in_service` flag
@@ -36,13 +26,107 @@ use std::collections::HashMap;
 use surge_network::Network;
 use surge_sparse::Triplet;
 
-/// Forward declaration of the type our caller already uses for island
-/// tracking. We don't need to manipulate it here, but we accept it as
-/// an opaque hint slot for future expansion.
-pub(super) struct IslandRefs;
+/// Lines that cannot be opened even with every other AC line closed.
+/// Each chord labels one fundamental cycle. A bridge has no labels.
+/// Two non-bridges form a cut pair iff their label lists are identical:
+/// every cycle is an XOR of fundamental cycles, so no cycle can then
+/// contain one without the other. Keep a line closed if its partner is
+/// a requested outage. Use exact lists to avoid probabilistic pinning.
+pub(super) fn required_branches(hours: &[Network], outages: &[usize]) -> Vec<bool> {
+    let Some(net) = hours.first() else {
+        return Vec::new();
+    };
+    let n = net.buses.len();
+    let m = net.branches.len();
+    // Only share bounds over a common all-in-service topology. Keep the
+    // existing per-period separation for changing or unavailable lines.
+    if n == 0
+        || hours.iter().any(|h| {
+            h.buses.len() != n
+                || h.branches.len() != m
+                || h.branches
+                    .iter()
+                    .zip(&net.branches)
+                    .any(|(a, b)| !a.in_service || (a.from_bus, a.to_bus) != (b.from_bus, b.to_bus))
+        })
+    {
+        return Vec::new();
+    }
+    let bus = net.bus_index_map();
+    let mut graph = vec![vec![]; n];
+    let mut endpoints = Vec::with_capacity(m);
+    for (i, b) in net.branches.iter().enumerate() {
+        let (Some(&u), Some(&v)) = (bus.get(&b.from_bus), bus.get(&b.to_bus)) else {
+            return Vec::new();
+        };
+        graph[u].push((v, i));
+        graph[v].push((u, i));
+        endpoints.push((u, v));
+    }
+    let mut parent = vec![usize::MAX; n];
+    let mut edge = vec![usize::MAX; n];
+    let mut depth = vec![0; n];
+    let mut tree = vec![false; m];
+    let mut queue = std::collections::VecDeque::from([0]);
+    parent[0] = 0;
+    while let Some(u) = queue.pop_front() {
+        for &(v, i) in &graph[u] {
+            if parent[v] == usize::MAX {
+                parent[v] = u;
+                edge[v] = i;
+                depth[v] = depth[u] + 1;
+                tree[i] = true;
+                queue.push_back(v);
+            }
+        }
+    }
+    if parent.contains(&usize::MAX) {
+        return Vec::new();
+    }
+    let mut labels = vec![Vec::new(); m];
+    // Bound preprocessing memory even for a long mesh with deep tree paths.
+    // Skipping presolve leaves the normal connectivity cuts in force.
+    let mut budget = m.saturating_mul(128);
+    for (i, (mut u, mut v)) in endpoints.into_iter().enumerate() {
+        if tree[i] {
+            continue;
+        }
+        labels[i].push(i);
+        while u != v {
+            if budget == 0 {
+                return Vec::new();
+            }
+            budget -= 1;
+            if depth[u] < depth[v] {
+                std::mem::swap(&mut u, &mut v);
+            }
+            labels[edge[u]].push(i);
+            u = parent[u];
+        }
+    }
+    let mut requested = vec![outages.is_empty(); m];
+    for &i in outages {
+        if i < m {
+            requested[i] = true;
+        }
+    }
+    let mut counts = HashMap::new();
+    for (s, &outage) in labels.iter().zip(&requested) {
+        if outage {
+            *counts.entry(s.as_slice()).or_insert(0usize) += 1;
+        }
+    }
+    labels
+        .iter()
+        .zip(requested)
+        .map(|(s, outage)| {
+            s.is_empty() || counts.get(s.as_slice()).copied().unwrap_or(0) > usize::from(outage)
+        })
+        .collect()
+}
 
 /// Result of a connectivity check on a single period.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ConnectivityCheck {
     /// The bus-branch graph on (buses, in-service AC branches under
     /// the given switching state) is connected.
@@ -55,10 +139,131 @@ pub(super) enum ConnectivityCheck {
     Disconnected { cut_set: Vec<usize> },
 }
 
+/// Index one cleared AC graph for every single-line contingency.
+/// Removing a bridge splits its DFS subtree from its original component.
+/// Discovery intervals let us test an open line against that split in O(1).
+pub(super) struct PeriodConnectivity {
+    disconnected: bool,
+    bridges: Vec<Option<std::ops::Range<usize>>>,
+    open: Vec<OpenLine>,
+}
+
+struct OpenLine {
+    branch: usize,
+    from: usize,
+    to: usize,
+    crosses_components: bool,
+}
+
+impl PeriodConnectivity {
+    pub(super) fn new(network: &Network, switching_state: &[bool]) -> Self {
+        let n = network.buses.len();
+        let buses = network.bus_index_map();
+        let mut graph = vec![Vec::new(); n];
+        let mut open = Vec::new();
+        for (edge, branch) in network.branches.iter().enumerate() {
+            let (Some(&u), Some(&v)) = (buses.get(&branch.from_bus), buses.get(&branch.to_bus))
+            else {
+                continue;
+            };
+            if switching_state
+                .get(edge)
+                .copied()
+                .unwrap_or(branch.in_service)
+            {
+                graph[u].push((v, edge));
+                graph[v].push((u, edge));
+            } else {
+                open.push((edge, u, v));
+            }
+        }
+        // Iterative DFS also handles long radial feeders. Skip only the
+        // incoming edge, so a parallel line still provides a return path.
+        let mut bridges = vec![None; network.branches.len()];
+        let mut entry = vec![usize::MAX; n];
+        let mut low = vec![0; n];
+        let mut component = vec![0; n];
+        let mut stack = Vec::new();
+        let mut clock = 0;
+        let mut roots = 0;
+        for root in 0..n {
+            if entry[root] != usize::MAX {
+                continue;
+            }
+            roots += 1;
+            entry[root] = clock;
+            low[root] = clock;
+            component[root] = root;
+            clock += 1;
+            stack.push((root, usize::MAX));
+            while let Some(&(u, incoming)) = stack.last() {
+                if let Some((v, edge)) = graph[u].pop() {
+                    if edge == incoming {
+                        continue;
+                    }
+                    if entry[v] == usize::MAX {
+                        entry[v] = clock;
+                        low[v] = clock;
+                        component[v] = root;
+                        clock += 1;
+                        stack.push((v, edge));
+                    } else {
+                        low[u] = low[u].min(entry[v]);
+                    }
+                } else {
+                    stack.pop();
+                    if let Some(&(parent, _)) = stack.last() {
+                        if low[u] > entry[parent] {
+                            bridges[incoming] = Some(entry[u]..clock);
+                        }
+                        low[parent] = low[parent].min(low[u]);
+                    }
+                }
+            }
+        }
+        let open = open
+            .into_iter()
+            .map(|(branch, u, v)| OpenLine {
+                branch,
+                from: entry[u],
+                to: entry[v],
+                crosses_components: component[u] != component[v],
+            })
+            .collect();
+        Self {
+            disconnected: roots > 1,
+            bridges,
+            open,
+        }
+    }
+
+    pub(super) fn check(&self, outage: Option<usize>) -> ConnectivityCheck {
+        let split = outage.and_then(|i| self.bridges.get(i)?.as_ref());
+        if !self.disconnected && split.is_none() {
+            return ConnectivityCheck::Connected;
+        }
+        let cut_set = self
+            .open
+            .iter()
+            .filter(|line| {
+                Some(line.branch) != outage
+                    && (line.crosses_components
+                        || split.is_some_and(|range| {
+                            range.contains(&line.from) != range.contains(&line.to)
+                        }))
+            })
+            .map(|line| line.branch)
+            .collect();
+        ConnectivityCheck::Disconnected { cut_set }
+    }
+}
+
+// Independent union-find reference for differential tests.
 /// Build the connected-components view of the bus-branch graph for a
 /// given period under the given switching state. The switching state
 /// is keyed by the LOCAL AC-branch index (position in
 /// `network.branches`). Returns the component label for each bus.
+#[cfg(test)]
 fn connected_components_under_switching(
     network: &Network,
     switching_state: &[bool],
@@ -123,25 +328,17 @@ fn connected_components_under_switching(
 /// (true = on, false = off) for branch `branch_local_idx` at the
 /// period being checked. The function compares against the network's
 /// static `in_service` flag for branches not present in the slice.
-pub(super) fn check_period_connectivity(
+#[cfg(test)]
+fn reference_connectivity(
     network: &Network,
     switching_state: &[bool],
     outaged_branch_idx: Option<usize>,
-    island_refs: Option<&IslandRefs>,
 ) -> ConnectivityCheck {
     let labels = connected_components_under_switching(network, switching_state, outaged_branch_idx);
     let n_bus = network.buses.len();
     if n_bus == 0 {
         return ConnectivityCheck::Connected;
     }
-
-    // Filter out buses that the LP solver is intentionally treating as
-    // disconnected (e.g. islanded buses with no demand and no
-    // generation that `island_refs` has already accepted as
-    // separate). The connectivity rule applies to the entire
-    // bus-branch graph; we mirror that here unless the caller hands us
-    // an explicit IslandRefs that already partitions the network.
-    let _ = island_refs; // placeholder; the present rule does not use it
 
     // The graph is connected iff every bus shares the label of bus 0.
     let root = labels[0];
@@ -298,6 +495,88 @@ mod tests {
         net.branches.push(br);
     }
 
+    #[test]
+    fn required_lines_match_independent_single_and_double_outages() {
+        let mut net = Network::new("cut pairs and parallel circuits");
+        for bus in 1..=6 {
+            add_bus(&mut net, bus);
+        }
+        for (u, v) in [
+            (1, 2),
+            (2, 1),
+            (2, 3),
+            (3, 4),
+            (4, 2),
+            (3, 5),
+            (5, 4),
+            (5, 6),
+        ] {
+            add_branch(&mut net, u, v, true);
+        }
+        let m = net.branches.len();
+        for mask in 1..(1 << (m - 1)) {
+            let outages: Vec<_> = (0..m).filter(|i| mask & (1 << i) != 0).collect();
+            let pins = required_branches(std::slice::from_ref(&net), &outages);
+            for opened in 0..m {
+                let mut state = vec![true; m];
+                state[opened] = false;
+                let disconnected = outages.iter().any(|&i| {
+                    reference_connectivity(&net, &state, Some(i)) != ConnectivityCheck::Connected
+                });
+                assert_eq!(pins[opened], disconnected, "{opened} {outages:?}");
+            }
+        }
+        net.branches[7].in_service = false;
+        assert!(required_branches(&[net], &[]).is_empty());
+    }
+
+    #[test]
+    fn indexed_outages_match_independent_components_and_cut_sets() {
+        let mut net = Network::new("parallel lines and islands");
+        for bus in 1..=5 {
+            add_bus(&mut net, bus);
+        }
+        for (from, to) in [(1, 2), (2, 1), (2, 3), (3, 1), (3, 4), (4, 5), (2, 5)] {
+            add_branch(&mut net, from, to, from != 2);
+        }
+        let m = net.branches.len();
+        for mask in 0..(1 << m) {
+            let state: Vec<_> = (0..m).map(|i| mask & (1 << i) != 0).collect();
+            for switches in [&state[..], &state[..m / 2], &[]] {
+                let index = PeriodConnectivity::new(&net, switches);
+                for outage in std::iter::once(None).chain((0..m).map(Some)) {
+                    assert_eq!(
+                        index.check(outage),
+                        reference_connectivity(&net, switches, outage),
+                        "mask={mask}, switches={switches:?}, outage={outage:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_outages_handle_long_radial_paths_without_recursion() {
+        let mut net = Network::new("long path");
+        for i in 1..=23_643 {
+            add_bus(&mut net, i);
+            if i > 1 {
+                add_branch(&mut net, i - 1, i, true);
+            }
+        }
+        add_branch(&mut net, 1, 23_643, false);
+        let index = PeriodConnectivity::new(&net, &[]);
+        assert_eq!(index.check(None), ConnectivityCheck::Connected);
+        for i in 0..23_642 {
+            assert_eq!(
+                index.check(Some(i)),
+                ConnectivityCheck::Disconnected {
+                    cut_set: vec![23_642]
+                }
+            );
+        }
+    }
+
     /// 4-bus diamond:
     ///   1 — 2
     ///   |   |
@@ -317,7 +596,7 @@ mod tests {
         add_branch(&mut net, 3, 4, true);
 
         let switching_state = vec![true, true, true, true];
-        let result = check_period_connectivity(&net, &switching_state, None, None);
+        let result = PeriodConnectivity::new(&net, &switching_state).check(None);
         assert!(matches!(result, ConnectivityCheck::Connected));
     }
 
@@ -338,7 +617,7 @@ mod tests {
         add_branch(&mut net, 3, 4, true); // branch 3
 
         let switching_state = vec![true, false, false, true];
-        let result = check_period_connectivity(&net, &switching_state, None, None);
+        let result = PeriodConnectivity::new(&net, &switching_state).check(None);
         match result {
             ConnectivityCheck::Disconnected { cut_set } => {
                 let mut sorted = cut_set;
@@ -361,7 +640,7 @@ mod tests {
         add_branch(&mut net, 1, 2, false);
 
         let switching_state = vec![false];
-        let result = check_period_connectivity(&net, &switching_state, None, None);
+        let result = PeriodConnectivity::new(&net, &switching_state).check(None);
         match result {
             ConnectivityCheck::Disconnected { cut_set } => {
                 // The single off branch IS in the cut set — turning it
@@ -379,7 +658,7 @@ mod tests {
         let mut net = Network::new("conn_one_bus");
         net.base_mva = 100.0;
         add_bus(&mut net, 1);
-        let result = check_period_connectivity(&net, &[], None, None);
+        let result = PeriodConnectivity::new(&net, &[]).check(None);
         assert!(matches!(result, ConnectivityCheck::Connected));
     }
 
@@ -399,7 +678,7 @@ mod tests {
         add_branch(&mut net, 2, 3, true); // branch 2 (switched off)
 
         let switching_state = vec![true, true, false];
-        let result = check_period_connectivity(&net, &switching_state, Some(1), None);
+        let result = PeriodConnectivity::new(&net, &switching_state).check(Some(1));
         match result {
             ConnectivityCheck::Disconnected { cut_set } => assert_eq!(cut_set, vec![2]),
             _ => panic!("expected disconnected, got {result:?}"),

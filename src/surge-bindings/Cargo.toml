@@ -11,10 +11,15 @@ description = "Surge CLI integration crate for the Surge power flow solver"
 keywords = ["power-systems", "cli", "power-flow", "solver"]
 categories = ["science", "simulation", "command-line-utilities"]
 publish = true
+exclude = ["src/bin/refresh_activsg_psse.rs"]
 
 [[bin]]
 name = "surge-solve"
 path = "src/main.rs"
+
+[features]
+default = ["xepa"]
+xepa = ["surge-opf/xepa"]
 
 [dependencies]
 surge-network.workspace = true

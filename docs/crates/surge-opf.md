@@ -60,7 +60,9 @@ subject to:
   S_f(V, theta) <= rating_a_f             (apparent power thermal limits)
 ```
 
-The NLP is solved using an interior-point method (Ipopt by default). Surge
+The NLP is solved using an interior-point method: Surge's built-in condensed
+4N×4N solver (**Surge-IPM**) runs by default on supported formulations, with
+transparent fallback to runtime-loaded backends (`COPT → Ipopt → Gurobi`). Surge
 provides the exact analytical Hessian of the Lagrangian to the NLP solver,
 enabling superlinear convergence. A quasi-Newton (L-BFGS) fallback is
 available via `exact_hessian = false`.
@@ -151,24 +153,26 @@ post-contingency.
 
 ## Solver Backends
 
-All solver backends are discovered at runtime via dynamic loading. No Cargo
-feature flags are needed.
+Xepa (LP/QP/MIP) and Surge-IPM (AC-OPF NLP) are compiled in by default with no
+external solver installation required. Optional external backends are discovered
+at runtime via dynamic loading (`libloading`).
 
 | Backend | Type | License | Use case |
 |---|---|---|---|
-| HiGHS | LP/QP/MIP | MIT | Default for DC-OPF, SCOPF, OTS |
-| Ipopt | NLP | EPL | Open-source AC-OPF backend and fallback |
-| Gurobi | LP/QP/MIP/NLP | Commercial | Optional high-performance alternative; native AC-OPF path supports the core model and now errors clearly on unsupported advanced features |
-| COPT | LP/QP/MIP/NLP | Commercial | Preferred AC-OPF NLP backend when available; Python wheels can bundle the shim |
-| CPLEX | LP/QP/MIP | Commercial | Optional alternative |
+| Xepa | LP/QP/MIP | PolyForm NC 1.0.0 | Built-in default for DC-OPF, SCOPF, OTS, dispatch |
+| Surge-IPM | NLP | PolyForm NC 1.0.0 | Built-in default for AC-OPF (parallel condensed 4N×4N IPM) |
+| HiGHS | LP/QP/MIP | MIT | Optional open-source LP/QP/MIP runtime backend |
+| Ipopt | NLP | EPL | Optional open-source NLP backend and fallback |
+| Gurobi | LP/QP/MIP/NLP | Commercial | Optional high-performance alternative; native AC-OPF path supports the core model and errors clearly on unsupported advanced features |
+| COPT | LP/QP/MIP/NLP | Commercial | Optional commercial LP/MIP/NLP backend; Python wheels can bundle the NLP shim |
+| CPLEX | LP/QP/MIP | Commercial | Optional commercial LP/QP/MIP alternative |
 
 **Canonical default policy:**
 
-- LP/QP problems (DC-OPF, DC-SCOPF, OTS): HiGHS unless overridden.
+- LP/QP/MIP problems (DC-OPF, DC-SCOPF, OTS, dispatch): built-in **Xepa** unless overridden (`Xepa → Gurobi → COPT → CPLEX → HiGHS`).
+- AC-OPF: built-in **Surge-IPM** by default on supported formulations, falling back to probed runtime backends (`COPT → Ipopt → Gurobi`) when unsupported or non-converged.
 - Generic NLP problems (AC-SCOPF, ORPD): best available runtime backend unless
   overridden. Current detection priority is COPT, then Ipopt.
-- AC-OPF: best available AC-OPF runtime backend unless overridden. Current
-  detection priority is COPT, then Ipopt, then Gurobi.
 - AC-OPF keeps explicit solver selections explicit. Under the implicit default
   policy only, the known `case6470rte` default-COPT miss is retried with Ipopt.
 

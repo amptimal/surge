@@ -3,9 +3,11 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use surge_network::Network;
-use surge_network::network::{BranchRatingCondition, Flowgate};
+use surge_network::network::{BranchRatingCondition, Flowgate, Load};
 use tracing::{debug, info, warn};
 
 use super::solve::{
@@ -14,6 +16,7 @@ use super::solve::{
 };
 use super::types::SecurityDispatchSpec;
 use crate::common::contingency::{ContingencyCut, ContingencyCutKind};
+use crate::common::costs::resolve_generator_economics_for_period;
 use crate::common::spec::{
     DispatchProblemSpec, ExplicitContingencyCase, ExplicitContingencyElement,
     ExplicitContingencyFlowgate,
@@ -21,7 +24,13 @@ use crate::common::spec::{
 use crate::dispatch::{CommitmentMode, RawDispatchSolution};
 use crate::error::ScedError;
 use crate::request::{SecurityCutStrategy, SecurityPreseedMethod};
-use crate::result::{SecurityDispatchMetadata, SecurityIterationReport, SecuritySetupTimings};
+use crate::result::{
+    SecurityDispatchMetadata, SecurityIterationReport, SecurityPeriodCutSummary,
+    SecuritySetupTimings, SelectedBaseBranchSecurityCut, SelectedBranchSecurityCut,
+    SelectedHvdcSecurityCut,
+};
+
+const MAX_REPORTED_SELECTED_CUTS: usize = 25;
 
 /// An HVDC security cut constraining a monitored branch flow under an HVDC link trip.
 ///
@@ -60,6 +69,14 @@ struct BranchSecurityViolation {
     breach_upper: bool,
 }
 
+#[derive(Debug, Clone)]
+struct BaseBranchViolation {
+    period: usize,
+    monitored_branch_idx: usize,
+    severity_pu: f64,
+    breach_upper: bool,
+}
+
 #[derive(Debug)]
 struct BranchViolationScreen {
     violations: Vec<BranchSecurityViolation>,
@@ -68,9 +85,24 @@ struct BranchViolationScreen {
 }
 
 #[derive(Debug)]
+struct BaseBranchViolationScreen {
+    violations: Vec<BaseBranchViolation>,
+    n_violations: usize,
+    max_violation_pu: Option<f64>,
+}
+
+#[derive(Debug)]
 struct BoundedBranchViolationSet {
     cap: usize,
     violations: Vec<BranchSecurityViolation>,
+    n_violations: usize,
+    max_violation_pu: Option<f64>,
+}
+
+#[derive(Debug)]
+struct BoundedBaseBranchViolationSet {
+    cap: usize,
+    violations: Vec<BaseBranchViolation>,
     n_violations: usize,
     max_violation_pu: Option<f64>,
 }
@@ -140,6 +172,71 @@ impl BoundedBranchViolationSet {
     }
 }
 
+impl BoundedBaseBranchViolationSet {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            violations: Vec::with_capacity(cap.min(1024)),
+            n_violations: 0,
+            max_violation_pu: None,
+        }
+    }
+
+    fn push(&mut self, violation: BaseBranchViolation) {
+        self.n_violations += 1;
+        self.max_violation_pu = Some(self.max_violation_pu.map_or(violation.severity_pu, |prev| {
+            prev.max(violation.severity_pu)
+        }));
+        if self.cap == 0 {
+            return;
+        }
+        self.violations.push(violation);
+        let prune_len = self.cap.saturating_mul(2).max(self.cap.saturating_add(1));
+        if self.violations.len() >= prune_len {
+            self.prune_to_cap();
+        }
+    }
+
+    fn merge(&mut self, mut other: Self) {
+        self.n_violations += other.n_violations;
+        self.max_violation_pu = match (self.max_violation_pu, other.max_violation_pu) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if self.cap == 0 {
+            return;
+        }
+        self.violations.append(&mut other.violations);
+        self.prune_to_cap();
+    }
+
+    fn finish(mut self) -> BaseBranchViolationScreen {
+        self.prune_to_cap();
+        self.violations
+            .sort_by(compare_base_branch_violation_severity_desc);
+        BaseBranchViolationScreen {
+            violations: self.violations,
+            n_violations: self.n_violations,
+            max_violation_pu: self.max_violation_pu,
+        }
+    }
+
+    fn prune_to_cap(&mut self) {
+        if self.cap == 0 {
+            self.violations.clear();
+            return;
+        }
+        if self.violations.len() <= self.cap {
+            return;
+        }
+        self.violations
+            .select_nth_unstable_by(self.cap, compare_base_branch_violation_severity_desc);
+        self.violations.truncate(self.cap);
+    }
+}
+
 fn compare_branch_violation_severity_desc(
     a: &BranchSecurityViolation,
     b: &BranchSecurityViolation,
@@ -149,8 +246,21 @@ fn compare_branch_violation_severity_desc(
         .unwrap_or(Ordering::Equal)
 }
 
+fn compare_base_branch_violation_severity_desc(
+    a: &BaseBranchViolation,
+    b: &BaseBranchViolation,
+) -> Ordering {
+    b.severity_pu
+        .partial_cmp(&a.severity_pu)
+        .unwrap_or(Ordering::Equal)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SecurityCutKey {
+    BaseBranch {
+        period: usize,
+        monitored_branch_idx: usize,
+    },
     Branch {
         period: usize,
         contingency_branch_idx: usize,
@@ -166,7 +276,9 @@ enum SecurityCutKey {
 impl SecurityCutKey {
     fn period(self) -> usize {
         match self {
-            SecurityCutKey::Branch { period, .. } | SecurityCutKey::Hvdc { period, .. } => period,
+            SecurityCutKey::BaseBranch { period, .. }
+            | SecurityCutKey::Branch { period, .. }
+            | SecurityCutKey::Hvdc { period, .. } => period,
         }
     }
 }
@@ -271,10 +383,17 @@ impl SecurityCutPool {
 
     fn remove_pair_for_key(
         key: SecurityCutKey,
+        base_constrained_pairs: &mut HashSet<(usize, usize)>,
         constrained_pairs: &mut HashSet<(usize, usize, usize)>,
         hvdc_constrained_pairs: &mut HashSet<(usize, usize, usize)>,
     ) {
         match key {
+            SecurityCutKey::BaseBranch {
+                period,
+                monitored_branch_idx,
+            } => {
+                base_constrained_pairs.remove(&(period, monitored_branch_idx));
+            }
             SecurityCutKey::Branch {
                 period,
                 contingency_branch_idx,
@@ -295,6 +414,7 @@ impl SecurityCutPool {
     fn retire_marked(
         &mut self,
         retire_indices: &HashSet<usize>,
+        base_constrained_pairs: &mut HashSet<(usize, usize)>,
         constrained_pairs: &mut HashSet<(usize, usize, usize)>,
         hvdc_constrained_pairs: &mut HashSet<(usize, usize, usize)>,
     ) -> usize {
@@ -306,7 +426,12 @@ impl SecurityCutPool {
         let mut retired_this_round = 0usize;
         for (idx, cut) in self.active.drain(..).enumerate() {
             if retire_indices.contains(&idx) {
-                Self::remove_pair_for_key(cut.key, constrained_pairs, hvdc_constrained_pairs);
+                Self::remove_pair_for_key(
+                    cut.key,
+                    base_constrained_pairs,
+                    constrained_pairs,
+                    hvdc_constrained_pairs,
+                );
                 retired_this_round += 1;
             } else {
                 retained.push_back(cut);
@@ -321,6 +446,7 @@ impl SecurityCutPool {
         &mut self,
         max_active_cuts: Option<usize>,
         cut_retire_after_rounds: Option<usize>,
+        base_constrained_pairs: &mut HashSet<(usize, usize)>,
         constrained_pairs: &mut HashSet<(usize, usize, usize)>,
         hvdc_constrained_pairs: &mut HashSet<(usize, usize, usize)>,
     ) -> usize {
@@ -356,8 +482,36 @@ impl SecurityCutPool {
             }
         }
 
-        self.retire_marked(&retire_indices, constrained_pairs, hvdc_constrained_pairs)
+        self.retire_marked(
+            &retire_indices,
+            base_constrained_pairs,
+            constrained_pairs,
+            hvdc_constrained_pairs,
+        )
     }
+}
+
+// A PTDF row can touch every offer in an interval. Counting those rows
+// like sparse angle cuts makes a refit much larger than the first solve.
+// Spend half of the observed spare time on proportional matrix growth,
+// reserving the rest for fill and changed barrier iteration counts. The
+// next screen still checks every monitored branch and outage.
+fn dense_cut_budget(
+    requested: usize,
+    nnz: Option<u64>,
+    injections: usize,
+    elapsed: f64,
+    limit: Option<f64>,
+) -> usize {
+    let (Some(nnz), Some(limit)) = (nnz, limit) else {
+        return requested;
+    };
+    if injections == 0 || nnz == 0 || elapsed <= 0. || !limit.is_finite() || limit <= 0. {
+        return requested;
+    }
+    // Ranged cuts may produce both upper and lower rows.
+    let room = (limit / elapsed - 1.).clamp(0., 1.) * 0.5;
+    requested.min(((room * nnz as f64 / (2. * injections as f64)) as usize).max(1))
 }
 
 fn effective_new_cut_cap(
@@ -414,6 +568,10 @@ struct HourlySecurityContext {
     /// (`rating_for(Emergency) / base`). `f64::INFINITY` when the branch
     /// has no valid rating — the screener then skips it (loop-invariant).
     monitored_limit_pu: Vec<f64>,
+    /// Parallel to `monitored`: base-case rating in p.u. (`rating_a /
+    /// base`). Used to separate N-0 PTDF cuts before N-1 cuts when the
+    /// system-row SCUC dispatch is not yet physically base feasible.
+    monitored_base_limit_pu: Vec<f64>,
     /// `branch_contingencies` values in insertion order — saves a
     /// `HashMap::values()` iter over a never-mutated map, and lets the
     /// screener pair each contingency with its precomputed `flow_k`.
@@ -423,7 +581,7 @@ struct HourlySecurityContext {
     contingency_b_dc: Vec<f64>,
     /// Parallel to `contingencies`: contingency branch's phase-shift rad.
     contingency_phase_shift_rad: Vec<f64>,
-    ptdf: surge_dc::PtdfRows,
+    ptdf: Arc<surge_dc::PtdfRows>,
     branch_contingencies: HashMap<usize, HourlyBranchContingency>,
     connectivity_contingency_branches: Vec<usize>,
     hvdc_contingencies: Vec<HourlyHvdcContingency>,
@@ -458,10 +616,53 @@ fn max_dense_ptdf_cache_bytes() -> Option<usize> {
     None
 }
 
-fn estimate_dense_ptdf_bytes(hourly_networks: &[Network]) -> usize {
-    let n_values: u128 = hourly_networks
+// The uniform slack weights depend only on the ordered buses. Branch
+// order matters because rows are addressed by index. Varying ratings
+// can change the monitored set even when the electrical grid is fixed.
+fn same_security_ptdf(a: &Network, b: &Network, min_rate: f64) -> bool {
+    a.base_mva == b.base_mva
+        && a.buses.len() == b.buses.len()
+        && a.branches.len() == b.branches.len()
+        && a.buses
+            .iter()
+            .zip(&b.buses)
+            .all(|(x, y)| x.number == y.number && x.bus_type == y.bus_type)
+        && a.branches.iter().zip(&b.branches).all(|(x, y)| {
+            x.from_bus == y.from_bus
+                && x.to_bus == y.to_bus
+                && x.in_service == y.in_service
+                && x.x == y.x
+                && x.effective_tap() == y.effective_tap()
+                && x.phase_shift_rad == y.phase_shift_rad
+                && (x.rating_a_mva > min_rate) == (y.rating_a_mva > min_rate)
+        })
+}
+
+// One index per interval, pointing at the first identical DC study in
+// this screening pass. Never carry sensitivities across switching refits.
+fn security_ptdf_sources(networks: &[Network], min_rate: f64) -> Vec<usize> {
+    let mut sources = Vec::with_capacity(networks.len());
+    let mut unique = Vec::new();
+    for (t, network) in networks.iter().enumerate() {
+        let source = unique
+            .iter()
+            .copied()
+            .find(|&i| same_security_ptdf(&networks[i], network, min_rate))
+            .unwrap_or_else(|| {
+                unique.push(t);
+                t
+            });
+        sources.push(source);
+    }
+    sources
+}
+
+fn estimate_dense_ptdf_bytes(networks: &[Network], sources: &[usize]) -> usize {
+    let n_values: u128 = networks
         .iter()
-        .map(|network| network.n_branches() as u128 * network.n_buses() as u128)
+        .enumerate()
+        .filter(|(t, _)| sources[*t] == *t)
+        .map(|(_, network)| network.n_branches() as u128 * network.n_buses() as u128)
         .sum();
     n_values
         .saturating_mul(std::mem::size_of::<f64>() as u128)
@@ -472,41 +673,30 @@ fn gib(bytes: usize) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
-fn security_context_ptdf_fits_budget(hourly_networks: &[Network]) -> bool {
-    let Some(limit) = max_dense_ptdf_cache_bytes() else {
-        return true;
-    };
-    let estimate = estimate_dense_ptdf_bytes(hourly_networks);
-    if estimate <= limit {
-        return true;
-    }
-    warn!(
-        estimated_gib = gib(estimate),
-        limit_gib = gib(limit),
-        n_periods = hourly_networks.len(),
-        "SCUC security-context PTDF cache exceeds memory budget"
-    );
-    false
-}
-
 fn build_hourly_security_contexts(
     hourly_networks: &[Network],
     options: &SecurityDispatchSpec,
     min_rate: f64,
 ) -> Result<(Vec<HourlySecurityContext>, f64), ScedError> {
-    if !security_context_ptdf_fits_budget(hourly_networks) {
-        let limit = max_dense_ptdf_cache_bytes().expect("budget checked above");
+    let start = std::time::Instant::now();
+    let sources = security_ptdf_sources(hourly_networks, min_rate);
+    let estimate = estimate_dense_ptdf_bytes(hourly_networks, &sources);
+    if let Some(limit) = max_dense_ptdf_cache_bytes()
+        && estimate > limit
+    {
         return Err(ScedError::SolverError(format!(
             "SCUC security screening requires an estimated {:.1} GiB dense PTDF cache, above the {:.1} GiB budget. Increase SURGE_SCUC_MAX_DENSE_PTDF_CACHE_GIB or reduce security screening scope.",
-            gib(estimate_dense_ptdf_bytes(hourly_networks)),
+            gib(estimate),
             gib(limit)
         )));
     }
-    let start = std::time::Instant::now();
-    let contexts: Vec<HourlySecurityContext> = hourly_networks
-        .iter()
-        .map(|hourly_network| build_hourly_security_context(hourly_network, options, min_rate))
-        .collect::<Result<_, _>>()?;
+    let mut contexts: Vec<HourlySecurityContext> = Vec::with_capacity(hourly_networks.len());
+    for (network, source) in hourly_networks.iter().zip(sources) {
+        let cached = contexts.get(source).map(|ctx| Arc::clone(&ctx.ptdf));
+        contexts.push(build_hourly_security_context(
+            network, options, min_rate, cached,
+        )?);
+    }
     let secs = start.elapsed().as_secs_f64();
     info!(
         stage = "security_setup",
@@ -558,6 +748,33 @@ fn solved_switching_state_for_period(
         })
 }
 
+// A budgeted screen may keep the previous round only if its actual
+// topology passes the base case and every requested single outage.
+fn connected_schedule(
+    solution: Option<&RawDispatchSolution>,
+    networks: &[Network],
+    contexts: &[HourlySecurityContext],
+) -> bool {
+    use super::connectivity::{ConnectivityCheck, PeriodConnectivity};
+    networks.len() == contexts.len()
+        && !networks.is_empty()
+        && networks
+            .iter()
+            .zip(contexts)
+            .enumerate()
+            .all(|(t, (network, context))| {
+                let state = solution
+                    .map(|s| solved_switching_state_for_period(s, network, t))
+                    .unwrap_or_default();
+                let topology = PeriodConnectivity::new(network, &state);
+                topology.check(None) == ConnectivityCheck::Connected
+                    && context
+                        .connectivity_contingency_branches
+                        .iter()
+                        .all(|&i| topology.check(Some(i)) == ConnectivityCheck::Connected)
+            })
+}
+
 fn push_connectivity_cut(
     connectivity_cuts: &mut Vec<super::connectivity::IndexedConnectivityCut>,
     period: usize,
@@ -591,6 +808,8 @@ fn add_connectivity_cuts_from_solution(
         .enumerate()
     {
         let switching_state = solved_switching_state_for_period(solution, hourly_network, period);
+        let connectivity =
+            super::connectivity::PeriodConnectivity::new(hourly_network, &switching_state);
         for outaged_branch_idx in std::iter::once(None).chain(
             context
                 .connectivity_contingency_branches
@@ -598,12 +817,7 @@ fn add_connectivity_cuts_from_solution(
                 .copied()
                 .map(Some),
         ) {
-            match super::connectivity::check_period_connectivity(
-                hourly_network,
-                &switching_state,
-                outaged_branch_idx,
-                None,
-            ) {
+            match connectivity.check(outaged_branch_idx) {
                 super::connectivity::ConnectivityCheck::Connected => {}
                 super::connectivity::ConnectivityCheck::Disconnected { cut_set } => {
                     if cut_set.is_empty() {
@@ -656,6 +870,11 @@ pub(crate) fn solve_security_dispatch(
     options: &SecurityDispatchSpec,
 ) -> Result<RawDispatchSolution, ScedError> {
     let base = network.base_mva;
+    let started = std::time::Instant::now();
+    let screen_budget = std::env::var("SURGE_SCUC_SCREEN_BUDGET_SECS")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.);
     let scuc_spec = DispatchProblemSpec::from_request(&options.input, &options.commitment);
     let n_bus = network.n_buses();
     let n_periods = options.input.n_periods;
@@ -670,8 +889,10 @@ pub(crate) fn solve_security_dispatch(
     let mut total_cuts = 0usize;
     let mut last_branch_violations = 0usize;
     let mut last_hvdc_violations = 0usize;
+    let mut last_base_branch_violations = 0usize;
     let mut last_max_branch_violation_pu: Option<f64> = None;
     let mut last_max_hvdc_violation_pu: Option<f64> = None;
+    let mut last_max_base_branch_violation_pu: Option<f64> = None;
     let mut last_solved_security_flowgates: Vec<Flowgate> = Vec::new();
 
     if options.max_iterations == 0 {
@@ -686,9 +907,12 @@ pub(crate) fn solve_security_dispatch(
                 converged: true,
                 last_branch_violations: 0,
                 last_hvdc_violations: 0,
+                last_base_branch_violations: 0,
                 max_branch_violation_pu: None,
                 max_hvdc_violation_pu: None,
+                max_base_branch_violation_pu: None,
                 n_preseed_cuts: 0,
+                n_base_preseed_cuts: 0,
                 n_preseed_pairs_binding: None,
                 setup_timings_secs: None,
                 per_iteration: Vec::new(),
@@ -709,6 +933,20 @@ pub(crate) fn solve_security_dispatch(
         hourly_networks_secs, n_periods, "Security SCUC setup: hourly network snapshots built"
     );
 
+    let mut base_constrained_pairs: HashSet<(usize, usize)> = HashSet::new();
+    // The direct terminal rows already price these N-0 overloads. Do
+    // not add another paid PTDF cut for the same period and branch.
+    if scuc_spec.scuc_disable_bus_power_balance && scuc_spec.enforce_thermal_limits {
+        for (t, net) in hourly_networks.iter().enumerate() {
+            for l in crate::common::builders::radial_generator_terminals(net, &net.bus_index_map())
+                .into_keys()
+            {
+                if net.branches[l].rating_a_mva >= scuc_spec.min_rate_a {
+                    base_constrained_pairs.insert((t, l));
+                }
+            }
+        }
+    }
     let mut constrained_pairs: HashSet<(usize, usize, usize)> = HashSet::new();
     let mut hvdc_constrained_pairs: HashSet<(usize, usize, usize)> = HashSet::new();
 
@@ -717,6 +955,12 @@ pub(crate) fn solve_security_dispatch(
     // iteration — in practice the LP usually converges to a connected
     // pattern within 1-2 rounds; the cap is a safety net for
     // pathological topologies.
+    let required = if scuc_spec.allow_branch_switching && scuc_spec.cleared_branch_states.is_empty()
+    {
+        super::connectivity::required_branches(&hourly_networks, &options.contingency_branches)
+    } else {
+        Vec::new()
+    };
     let mut connectivity_cuts: Vec<super::connectivity::IndexedConnectivityCut> = Vec::new();
 
     info!(
@@ -729,12 +973,54 @@ pub(crate) fn solve_security_dispatch(
         "Iterative Security SCUC: starting loop"
     );
 
+    // Pre-seed iter 0 with physically stressed N-0 rows so the first
+    // SCUC solve starts with the obvious base-case thermal guardrails
+    // already present. The proxy uses only current network state:
+    // profiled load, dispatchable-load target, generic load-cover
+    // generation, DC PF, and branch ratings.
+    let mut preseed_secs_total = 0.0_f64;
+    let n_base_preseed_cuts = if options.base_preseed_count_per_period > 0 {
+        let preseed_start = std::time::Instant::now();
+        if hourly_contexts.is_none() {
+            let (contexts, secs) =
+                build_hourly_security_contexts(&hourly_networks, options, min_rate)?;
+            hourly_contexts_secs += secs;
+            hourly_contexts = Some(contexts);
+        }
+        let contexts = hourly_contexts
+            .as_ref()
+            .expect("hourly contexts built for base security preseed");
+        let preseeded = preseed_base_branch_flowgates(
+            options,
+            &scuc_spec,
+            &hourly_networks,
+            contexts,
+            n_periods,
+            &mut base_constrained_pairs,
+        );
+        let n = preseeded.len();
+        for (key, flowgate) in preseeded {
+            security_cut_pool.push(key, flowgate);
+        }
+        total_cuts += n;
+        let secs = preseed_start.elapsed().as_secs_f64();
+        preseed_secs_total += secs;
+        info!(
+            count_per_period = options.base_preseed_count_per_period,
+            n_base_preseed_cuts = n,
+            preseed_secs = secs,
+            "Security SCUC: pre-seeded iter 0 with load-pattern N-0 cuts"
+        );
+        n
+    } else {
+        0
+    };
+
     // Pre-seed iter 0 with top-ranked (ctg, mon) cuts so the first SCUC
     // already sees a skeleton of structurally-binding N-1 pairs instead
     // of solving blind. The screener dedup set is primed with the same
     // keys so the post-solve pass won't re-materialize them. See
     // `preseed_branch_flowgates` for the ranking heuristic.
-    let mut preseed_secs_total = 0.0_f64;
     let n_preseed_cuts = if options.preseed_count_per_period > 0
         && !matches!(options.preseed_method, SecurityPreseedMethod::None)
     {
@@ -750,6 +1036,7 @@ pub(crate) fn solve_security_dispatch(
             .expect("hourly contexts built for security preseed");
         let preseeded = preseed_branch_flowgates(
             options,
+            &scuc_spec,
             &hourly_networks,
             contexts,
             n_periods,
@@ -760,13 +1047,14 @@ pub(crate) fn solve_security_dispatch(
             security_cut_pool.push(key, flowgate);
         }
         total_cuts += n;
-        preseed_secs_total = preseed_start.elapsed().as_secs_f64();
+        let secs = preseed_start.elapsed().as_secs_f64();
+        preseed_secs_total += secs;
         info!(
             method = ?options.preseed_method,
             count_per_period = options.preseed_count_per_period,
             n_preseed_cuts = n,
-            preseed_secs = preseed_secs_total,
-            "Security SCUC: pre-seeded iter 0 with structural N-1 cuts"
+            preseed_secs = secs,
+            "Security SCUC: pre-seeded iter 0 with N-1 cuts"
         );
         n
     } else {
@@ -885,7 +1173,9 @@ pub(crate) fn solve_security_dispatch(
         Vec::new()
     };
 
-    for iter in 0..options.max_iterations {
+    let mut rounds = 0;
+    'screen: for iter in 0..options.max_iterations {
+        rounds = iter + 1;
         let iter_start = std::time::Instant::now();
         // Snapshot whether the SCUC solve we're about to run is going
         // to consume realized LFs from a prior iteration. Used by the
@@ -938,28 +1228,73 @@ pub(crate) fn solve_security_dispatch(
         // iteration has no cuts; subsequent rounds grow the cut pool
         // until the LP's switching pattern is connected across every
         // period (or we hit the round cap).
+        // Pricing can only be deferred if the round cannot be returned
+        // and neither cut retention nor connectivity uses the result.
+        let last_round = iter + 1 == options.max_iterations;
+        let prescreen = iter_scuc_spec.run_pricing
+            && !last_round
+            && !iter_scuc_spec.allow_branch_switching
+            && !iter_scuc_spec.scuc_disable_bus_power_balance
+            && options.max_active_cuts.is_none()
+            && options.cut_retire_after_rounds.is_none();
+        if prescreen && hourly_contexts.is_none() {
+            let (contexts, secs) =
+                build_hourly_security_contexts(&hourly_networks, options, min_rate)?;
+            setup_timings.hourly_contexts_secs += secs;
+            hourly_contexts = Some(contexts);
+        }
+        let mut early_screen = None;
+        let mut early_screen_secs = 0.;
         let mut sol: Option<RawDispatchSolution> = None;
         if iter_scuc_spec.allow_branch_switching {
-            if hourly_contexts.is_none() {
-                let (contexts, secs) =
-                    build_hourly_security_contexts(&hourly_networks, options, min_rate)?;
-                setup_timings.hourly_contexts_secs += secs;
-                hourly_contexts = Some(contexts);
-            }
-            let hourly_contexts_for_connectivity = hourly_contexts
-                .as_ref()
-                .expect("hourly contexts built for connectivity cuts");
+            let budgeted = screen_budget.is_some() && !scuc_spec.run_pricing;
+            let can_retain = || budgeted && last_solution.is_some();
+            let mut pin_original = false;
+            let original = vec![true; required.len()];
             for refit_round in 0..MAX_CONNECTIVITY_CUT_ROUNDS {
-                let spec_with_cuts = iter_scuc_spec.with_connectivity_cuts(&connectivity_cuts);
+                let mut spec_with_cuts = iter_scuc_spec.with_connectivity_cuts(&connectivity_cuts);
+                spec_with_cuts.required_branches = if pin_original { &original } else { &required };
                 // Thread the cached loss warm-start into every
                 // connectivity-cut refit too — the LP rows added by
                 // the cut loop don't change the bus-balance row
                 // structure, so the loss factors still apply.
-                let round_sol = solve_scuc_with_problem_spec_warm_started(
+                let round_sol = match solve_scuc_with_problem_spec_warm_started(
                     &net,
                     spec_with_cuts,
                     cached_loss_warm_start.clone(),
-                )?;
+                    |_| true,
+                ) {
+                    Ok(schedule) => schedule,
+                    Err(ScedError::NotConverged { .. })
+                        if can_retain()
+                            && hourly_contexts.as_ref().is_some_and(|contexts| {
+                                connected_schedule(
+                                    last_solution.as_ref(),
+                                    &hourly_networks,
+                                    contexts,
+                                )
+                            }) =>
+                    {
+                        eprintln!(
+                            "SCUC security stopped after {iter} round(s), refit did not converge, retaining connected schedule converged=false"
+                        );
+                        rounds = iter;
+                        break 'screen;
+                    }
+                    Err(e) => return Err(e),
+                };
+                // The first MIP does not consume the dense sensitivity
+                // cache. Defer it until there is a schedule to screen
+                // so that cold factorization has the full memory budget.
+                if hourly_contexts.is_none() {
+                    let (contexts, secs) =
+                        build_hourly_security_contexts(&hourly_networks, options, min_rate)?;
+                    setup_timings.hourly_contexts_secs += secs;
+                    hourly_contexts = Some(contexts);
+                }
+                let hourly_contexts_for_connectivity = hourly_contexts
+                    .as_ref()
+                    .expect("hourly contexts built for connectivity cuts");
                 let new_cuts_added = add_connectivity_cuts_from_solution(
                     &round_sol,
                     &hourly_networks,
@@ -972,6 +1307,42 @@ pub(crate) fn solve_security_dispatch(
                 if !new_cuts_added {
                     sol = Some(round_sol);
                     break;
+                }
+                let elapsed = started.elapsed().as_secs_f64();
+                let over_budget = refit_exceeds_budget(
+                    screen_budget,
+                    elapsed,
+                    iter_start.elapsed().as_secs_f64() / (refit_round + 1) as f64,
+                );
+                if can_retain()
+                    && (over_budget || refit_round + 1 == MAX_CONNECTIVITY_CUT_ROUNDS)
+                    && connected_schedule(
+                        last_solution.as_ref(),
+                        &hourly_networks,
+                        hourly_contexts_for_connectivity,
+                    )
+                {
+                    eprintln!(
+                        "SCUC security stopped after {iter} round(s), disconnected refit, retaining connected schedule converged=false"
+                    );
+                    rounds = iter;
+                    break 'screen;
+                }
+                // If cuts keep moving the disconnection, spend the last
+                // bounded attempt re-solving the MIP with its original
+                // connected topology. Never patch a cleared schedule.
+                if budgeted
+                    && last_solution.is_none()
+                    && !required.is_empty()
+                    && !pin_original
+                    && refit_round + 1 < MAX_CONNECTIVITY_CUT_ROUNDS
+                    && (over_budget || refit_round + 2 == MAX_CONNECTIVITY_CUT_ROUNDS)
+                    && connected_schedule(None, &hourly_networks, hourly_contexts_for_connectivity)
+                {
+                    pin_original = true;
+                    eprintln!(
+                        "SCUC connectivity recovery: re-solving commitment with original topology"
+                    );
                 }
                 if refit_round + 1 == MAX_CONNECTIVITY_CUT_ROUNDS {
                     warn!(
@@ -992,6 +1363,51 @@ pub(crate) fn solve_security_dispatch(
                 &net,
                 iter_scuc_spec,
                 cached_loss_warm_start.clone(),
+                |state| {
+                    if !prescreen {
+                        return true;
+                    }
+                    // The dispatch angles come from the commitment primal,
+                    // never from the subsequent fixed-commitment LP.
+                    let started = std::time::Instant::now();
+                    let angles = super::extract::extract_bus_angles(
+                        &state.solution,
+                        &state.problem_plan.model_plan.layout.layout,
+                        n_periods,
+                        n_bus,
+                    );
+                    let contexts = hourly_contexts.as_ref().expect("initialized for prescreen");
+                    let found = angles
+                        .par_iter()
+                        .enumerate()
+                        .fold(
+                            || BoundedBranchViolationSet::new(options.max_cuts_per_iteration),
+                            |mut acc, (t, row)| {
+                                screen_branch_violations_into(
+                                    t,
+                                    row,
+                                    &hourly_networks[t],
+                                    &contexts[t],
+                                    base,
+                                    options.violation_tolerance_pu,
+                                    &constrained_pairs,
+                                    &mut acc,
+                                );
+                                acc
+                            },
+                        )
+                        .reduce(
+                            || BoundedBranchViolationSet::new(options.max_cuts_per_iteration),
+                            |mut a, b| {
+                                a.merge(b);
+                                a
+                            },
+                        );
+                    let price = found.n_violations == 0;
+                    early_screen = Some(found);
+                    early_screen_secs = started.elapsed().as_secs_f64();
+                    price
+                },
             )?,
         };
         // Capture the just-solved final loss state so the next security
@@ -1012,7 +1428,7 @@ pub(crate) fn solve_security_dispatch(
                 "Security SCUC: cached loss-factor warm start for next iteration"
             );
         }
-        let inner_solve_secs = iter_start.elapsed().as_secs_f64();
+        let inner_solve_secs = iter_start.elapsed().as_secs_f64() - early_screen_secs;
         let inner_mip_trace_this_iter = sol.diagnostics.commitment_mip_trace.clone();
 
         // With per-bus balance disabled, the MIP's theta is unbound by
@@ -1049,6 +1465,7 @@ pub(crate) fn solve_security_dispatch(
                     &hourly_networks,
                     &pf_bus_maps_by_hour,
                     &sol.bus_angles_rad,
+                    Some(&sol),
                 )
             } else {
                 // ScalarFeedback: just per-period total losses; zero
@@ -1066,6 +1483,7 @@ pub(crate) fn solve_security_dispatch(
                     dloss_dp.push(vec![0.0; net_t.n_buses()]);
                 }
                 crate::scuc::losses::LossFactorWarmStart {
+                    reference: Vec::new(),
                     dloss_dp,
                     total_losses_mw,
                 }
@@ -1119,17 +1537,23 @@ pub(crate) fn solve_security_dispatch(
                 lf_cap_hits: cap_hits,
             });
 
+            if need_pf_lfs {
+                blended.reference = sol
+                    .periods
+                    .iter()
+                    .map(|p| crate::common::builders::LossReference {
+                        pg_mw: p.pg_mw.clone(),
+                        served_pu: p.dr_results.loads.iter().map(|ld| ld.p_served_pu).collect(),
+                    })
+                    .collect();
+            }
             cached_loss_warm_start = Some(blended);
             cached_lfs_are_realized = true;
         }
 
-        // If this is the last allowed solve, a fresh security screen
-        // can only produce diagnostics and cuts that no later SCUC
-        // iteration will consume. On very large cases the screen itself
-        // requires a dense PTDF context that can dwarf the MIP. Return
-        // the solved dispatch as security-incomplete instead of spending
-        // memory on an unused final cut wave.
-        if iter + 1 >= options.max_iterations {
+        // Reuse an existing PTDF context to certify the actual last
+        // dispatch. Preserve the one-round memory guard if none exists.
+        if last_round && hourly_contexts.is_none() {
             info!(
                 iter,
                 max_iterations = options.max_iterations,
@@ -1150,7 +1574,11 @@ pub(crate) fn solve_security_dispatch(
             .as_ref()
             .expect("hourly contexts built before security screening");
 
-        // Check N-1 violations across all periods.
+        // Check N-0 branch violations and N-1 violations in the same outer
+        // iteration. N-0 cuts are added first below, but they must not block
+        // N-1 discovery entirely; doing so serializes base cleanup and
+        // contingency cleanup into separate SCUC solves and can turn a
+        // three-round security loop into six rounds on small GO-C3 cases.
         //
         // Each period's screen is independent of every other period's
         // (hourly_context is per-period-scoped, angles are read-only,
@@ -1160,7 +1588,42 @@ pub(crate) fn solve_security_dispatch(
         use rayon::prelude::*;
         let n_sol_periods = sol.bus_angles_rad.len();
         let branch_retention_cap = options.max_cuts_per_iteration;
-        let (branch_acc, mut hvdc_violations) = (0..n_sol_periods)
+        let base_acc = (0..n_sol_periods)
+            .into_par_iter()
+            .fold(
+                || BoundedBaseBranchViolationSet::new(branch_retention_cap),
+                |mut acc, t| {
+                    let angles = &sol.bus_angles_rad[t];
+                    if angles.len() != n_bus {
+                        return acc;
+                    }
+                    let context = &hourly_contexts[t];
+                    screen_base_branch_violations_into(
+                        t,
+                        angles,
+                        context,
+                        options.violation_tolerance_pu,
+                        &base_constrained_pairs,
+                        &mut acc,
+                    );
+                    acc
+                },
+            )
+            .reduce(
+                || BoundedBaseBranchViolationSet::new(branch_retention_cap),
+                |mut left, right| {
+                    left.merge(right);
+                    left
+                },
+            );
+        let base_screen = base_acc.finish();
+        let mut base_violations = base_screen.violations;
+        last_base_branch_violations = base_screen.n_violations;
+        last_max_base_branch_violation_pu = base_screen.max_violation_pu;
+
+        let pricing_deferred = early_screen.as_ref().is_some_and(|r| r.n_violations > 0);
+        let need_branch_screen = early_screen.is_none();
+        let (branch_acc, hvdc_acc) = (0..n_sol_periods)
             .into_par_iter()
             .fold(
                 || {
@@ -1179,16 +1642,18 @@ pub(crate) fn solve_security_dispatch(
                     };
                     let hourly_network = &hourly_networks[t];
                     let context = &hourly_contexts[t];
-                    screen_branch_violations_into(
-                        t,
-                        angles,
-                        hourly_network,
-                        context,
-                        base,
-                        options.violation_tolerance_pu,
-                        &constrained_pairs,
-                        &mut acc.0,
-                    );
+                    if need_branch_screen {
+                        screen_branch_violations_into(
+                            t,
+                            angles,
+                            hourly_network,
+                            context,
+                            base,
+                            options.violation_tolerance_pu,
+                            &constrained_pairs,
+                            &mut acc.0,
+                        );
+                    }
                     let hv = screen_hvdc_violations(
                         t,
                         angles,
@@ -1217,8 +1682,9 @@ pub(crate) fn solve_security_dispatch(
                     left
                 },
             );
-        let branch_screen = branch_acc.finish();
+        let branch_screen = early_screen.unwrap_or(branch_acc).finish();
         let mut violations = branch_screen.violations;
+        let mut hvdc_violations = hvdc_acc;
 
         last_branch_violations = branch_screen.n_violations;
         last_hvdc_violations = hvdc_violations.len();
@@ -1238,7 +1704,69 @@ pub(crate) fn solve_security_dispatch(
             "Security SCUC iter breakdown"
         );
 
-        if last_branch_violations == 0 && hvdc_violations.is_empty() {
+        let clean = last_base_branch_violations == 0
+            && last_branch_violations == 0
+            && hvdc_violations.is_empty();
+        // A clean contingency screen can still require a full commitment
+        // solve to apply realized losses. Account for that solve before
+        // rebuilding the model, including any connectivity recovery time.
+        let pending_loss_feedback = sys_row_mode && !solved_with_realized_lfs;
+        let elapsed = started.elapsed().as_secs_f64();
+        let reserve_ac = !last_round
+            && !scuc_spec.run_pricing
+            && screen_refit_over_budget(
+                clean,
+                pending_loss_feedback,
+                screen_budget,
+                elapsed,
+                inner_solve_secs,
+            );
+        if reserve_ac {
+            eprintln!(
+                "SCUC security stopped after {} round(s), elapsed={elapsed:.2}s next_solve_estimate={inner_solve_secs:.2}s budget={:.2}s pending_loss_feedback={pending_loss_feedback} converged=false",
+                iter + 1,
+                screen_budget.unwrap()
+            );
+        }
+        if clean || last_round || reserve_ac {
+            per_iteration.push(SecurityIterationReport {
+                pricing_deferred,
+                iter,
+                net_clone_secs,
+                inner_solve_secs,
+                repair_theta_secs,
+                screen_secs,
+                cut_build_secs: 0.0,
+                n_branch_violations: last_branch_violations,
+                n_hvdc_violations: last_hvdc_violations,
+                n_base_branch_violations: last_base_branch_violations,
+                max_branch_violation_pu: last_max_branch_violation_pu,
+                max_hvdc_violation_pu: last_max_hvdc_violation_pu,
+                max_base_branch_violation_pu: last_max_base_branch_violation_pu,
+                cut_cap: 0,
+                retained_branch_candidates: 0,
+                retained_hvdc_candidates: 0,
+                retained_base_branch_candidates: 0,
+                selected_base_branch_cuts: 0,
+                selected_branch_cuts: 0,
+                selected_hvdc_cuts: 0,
+                selected_cuts_by_period: Vec::new(),
+                top_selected_branch_cuts: Vec::new(),
+                top_selected_base_branch_cuts: Vec::new(),
+                top_selected_hvdc_cuts: Vec::new(),
+                new_cuts: 0,
+                active_cuts: security_cut_pool.active_len(),
+                retired_cuts: 0,
+                inner_mip_trace: inner_mip_trace_this_iter,
+                sys_row_loss_telemetry: sys_row_loss_telemetry.clone(),
+            });
+
+            if !clean || reserve_ac {
+                // Record the last screen without installing unenforced cuts.
+                last_solved_security_flowgates = solved_security_flowgates_this_iter;
+                last_solution = Some(sol);
+                break;
+            }
             info!(
                 iterations = iter + 1,
                 n_security_cuts = total_cuts,
@@ -1248,24 +1776,6 @@ pub(crate) fn solve_security_dispatch(
                 total_iter_secs = iter_start.elapsed().as_secs_f64(),
                 "Security SCUC converged — no N-1 violations"
             );
-            per_iteration.push(SecurityIterationReport {
-                iter,
-                net_clone_secs,
-                inner_solve_secs,
-                repair_theta_secs,
-                screen_secs,
-                cut_build_secs: 0.0,
-                n_branch_violations: last_branch_violations,
-                n_hvdc_violations: last_hvdc_violations,
-                max_branch_violation_pu: last_max_branch_violation_pu,
-                max_hvdc_violation_pu: last_max_hvdc_violation_pu,
-                new_cuts: 0,
-                active_cuts: security_cut_pool.active_len(),
-                retired_cuts: 0,
-                inner_mip_trace: inner_mip_trace_this_iter,
-                sys_row_loss_telemetry: sys_row_loss_telemetry.clone(),
-            });
-
             // System-row loss feedback gate. If sys-row loss treatment
             // (ScalarFeedback / PenaltyFactors) is active and this
             // iter's solve was done with cold-start LFs only, we
@@ -1275,7 +1785,7 @@ pub(crate) fn solve_security_dispatch(
             // that iteration also finds no violations,
             // `solved_with_realized_lfs` will be true on entry and the
             // normal exit path runs.
-            if sys_row_mode && !solved_with_realized_lfs {
+            if pending_loss_feedback {
                 info!(
                     iter,
                     mode = ?scuc_spec.scuc_loss_treatment,
@@ -1303,9 +1813,12 @@ pub(crate) fn solve_security_dispatch(
                             converged: true,
                             last_branch_violations,
                             last_hvdc_violations,
+                            last_base_branch_violations,
                             max_branch_violation_pu: last_max_branch_violation_pu,
                             max_hvdc_violation_pu: last_max_hvdc_violation_pu,
+                            max_base_branch_violation_pu: last_max_base_branch_violation_pu,
                             n_preseed_cuts,
+                            n_base_preseed_cuts,
                             n_preseed_pairs_binding: None,
                             setup_timings_secs: Some(setup_timings),
                             per_iteration,
@@ -1321,6 +1834,7 @@ pub(crate) fn solve_security_dispatch(
 
         let _t_cut_build = std::time::Instant::now();
         // Sort by severity (worst first) and take top max_cuts_per_iteration unique pairs
+        base_violations.sort_by(compare_base_branch_violation_severity_desc);
         violations.sort_by(compare_branch_violation_severity_desc);
         hvdc_violations.sort_by(|a, b| {
             b.excess_pu
@@ -1328,8 +1842,137 @@ pub(crate) fn solve_security_dispatch(
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        let cut_cap = effective_new_cut_cap(options, last_branch_violations, last_hvdc_violations);
+        let retained_base_branch_candidates = base_violations.len();
+        let retained_branch_candidates = violations.len();
+        let retained_hvdc_candidates = hvdc_violations.len();
+        let cut_cap = effective_new_cut_cap(
+            options,
+            last_base_branch_violations + last_branch_violations,
+            last_hvdc_violations,
+        );
+        let requested_cap = cut_cap;
+        let cut_cap = if matches!(options.cut_strategy, SecurityCutStrategy::Adaptive)
+            && scuc_spec.scuc_disable_bus_power_balance
+            && !scuc_spec.run_pricing
+            && screen_budget.is_some()
+        {
+            let injections = network.generators.len()
+                + scuc_spec.dispatchable_loads.len()
+                + scuc_spec.virtual_bids.len();
+            let trace = inner_mip_trace_this_iter.as_ref();
+            let cap = dense_cut_budget(
+                cut_cap,
+                trace.and_then(|tr| tr.n_nonzeros),
+                injections,
+                inner_solve_secs,
+                scuc_spec
+                    .time_limit_secs()
+                    .or_else(|| trace.and_then(|tr| tr.time_limit_secs)),
+            );
+            if cap < cut_cap && std::env::var("SURGE_AC_PROGRESS").as_deref() == Ok("1") {
+                eprintln!(
+                    "SCUC security PTDF refit budget={cap} requested={cut_cap} injections={injections} previous={inner_solve_secs:.2}s"
+                );
+            }
+            cap
+        } else {
+            cut_cap
+        };
         let mut new_cuts = 0usize;
+        let mut selected_base_branch_cuts = 0usize;
+        let mut selected_branch_cuts = 0usize;
+        let mut selected_hvdc_cuts = 0usize;
+        let mut selected_cuts_by_period: HashMap<usize, SecurityPeriodCutSummary> = HashMap::new();
+        let mut top_selected_base_branch_cuts = Vec::new();
+        let mut top_selected_branch_cuts = Vec::new();
+        let mut top_selected_hvdc_cuts = Vec::new();
+        let defer_duplicate_base_cuts = n_periods >= 24;
+        // A reduced budget must not starve contingencies behind base rows.
+        let base_cap = if cut_cap < requested_cap && !violations.is_empty() {
+            cut_cap.saturating_sub(violations.len().min(cut_cap.div_ceil(2)))
+        } else {
+            cut_cap
+        };
+        let n1_monitored_sides: HashSet<(usize, usize, bool)> = if defer_duplicate_base_cuts {
+            violations
+                .iter()
+                .map(|v| (v.period, v.monitored_branch_idx, v.breach_upper))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        for violation in &base_violations {
+            if new_cuts >= base_cap {
+                break;
+            }
+            let pair_key = (violation.period, violation.monitored_branch_idx);
+            if base_constrained_pairs.contains(&pair_key) {
+                continue;
+            }
+            if n1_monitored_sides.contains(&(
+                violation.period,
+                violation.monitored_branch_idx,
+                violation.breach_upper,
+            )) {
+                continue;
+            }
+            base_constrained_pairs.insert(pair_key);
+
+            let context = &hourly_contexts[violation.period];
+            let hourly_network = &hourly_networks[violation.period];
+            let fg =
+                build_base_branch_flowgate(violation, hourly_network, context, n_periods, false);
+            let br_l = &hourly_network.branches[violation.monitored_branch_idx];
+            let limit_mw = br_l.rating_for(BranchRatingCondition::Base);
+
+            debug!(
+                iter,
+                period = violation.period,
+                mon = format!("{}-{}", br_l.from_bus, br_l.to_bus),
+                severity_pu = violation.severity_pu,
+                limit_mw,
+                "Adding base-case branch security flowgate"
+            );
+
+            security_cut_pool.push(
+                SecurityCutKey::BaseBranch {
+                    period: violation.period,
+                    monitored_branch_idx: violation.monitored_branch_idx,
+                },
+                fg,
+            );
+            new_cuts += 1;
+            selected_base_branch_cuts += 1;
+            let summary = selected_cuts_by_period
+                .entry(violation.period)
+                .or_insert_with(|| SecurityPeriodCutSummary {
+                    period: violation.period,
+                    ..SecurityPeriodCutSummary::default()
+                });
+            summary.selected_base_branch_cuts += 1;
+            summary.max_selected_base_branch_severity_pu = Some(
+                summary
+                    .max_selected_base_branch_severity_pu
+                    .map_or(violation.severity_pu, |prev| {
+                        prev.max(violation.severity_pu)
+                    }),
+            );
+            if top_selected_base_branch_cuts.len() < MAX_REPORTED_SELECTED_CUTS {
+                top_selected_base_branch_cuts.push(SelectedBaseBranchSecurityCut {
+                    period: violation.period,
+                    monitored_from_bus: br_l.from_bus,
+                    monitored_to_bus: br_l.to_bus,
+                    monitored_circuit: br_l.circuit.clone(),
+                    severity_pu: violation.severity_pu,
+                    limit_mw,
+                    breach_side: if violation.breach_upper {
+                        "upper".to_string()
+                    } else {
+                        "lower".to_string()
+                    },
+                });
+            }
+        }
         for violation in &violations {
             if new_cuts >= cut_cap {
                 break;
@@ -1355,6 +1998,7 @@ pub(crate) fn solve_security_dispatch(
             );
             let br_l = &hourly_network.branches[violation.monitored_branch_idx];
             let br_k = &hourly_network.branches[violation.contingency_branch_idx];
+            let limit_mw = br_l.rating_for(BranchRatingCondition::Emergency);
 
             debug!(
                 iter,
@@ -1362,7 +2006,7 @@ pub(crate) fn solve_security_dispatch(
                 ctg = format!("{}-{}", br_k.from_bus, br_k.to_bus),
                 mon = format!("{}-{}", br_l.from_bus, br_l.to_bus),
                 severity_pu = violation.severity_pu,
-                limit_mw = br_l.rating_for(BranchRatingCondition::Emergency),
+                limit_mw,
                 "Adding N-1 branch security flowgate"
             );
 
@@ -1375,6 +2019,39 @@ pub(crate) fn solve_security_dispatch(
                 fg,
             );
             new_cuts += 1;
+            selected_branch_cuts += 1;
+            let summary = selected_cuts_by_period
+                .entry(violation.period)
+                .or_insert_with(|| SecurityPeriodCutSummary {
+                    period: violation.period,
+                    ..SecurityPeriodCutSummary::default()
+                });
+            summary.selected_branch_cuts += 1;
+            summary.max_selected_branch_severity_pu = Some(
+                summary
+                    .max_selected_branch_severity_pu
+                    .map_or(violation.severity_pu, |prev| {
+                        prev.max(violation.severity_pu)
+                    }),
+            );
+            if top_selected_branch_cuts.len() < MAX_REPORTED_SELECTED_CUTS {
+                top_selected_branch_cuts.push(SelectedBranchSecurityCut {
+                    period: violation.period,
+                    outage_from_bus: br_k.from_bus,
+                    outage_to_bus: br_k.to_bus,
+                    outage_circuit: br_k.circuit.clone(),
+                    monitored_from_bus: br_l.from_bus,
+                    monitored_to_bus: br_l.to_bus,
+                    monitored_circuit: br_l.circuit.clone(),
+                    severity_pu: violation.severity_pu,
+                    limit_mw,
+                    breach_side: if violation.breach_upper {
+                        "upper".to_string()
+                    } else {
+                        "lower".to_string()
+                    },
+                });
+            }
         }
 
         // --- Generate HVDC security cuts ---
@@ -1417,12 +2094,45 @@ pub(crate) fn solve_security_dispatch(
                 fg,
             );
             new_cuts += 1;
+            selected_hvdc_cuts += 1;
+            let summary = selected_cuts_by_period
+                .entry(cut.period)
+                .or_insert_with(|| SecurityPeriodCutSummary {
+                    period: cut.period,
+                    ..SecurityPeriodCutSummary::default()
+                });
+            summary.selected_hvdc_cuts += 1;
+            summary.max_selected_hvdc_severity_pu = Some(
+                summary
+                    .max_selected_hvdc_severity_pu
+                    .map_or(cut.excess_pu, |prev| prev.max(cut.excess_pu)),
+            );
+            if top_selected_hvdc_cuts.len() < MAX_REPORTED_SELECTED_CUTS {
+                top_selected_hvdc_cuts.push(SelectedHvdcSecurityCut {
+                    period: cut.period,
+                    hvdc_link_idx: k,
+                    hvdc_link_name: hvdc.name.clone(),
+                    monitored_from_bus: br_l.from_bus,
+                    monitored_to_bus: br_l.to_bus,
+                    monitored_circuit: br_l.circuit.clone(),
+                    severity_pu: cut.excess_pu,
+                    limit_mw: cut.f_max_mw,
+                    breach_side: if cut.breach_upper {
+                        "upper".to_string()
+                    } else {
+                        "lower".to_string()
+                    },
+                });
+            }
         }
 
         total_cuts += new_cuts;
+        let mut selected_cut_summaries: Vec<_> = selected_cuts_by_period.into_values().collect();
+        selected_cut_summaries.sort_by_key(|summary| summary.period);
         let retired_this_round = security_cut_pool.retire_inactive_and_enforce_cap(
             options.max_active_cuts,
             options.cut_retire_after_rounds,
+            &mut base_constrained_pairs,
             &mut constrained_pairs,
             &mut hvdc_constrained_pairs,
         );
@@ -1431,8 +2141,17 @@ pub(crate) fn solve_security_dispatch(
             iter = iter + 1,
             n_branch_violations = last_branch_violations,
             n_hvdc_violations = last_hvdc_violations,
+            n_base_branch_violations = last_base_branch_violations,
             max_branch_violation_pu = last_max_branch_violation_pu.unwrap_or(0.0),
             max_hvdc_violation_pu = last_max_hvdc_violation_pu.unwrap_or(0.0),
+            max_base_branch_violation_pu = last_max_base_branch_violation_pu.unwrap_or(0.0),
+            cut_cap,
+            retained_base_branch_candidates,
+            retained_branch_candidates,
+            retained_hvdc_candidates,
+            selected_base_branch_cuts,
+            selected_branch_cuts,
+            selected_hvdc_cuts,
             new_cuts,
             active_cuts = security_cut_pool.active_len(),
             retired_cuts = retired_this_round,
@@ -1445,6 +2164,7 @@ pub(crate) fn solve_security_dispatch(
         );
 
         per_iteration.push(SecurityIterationReport {
+            pricing_deferred,
             iter,
             net_clone_secs,
             inner_solve_secs,
@@ -1453,8 +2173,21 @@ pub(crate) fn solve_security_dispatch(
             cut_build_secs,
             n_branch_violations: last_branch_violations,
             n_hvdc_violations: last_hvdc_violations,
+            n_base_branch_violations: last_base_branch_violations,
             max_branch_violation_pu: last_max_branch_violation_pu,
             max_hvdc_violation_pu: last_max_hvdc_violation_pu,
+            max_base_branch_violation_pu: last_max_base_branch_violation_pu,
+            cut_cap,
+            retained_base_branch_candidates,
+            retained_branch_candidates,
+            retained_hvdc_candidates,
+            selected_base_branch_cuts,
+            selected_branch_cuts,
+            selected_hvdc_cuts,
+            selected_cuts_by_period: selected_cut_summaries,
+            top_selected_base_branch_cuts,
+            top_selected_branch_cuts,
+            top_selected_hvdc_cuts,
             new_cuts,
             active_cuts: security_cut_pool.active_len(),
             retired_cuts: retired_this_round,
@@ -1466,11 +2199,12 @@ pub(crate) fn solve_security_dispatch(
         last_solution = Some(sol);
     }
 
-    // Max iterations reached — return last solution
+    // Round cap or screening budget reached. Return the last solved dispatch.
     warn!(
         max_iterations = options.max_iterations,
         remaining_violations = "unknown",
-        "Security SCUC: max iterations reached"
+        rounds,
+        "Security SCUC: screening stopped without convergence"
     );
     let last_solution = last_solution.expect("loop ran at least one iteration");
     let near_binding = if options.near_binding_report {
@@ -1493,16 +2227,19 @@ pub(crate) fn solve_security_dispatch(
             attach_security_metadata(
                 last_solution,
                 SecurityDispatchMetadata {
-                    iterations: options.max_iterations,
+                    iterations: rounds,
                     n_cuts: total_cuts,
                     active_cuts: last_solved_security_flowgates.len(),
                     retired_cuts: security_cut_pool.retired_cuts,
                     converged: false,
                     last_branch_violations,
                     last_hvdc_violations,
+                    last_base_branch_violations,
                     max_branch_violation_pu: last_max_branch_violation_pu,
                     max_hvdc_violation_pu: last_max_hvdc_violation_pu,
+                    max_base_branch_violation_pu: last_max_base_branch_violation_pu,
                     n_preseed_cuts,
+                    n_base_preseed_cuts,
                     n_preseed_pairs_binding: None,
                     setup_timings_secs: Some(setup_timings),
                     per_iteration,
@@ -1571,10 +2308,10 @@ fn build_cold_start_loss_warm_start(
             if target_mw <= 0.0 {
                 continue;
             }
-            if let Some(&bus_idx) = map_t.get(&dl.bus) {
-                if bus_idx < bus_load.len() {
-                    bus_load[bus_idx] += target_mw;
-                }
+            if let Some(&bus_idx) = map_t.get(&dl.bus)
+                && bus_idx < bus_load.len()
+            {
+                bus_load[bus_idx] += target_mw;
             }
         }
 
@@ -1718,10 +2455,7 @@ pub(crate) fn solve_explicit_security_dispatch(
     let hourly_networks: Vec<Network> = (0..n_periods)
         .map(|hour| super::snapshot::network_at_hour_with_spec(network, &base_spec, hour))
         .collect();
-    let hourly_contexts: Vec<HourlySecurityContext> = hourly_networks
-        .iter()
-        .map(|hourly_network| build_hourly_security_context(hourly_network, options, min_rate))
-        .collect::<Result<_, _>>()?;
+    let (hourly_contexts, _) = build_hourly_security_contexts(&hourly_networks, options, min_rate)?;
 
     // Option C: build compact `ContingencyCut` entries directly (one
     // LP row per (contingency × monitored × period)), bypassing the
@@ -1896,11 +2630,18 @@ pub(crate) fn solve_explicit_security_dispatch(
         base_spec.with_explicit_contingencies(&explicit_cases, empty_flowgate_mappings);
     scuc_spec.contingency_cuts = &contingency_cuts;
     scuc_spec.contingency_cut_hvdc_band_coefs = &hvdc_band_coefs;
+    let required = if scuc_spec.allow_branch_switching && scuc_spec.cleared_branch_states.is_empty()
+    {
+        super::connectivity::required_branches(&hourly_networks, &options.contingency_branches)
+    } else {
+        Vec::new()
+    };
     let mut connectivity_cuts: Vec<super::connectivity::IndexedConnectivityCut> = Vec::new();
     let mut result: Option<RawDispatchSolution> = None;
     if scuc_spec.allow_branch_switching {
         for refit_round in 0..MAX_CONNECTIVITY_CUT_ROUNDS {
-            let spec_with_cuts = scuc_spec.with_connectivity_cuts(&connectivity_cuts);
+            let mut spec_with_cuts = scuc_spec.with_connectivity_cuts(&connectivity_cuts);
+            spec_with_cuts.required_branches = &required;
             let round_sol = solve_scuc_with_problem_spec(&explicit_network, spec_with_cuts)?;
             let new_cuts_added = add_connectivity_cuts_from_solution(
                 &round_sol,
@@ -1962,9 +2703,12 @@ pub(crate) fn solve_explicit_security_dispatch(
             converged: true,
             last_branch_violations: 0,
             last_hvdc_violations: 0,
+            last_base_branch_violations: 0,
             max_branch_violation_pu: None,
             max_hvdc_violation_pu: None,
+            max_base_branch_violation_pu: None,
             n_preseed_cuts: 0,
+            n_base_preseed_cuts: 0,
             n_preseed_pairs_binding: None,
             setup_timings_secs: None,
             per_iteration: Vec::new(),
@@ -2004,6 +2748,7 @@ fn build_hourly_security_context(
     hourly_network: &Network,
     options: &SecurityDispatchSpec,
     min_rate: f64,
+    cached_ptdf: Option<Arc<surge_dc::PtdfRows>>,
 ) -> Result<HourlySecurityContext, ScedError> {
     let bus_map = hourly_network.bus_index_map();
     let monitored: Vec<usize> = hourly_network
@@ -2054,7 +2799,13 @@ fn build_hourly_security_context(
     }));
     let ptdf_branches: Vec<usize> = ptdf_branch_set.into_iter().collect();
     let ptdf = if ptdf_branches.is_empty() {
-        surge_dc::PtdfRows::default()
+        Arc::default()
+    } else if let Some(rows) = cached_ptdf {
+        // Preserve per-period validation normally done by PreparedDcStudy.
+        hourly_network
+            .validate_for_dc_solve()
+            .map_err(|e| ScedError::SolverError(e.to_string()))?;
+        rows
     } else {
         let mut ptdf_branches = ptdf_branches;
         ptdf_branches.sort_unstable();
@@ -2065,8 +2816,10 @@ fn build_hourly_security_context(
             surge_dc::DcSensitivityOptions::with_slack_weights(&uniform_weights);
         let ptdf_request =
             surge_dc::PtdfRequest::for_branches(&ptdf_branches).with_options(sensitivity_options);
-        surge_dc::compute_ptdf(hourly_network, &ptdf_request)
-            .map_err(|e| ScedError::SolverError(e.to_string()))?
+        Arc::new(
+            surge_dc::compute_ptdf(hourly_network, &ptdf_request)
+                .map_err(|e| ScedError::SolverError(e.to_string()))?,
+        )
     };
 
     let branch_contingencies: HashMap<usize, HourlyBranchContingency> = contingency_candidates
@@ -2127,6 +2880,7 @@ fn build_hourly_security_context(
     let mut monitored_b_dc = Vec::with_capacity(n_monitored);
     let mut monitored_phase_shift_rad = Vec::with_capacity(n_monitored);
     let mut monitored_limit_pu = Vec::with_capacity(n_monitored);
+    let mut monitored_base_limit_pu = Vec::with_capacity(n_monitored);
     for &l in &monitored {
         let branch = &hourly_network.branches[l];
         // These lookups shouldn't fail for entries in `monitored` — that
@@ -2148,6 +2902,13 @@ fn build_hourly_security_context(
             f64::INFINITY
         };
         monitored_limit_pu.push(limit_pu);
+        let base_rating_mva = branch.rating_for(BranchRatingCondition::Base);
+        let base_limit_pu = if base_rating_mva.is_finite() && base_rating_mva > 0.0 {
+            base_rating_mva / base_mva
+        } else {
+            f64::INFINITY
+        };
+        monitored_base_limit_pu.push(base_limit_pu);
     }
 
     // Freeze contingencies into a Vec so the screener can iterate them
@@ -2171,6 +2932,7 @@ fn build_hourly_security_context(
         monitored_b_dc,
         monitored_phase_shift_rad,
         monitored_limit_pu,
+        monitored_base_limit_pu,
         contingencies,
         contingency_b_dc,
         contingency_phase_shift_rad,
@@ -2223,10 +2985,10 @@ fn repair_theta_from_dc_pf(
         let mut net = hourly_network.clone();
         let mut pg_iter = period.pg_mw.iter();
         for g in net.generators.iter_mut() {
-            if g.in_service {
-                if let Some(&pg) = pg_iter.next() {
-                    g.p = pg;
-                }
+            if g.in_service
+                && let Some(&pg) = pg_iter.next()
+            {
+                g.p = pg;
             }
         }
 
@@ -2297,6 +3059,47 @@ fn screen_branch_violations(
         &mut out,
     );
     out.finish()
+}
+
+fn screen_base_branch_violations_into(
+    period: usize,
+    angles: &[f64],
+    context: &HourlySecurityContext,
+    tolerance_pu: f64,
+    constrained_pairs: &HashSet<(usize, usize)>,
+    out: &mut BoundedBaseBranchViolationSet,
+) {
+    let n_monitored = context.monitored.len();
+    if n_monitored == 0 {
+        return;
+    }
+
+    for mon_pos in 0..n_monitored {
+        let l = context.monitored[mon_pos];
+        if constrained_pairs.contains(&(period, l)) {
+            continue;
+        }
+        let from_i = context.monitored_from_idx[mon_pos];
+        let to_i = context.monitored_to_idx[mon_pos];
+        if from_i == usize::MAX || to_i == usize::MAX {
+            continue;
+        }
+        let limit_pu = context.monitored_base_limit_pu[mon_pos];
+        if !limit_pu.is_finite() {
+            continue;
+        }
+        let flow = context.monitored_b_dc[mon_pos]
+            * (angles[from_i] - angles[to_i] - context.monitored_phase_shift_rad[mon_pos]);
+        let excess = flow.abs() - limit_pu;
+        if excess > tolerance_pu {
+            out.push(BaseBranchViolation {
+                period,
+                monitored_branch_idx: l,
+                severity_pu: excess,
+                breach_upper: flow > 0.0,
+            });
+        }
+    }
 }
 
 fn screen_branch_violations_into(
@@ -2718,6 +3521,7 @@ fn screen_hvdc_violations(
 /// here if that assumption changes.
 fn preseed_branch_flowgates(
     options: &SecurityDispatchSpec,
+    scuc_spec: &DispatchProblemSpec<'_>,
     hourly_networks: &[Network],
     hourly_contexts: &[HourlySecurityContext],
     n_periods: usize,
@@ -2728,6 +3532,33 @@ fn preseed_branch_flowgates(
         return Vec::new();
     }
 
+    match options.preseed_method {
+        SecurityPreseedMethod::None => Vec::new(),
+        SecurityPreseedMethod::MaxLodfTopology => preseed_branch_flowgates_topology(
+            per_period,
+            hourly_networks,
+            hourly_contexts,
+            n_periods,
+            constrained_pairs,
+        ),
+        SecurityPreseedMethod::EconomicDispatchProxy => preseed_branch_flowgates_dispatch_proxy(
+            options,
+            scuc_spec,
+            hourly_networks,
+            hourly_contexts,
+            n_periods,
+            constrained_pairs,
+        ),
+    }
+}
+
+fn preseed_branch_flowgates_topology(
+    per_period: usize,
+    hourly_networks: &[Network],
+    hourly_contexts: &[HourlySecurityContext],
+    n_periods: usize,
+    constrained_pairs: &mut HashSet<(usize, usize, usize)>,
+) -> Vec<(SecurityCutKey, surge_network::network::Flowgate)> {
     let mut out: Vec<(SecurityCutKey, surge_network::network::Flowgate)> = Vec::new();
 
     for (period, (hourly_network, context)) in hourly_networks
@@ -2808,6 +3639,474 @@ fn preseed_branch_flowgates(
     }
 
     out
+}
+
+fn preseed_branch_flowgates_dispatch_proxy(
+    options: &SecurityDispatchSpec,
+    scuc_spec: &DispatchProblemSpec<'_>,
+    hourly_networks: &[Network],
+    hourly_contexts: &[HourlySecurityContext],
+    n_periods: usize,
+    constrained_pairs: &mut HashSet<(usize, usize, usize)>,
+) -> Vec<(SecurityCutKey, surge_network::network::Flowgate)> {
+    let per_period = options.preseed_count_per_period;
+    if per_period == 0 {
+        return Vec::new();
+    }
+
+    let mut out: Vec<(SecurityCutKey, surge_network::network::Flowgate)> = Vec::new();
+
+    for (period, (hourly_network, context)) in hourly_networks
+        .iter()
+        .zip(hourly_contexts.iter())
+        .enumerate()
+    {
+        let mut candidates =
+            BoundedBranchViolationSet::new(per_period.saturating_mul(4).max(per_period));
+        screen_branch_preseed_proxy(
+            period,
+            "load_pattern",
+            build_load_pattern_base_preseed_network(hourly_network, scuc_spec, period),
+            context,
+            hourly_network.buses.len(),
+            options.violation_tolerance_pu,
+            constrained_pairs,
+            &mut candidates,
+        );
+        screen_branch_preseed_proxy(
+            period,
+            "economic_merit",
+            build_economic_base_preseed_network(hourly_network, scuc_spec, period),
+            context,
+            hourly_network.buses.len(),
+            options.violation_tolerance_pu,
+            constrained_pairs,
+            &mut candidates,
+        );
+        let screen = candidates.finish();
+        debug!(
+            period,
+            proxy_branch_violations = screen.n_violations,
+            retained_branch_candidates = screen.violations.len(),
+            max_proxy_branch_violation_pu = screen.max_violation_pu,
+            "Security SCUC: branch preseed proxy screen"
+        );
+
+        for violation in dedup_branch_preseed_violations(screen.violations, per_period) {
+            let pair_key = (
+                violation.period,
+                violation.contingency_branch_idx,
+                violation.monitored_branch_idx,
+            );
+            if !constrained_pairs.insert(pair_key) {
+                continue;
+            }
+            let period_network = &hourly_networks[violation.period];
+            let period_context = &hourly_contexts[violation.period];
+            out.push((
+                SecurityCutKey::Branch {
+                    period: violation.period,
+                    contingency_branch_idx: violation.contingency_branch_idx,
+                    monitored_branch_idx: violation.monitored_branch_idx,
+                },
+                build_branch_security_flowgate(
+                    &violation,
+                    period_network,
+                    period_context,
+                    n_periods,
+                    true, // preseed
+                ),
+            ));
+        }
+    }
+
+    out
+}
+
+fn screen_branch_preseed_proxy(
+    period: usize,
+    proxy_label: &str,
+    proxy_network: Network,
+    context: &HourlySecurityContext,
+    n_buses: usize,
+    tolerance_pu: f64,
+    constrained_pairs: &HashSet<(usize, usize, usize)>,
+    candidates: &mut BoundedBranchViolationSet,
+) {
+    let pf = match surge_dc::solve_dc(&proxy_network) {
+        Ok(pf) => pf,
+        Err(err) => {
+            debug!(
+                period,
+                proxy_label,
+                error = %err,
+                "Security SCUC: branch preseed DC PF proxy failed"
+            );
+            return;
+        }
+    };
+    if pf.theta.len() != n_buses {
+        debug!(
+            period,
+            proxy_label,
+            theta_len = pf.theta.len(),
+            n_buses,
+            "Security SCUC: branch preseed DC PF proxy returned wrong theta size"
+        );
+        return;
+    }
+    let n_before = candidates.n_violations;
+    screen_branch_violations_into(
+        period,
+        &pf.theta,
+        &proxy_network,
+        context,
+        proxy_network.base_mva,
+        tolerance_pu,
+        constrained_pairs,
+        candidates,
+    );
+    debug!(
+        period,
+        proxy_label,
+        proxy_branch_violations = candidates.n_violations.saturating_sub(n_before),
+        "Security SCUC: screened branch preseed proxy"
+    );
+}
+
+fn dedup_branch_preseed_violations(
+    violations: Vec<BranchSecurityViolation>,
+    cap: usize,
+) -> Vec<BranchSecurityViolation> {
+    if cap == 0 || violations.is_empty() {
+        return Vec::new();
+    }
+    let mut best_by_pair: HashMap<(usize, usize), BranchSecurityViolation> = HashMap::new();
+    for violation in violations {
+        let key = (
+            violation.contingency_branch_idx,
+            violation.monitored_branch_idx,
+        );
+        best_by_pair
+            .entry(key)
+            .and_modify(|current| {
+                if violation.severity_pu > current.severity_pu {
+                    *current = violation.clone();
+                }
+            })
+            .or_insert(violation);
+    }
+    let mut deduped: Vec<BranchSecurityViolation> = best_by_pair.into_values().collect();
+    deduped.sort_by(compare_branch_violation_severity_desc);
+    deduped.truncate(cap);
+    deduped
+}
+
+fn preseed_base_branch_flowgates(
+    options: &SecurityDispatchSpec,
+    scuc_spec: &DispatchProblemSpec<'_>,
+    hourly_networks: &[Network],
+    hourly_contexts: &[HourlySecurityContext],
+    n_periods: usize,
+    base_constrained_pairs: &mut HashSet<(usize, usize)>,
+) -> Vec<(SecurityCutKey, surge_network::network::Flowgate)> {
+    let per_period = options.base_preseed_count_per_period;
+    if per_period == 0 {
+        return Vec::new();
+    }
+
+    let mut out: Vec<(SecurityCutKey, surge_network::network::Flowgate)> = Vec::new();
+
+    for (period, (hourly_network, context)) in hourly_networks
+        .iter()
+        .zip(hourly_contexts.iter())
+        .enumerate()
+    {
+        let mut candidates =
+            BoundedBaseBranchViolationSet::new(per_period.saturating_mul(4).max(per_period));
+        screen_base_preseed_proxy(
+            period,
+            "load_pattern",
+            build_load_pattern_base_preseed_network(hourly_network, scuc_spec, period),
+            context,
+            hourly_network.buses.len(),
+            options.violation_tolerance_pu,
+            base_constrained_pairs,
+            &mut candidates,
+        );
+        screen_base_preseed_proxy(
+            period,
+            "economic_merit",
+            build_economic_base_preseed_network(hourly_network, scuc_spec, period),
+            context,
+            hourly_network.buses.len(),
+            options.violation_tolerance_pu,
+            base_constrained_pairs,
+            &mut candidates,
+        );
+        let screen = candidates.finish();
+        debug!(
+            period,
+            proxy_base_violations = screen.n_violations,
+            retained_base_candidates = screen.violations.len(),
+            max_proxy_base_violation_pu = screen.max_violation_pu,
+            "Security SCUC: base preseed proxy screen"
+        );
+
+        for violation in dedup_base_preseed_violations(screen.violations, per_period) {
+            let pair_key = (violation.period, violation.monitored_branch_idx);
+            if !base_constrained_pairs.insert(pair_key) {
+                continue;
+            }
+            out.push((
+                SecurityCutKey::BaseBranch {
+                    period: violation.period,
+                    monitored_branch_idx: violation.monitored_branch_idx,
+                },
+                build_base_branch_flowgate(&violation, hourly_network, context, n_periods, true),
+            ));
+        }
+    }
+
+    out
+}
+
+fn screen_base_preseed_proxy(
+    period: usize,
+    proxy_label: &str,
+    proxy_network: Network,
+    context: &HourlySecurityContext,
+    n_buses: usize,
+    tolerance_pu: f64,
+    base_constrained_pairs: &HashSet<(usize, usize)>,
+    candidates: &mut BoundedBaseBranchViolationSet,
+) {
+    let pf = match surge_dc::solve_dc(&proxy_network) {
+        Ok(pf) => pf,
+        Err(err) => {
+            debug!(
+                period,
+                proxy_label,
+                error = %err,
+                "Security SCUC: base preseed DC PF proxy failed"
+            );
+            return;
+        }
+    };
+    if pf.theta.len() != n_buses {
+        debug!(
+            period,
+            proxy_label,
+            theta_len = pf.theta.len(),
+            n_buses,
+            "Security SCUC: base preseed DC PF proxy returned wrong theta size"
+        );
+        return;
+    }
+    let n_before = candidates.n_violations;
+    screen_base_branch_violations_into(
+        period,
+        &pf.theta,
+        context,
+        tolerance_pu,
+        base_constrained_pairs,
+        candidates,
+    );
+    debug!(
+        period,
+        proxy_label,
+        proxy_base_violations = candidates.n_violations.saturating_sub(n_before),
+        "Security SCUC: screened base preseed proxy"
+    );
+}
+
+fn dedup_base_preseed_violations(
+    violations: Vec<BaseBranchViolation>,
+    cap: usize,
+) -> Vec<BaseBranchViolation> {
+    if cap == 0 || violations.is_empty() {
+        return Vec::new();
+    }
+    let mut best_by_branch: HashMap<usize, BaseBranchViolation> = HashMap::new();
+    for violation in violations {
+        best_by_branch
+            .entry(violation.monitored_branch_idx)
+            .and_modify(|current| {
+                if violation.severity_pu > current.severity_pu {
+                    *current = violation.clone();
+                }
+            })
+            .or_insert(violation);
+    }
+    let mut deduped: Vec<BaseBranchViolation> = best_by_branch.into_values().collect();
+    deduped.sort_by(compare_base_branch_violation_severity_desc);
+    deduped.truncate(cap);
+    deduped
+}
+
+fn build_load_pattern_base_preseed_network(
+    network: &Network,
+    spec: &DispatchProblemSpec<'_>,
+    period: usize,
+) -> Network {
+    let mut out = build_base_preseed_load_network(network, spec, period);
+    balance_proxy_generation_to_load(&mut out);
+    out
+}
+
+fn build_economic_base_preseed_network(
+    network: &Network,
+    spec: &DispatchProblemSpec<'_>,
+    period: usize,
+) -> Network {
+    let mut out = build_base_preseed_load_network(network, spec, period);
+    balance_proxy_generation_by_merit(&mut out, spec, period);
+    out
+}
+
+fn build_base_preseed_load_network(
+    network: &Network,
+    spec: &DispatchProblemSpec<'_>,
+    period: usize,
+) -> Network {
+    let bus_map = network.bus_index_map();
+    let mut bus_load = network.bus_load_p_mw_with_map(&bus_map);
+    let base_mva = network.base_mva.max(1.0);
+
+    for (dl_idx, dl) in spec.dispatchable_loads.iter().enumerate() {
+        if !dl.in_service {
+            continue;
+        }
+        let target_mw = crate::scuc::problem::dispatchable_load_warm_start_target_mw_pub(
+            dl_idx, period, dl, spec, base_mva,
+        );
+        if target_mw <= 0.0 {
+            continue;
+        }
+        if let Some(&bus_idx) = bus_map.get(&dl.bus)
+            && let Some(load) = bus_load.get_mut(bus_idx)
+        {
+            *load += target_mw;
+        }
+    }
+
+    let mut out = network.clone();
+    out.loads.clear();
+    for (bus_idx, &load_mw) in bus_load.iter().enumerate() {
+        if load_mw <= 1e-6 {
+            continue;
+        }
+        if let Some(bus) = network.buses.get(bus_idx) {
+            out.loads.push(Load::new(bus.number, load_mw.max(0.0), 0.0));
+        }
+    }
+    out
+}
+
+fn balance_proxy_generation_to_load(network: &mut Network) {
+    let total_load_mw: f64 = network
+        .loads
+        .iter()
+        .filter(|load| load.in_service)
+        .map(|load| load.active_power_demand_mw.max(0.0))
+        .sum();
+    let total_pmax_mw: f64 = network
+        .generators
+        .iter()
+        .filter(|generator| generator.in_service)
+        .map(|generator| generator.pmax.max(0.0))
+        .sum();
+    if total_load_mw <= 1e-6 || total_pmax_mw <= 1e-6 {
+        return;
+    }
+
+    let ratio = total_load_mw / total_pmax_mw;
+    for generator in network.generators.iter_mut() {
+        if generator.in_service {
+            generator.p = generator.pmax.max(0.0) * ratio;
+        }
+    }
+}
+
+fn balance_proxy_generation_by_merit(
+    network: &mut Network,
+    spec: &DispatchProblemSpec<'_>,
+    period: usize,
+) {
+    let total_load_mw: f64 = network
+        .loads
+        .iter()
+        .filter(|load| load.in_service)
+        .map(|load| load.active_power_demand_mw.max(0.0))
+        .sum();
+    if total_load_mw <= 1e-6 {
+        return;
+    }
+
+    let mut merit: Vec<(f64, usize)> = network
+        .generators
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, generator)| {
+            if !generator.in_service {
+                return None;
+            }
+            let pmax = generator.pmax.max(0.0);
+            if pmax <= 1e-6 {
+                return None;
+            }
+            let pmin = generator.pmin.max(0.0).min(pmax);
+            let economics = resolve_generator_economics_for_period(
+                idx,
+                period,
+                generator,
+                spec.offer_schedules,
+                Some(pmax),
+            );
+            let marginal_cost = economics
+                .as_ref()
+                .map(|econ| econ.cost.as_ref().marginal_cost(pmin))
+                .unwrap_or(1_000.0);
+            let startup_adder = economics
+                .as_ref()
+                .map(|econ| {
+                    let offline_hours = spec.initial_offline_hours_at(idx).unwrap_or(0.0);
+                    econ.startup_cost_for_offline_hours(offline_hours).max(0.0) / pmax.max(1.0)
+                })
+                .unwrap_or(0.0);
+            let storage_adder = if generator.storage.is_some() {
+                250.0
+            } else {
+                0.0
+            };
+            Some((marginal_cost + startup_adder + storage_adder, idx))
+        })
+        .collect();
+    if merit.is_empty() {
+        balance_proxy_generation_to_load(network);
+        return;
+    }
+    merit.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+
+    for generator in network.generators.iter_mut() {
+        if generator.in_service {
+            generator.p = 0.0;
+        }
+    }
+
+    let mut remaining = total_load_mw;
+    for &(_, idx) in &merit {
+        if remaining <= 1e-6 {
+            break;
+        }
+        let pmax = network.generators[idx].pmax.max(0.0);
+        let pg = pmax.min(remaining);
+        network.generators[idx].p = pg;
+        remaining -= pg;
+    }
+    if remaining > 1e-6 {
+        balance_proxy_generation_to_load(network);
+    }
 }
 
 fn build_branch_security_flowgate(
@@ -2910,6 +4209,57 @@ fn build_branch_security_flowgate(
     }
 }
 
+fn build_base_branch_flowgate(
+    violation: &BaseBranchViolation,
+    hourly_network: &Network,
+    context: &HourlySecurityContext,
+    n_periods: usize,
+    preseed: bool,
+) -> surge_network::network::Flowgate {
+    use surge_network::network::{BranchRef, Flowgate, FlowgateBreachSides, WeightedBranchRef};
+
+    let monitored_branch = &hourly_network.branches[violation.monitored_branch_idx];
+    let limit_mw = monitored_branch.rating_for(BranchRatingCondition::Base);
+    let ptdf_per_bus = match context.ptdf.row(violation.monitored_branch_idx) {
+        Some(ptdf_l) => compute_single_branch_ptdf_per_bus(ptdf_l, hourly_network),
+        None => Vec::new(),
+    };
+    let active_period =
+        (n_periods > 1 && violation.period < n_periods).then_some(violation.period as u32);
+
+    Flowgate {
+        name: format!(
+            "N0_t{}_{}_{}",
+            violation.period, monitored_branch.from_bus, monitored_branch.to_bus
+        ),
+        monitored: vec![WeightedBranchRef {
+            branch: BranchRef::new(
+                monitored_branch.from_bus,
+                monitored_branch.to_bus,
+                monitored_branch.circuit.clone(),
+            ),
+            coefficient: 1.0,
+        }],
+        contingency_branch: None,
+        limit_mw,
+        limit_reverse_mw: 0.0,
+        in_service: true,
+        limit_mw_schedule: Vec::new(),
+        limit_reverse_mw_schedule: Vec::new(),
+        hvdc_coefficients: Vec::new(),
+        hvdc_band_coefficients: Vec::new(),
+        ptdf_per_bus,
+        limit_mw_active_period: active_period,
+        breach_sides: if preseed {
+            FlowgateBreachSides::Both
+        } else if violation.breach_upper {
+            FlowgateBreachSides::Upper
+        } else {
+            FlowgateBreachSides::Lower
+        },
+    }
+}
+
 /// Below this magnitude we treat a per-bus effective PTDF coefficient
 /// as zero. Avoids storing a long tail of dense-but-trivial entries on
 /// every flowgate (e.g. the slack bus row, where PTDF rounds to zero
@@ -2919,7 +4269,18 @@ fn build_branch_security_flowgate(
 /// PTDF rows averaged ~2,118 NZ at 1e-6 (essentially fully dense across
 /// all 617 buses); raising to 1e-4 sheds the bulk of that without
 /// changing which cuts are emitted or their economic meaning.
-const PTDF_PER_BUS_TOL: f64 = 1e-3;
+const DEFAULT_PTDF_PER_BUS_TOL: f64 = 1e-3;
+
+fn ptdf_per_bus_tol() -> f64 {
+    static VALUE: OnceLock<f64> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("SURGE_SCUC_SECURITY_PTDF_PER_BUS_TOL")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .unwrap_or(DEFAULT_PTDF_PER_BUS_TOL)
+    })
+}
 
 /// Effective per-bus PTDF for an N-1 cut on monitored branch `l`
 /// post-contingency `k`: `eff_i = ptdf_l[i] + lodf_lk × ptdf_k[i]`.
@@ -2931,10 +4292,11 @@ fn compute_branch_security_ptdf_per_bus(
 ) -> Vec<(u32, f64)> {
     debug_assert_eq!(ptdf_l.len(), ptdf_k.len());
     debug_assert_eq!(ptdf_l.len(), hourly_network.buses.len());
+    let tol = ptdf_per_bus_tol();
     let mut out = Vec::new();
     for (i, bus) in hourly_network.buses.iter().enumerate() {
         let coeff = ptdf_l[i] + lodf_lk * ptdf_k[i];
-        if coeff.abs() > PTDF_PER_BUS_TOL {
+        if coeff.abs() > tol {
             out.push((bus.number, coeff));
         }
     }
@@ -2945,10 +4307,11 @@ fn compute_branch_security_ptdf_per_bus(
 /// flowgate: `eff_i = ptdf_l[i]`.
 fn compute_single_branch_ptdf_per_bus(ptdf_l: &[f64], hourly_network: &Network) -> Vec<(u32, f64)> {
     debug_assert_eq!(ptdf_l.len(), hourly_network.buses.len());
+    let tol = ptdf_per_bus_tol();
     let mut out = Vec::new();
     for (i, bus) in hourly_network.buses.iter().enumerate() {
         let coeff = ptdf_l[i];
-        if coeff.abs() > PTDF_PER_BUS_TOL {
+        if coeff.abs() > tol {
             out.push((bus.number, coeff));
         }
     }
@@ -3008,6 +4371,20 @@ fn build_hvdc_security_flowgate(
     }
 }
 
+fn screen_refit_over_budget(
+    clean: bool,
+    pending_loss_feedback: bool,
+    budget: Option<f64>,
+    elapsed: f64,
+    previous_solve: f64,
+) -> bool {
+    (!clean || pending_loss_feedback) && refit_exceeds_budget(budget, elapsed, previous_solve)
+}
+
+fn refit_exceeds_budget(budget: Option<f64>, elapsed: f64, previous_solve: f64) -> bool {
+    budget.is_some_and(|limit| elapsed + previous_solve > limit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3018,6 +4395,44 @@ mod tests {
     use crate::solution::RawDispatchPeriodResult;
     use surge_network::Network;
     use surge_network::network::{Branch, Bus, BusType, Generator};
+
+    #[test]
+    fn dense_refit_scales_with_matrix_width_and_spare_time() {
+        let cap =
+            |width, secs| super::dense_cut_budget(2500, Some(12_000_000), width, secs, Some(240.));
+        assert_eq!(cap(20_000, 120.), 150);
+        assert_eq!(cap(40_000, 120.), 75);
+        assert_eq!(cap(20_000, 160.), 75);
+        assert_eq!(cap(20_000, 240.), 1);
+        assert_eq!(cap(40, 120.), 2500);
+        assert_eq!(super::dense_cut_budget(0, Some(1), 10, 1., Some(1.)), 0);
+        assert_eq!(super::dense_cut_budget(77, None, 10, 1., Some(1.)), 77);
+    }
+
+    #[test]
+    fn budget_covers_loss_refits_without_rejecting_a_finished_screen() {
+        let over =
+            |clean, pending| screen_refit_over_budget(clean, pending, Some(240.), 412., 392.);
+        assert!(over(true, true));
+        assert!(over(false, false));
+        assert!(!over(true, false));
+        assert!(!screen_refit_over_budget(
+            true,
+            true,
+            Some(240.),
+            120.,
+            120.
+        ));
+        assert!(!screen_refit_over_budget(true, true, None, 412., 392.));
+    }
+
+    #[test]
+    fn refit_budget_includes_setup_and_screening() {
+        assert!(refit_exceeds_budget(Some(240.), 145., 130.));
+        assert!(!refit_exceeds_budget(Some(240.), 100., 70.));
+        assert!(!refit_exceeds_budget(Some(240.), 130., 110.));
+        assert!(!refit_exceeds_budget(None, 145., 130.));
+    }
 
     fn triangle_security_network(monitored_limit_mw: f64) -> Network {
         let mut net = Network::new("security_triangle");
@@ -3052,6 +4467,7 @@ mod tests {
             hvdc_contingency_indices,
             preseed_count_per_period: 0,
             preseed_method: SecurityPreseedMethod::None,
+            base_preseed_count_per_period: 0,
             cut_strategy: SecurityCutStrategy::Fixed,
             max_active_cuts: None,
             cut_retire_after_rounds: None,
@@ -3082,13 +4498,36 @@ mod tests {
     }
 
     #[test]
-    fn dense_ptdf_estimate_counts_all_period_values() {
+    fn dense_ptdf_cache_counts_distinct_electrical_inputs() {
         let network = triangle_security_network(100.0);
-        let expected = 2 * network.n_branches() * network.n_buses() * std::mem::size_of::<f64>();
-        assert_eq!(
-            estimate_dense_ptdf_bytes(&[network.clone(), network]),
-            expected
+        let bytes = network.n_branches() * network.n_buses() * std::mem::size_of::<f64>();
+        let mut hours = vec![network; 7];
+        hours[1].branches[1].x *= 2.;
+        hours[2].branches[1].tap = 1.05;
+        hours[3].branches[1].in_service = false;
+        hours[4].branches[1].rating_a_mva = 0.;
+        hours[5].buses.swap(1, 2);
+        let sources = security_ptdf_sources(&hours, 1.);
+        assert_eq!(sources, [0, 1, 2, 3, 4, 5, 0]);
+        assert_eq!(estimate_dense_ptdf_bytes(&hours, &sources), 6 * bytes);
+    }
+
+    #[test]
+    fn recovery_checks_every_period_under_the_requested_outage() {
+        let mut hours = vec![triangle_security_network(80.0); 2];
+        let options = security_spec(
+            DispatchInput {
+                n_periods: 2,
+                ..Default::default()
+            },
+            vec![0],
+            vec![],
         );
+        let (contexts, _) = build_hourly_security_contexts(&hours, &options, 1.).unwrap();
+        assert!(connected_schedule(None, &hours, &contexts));
+        hours[1].branches[1].in_service = false;
+        assert!(!connected_schedule(None, &hours, &contexts));
+        assert!(!connected_schedule(None, &hours, &contexts[..1]));
     }
 
     #[test]
@@ -3105,8 +4544,10 @@ mod tests {
             vec![],
         );
 
-        let context0 = build_hourly_security_context(&hour0, &options, 1.0).unwrap();
-        let context1 = build_hourly_security_context(&hour1, &options, 1.0).unwrap();
+        let (contexts, _) =
+            build_hourly_security_contexts(&[hour0.clone(), hour1.clone()], &options, 1.0).unwrap();
+        let [context0, context1]: [HourlySecurityContext; 2] = contexts.try_into().ok().unwrap();
+        assert!(Arc::ptr_eq(&context0.ptdf, &context1.ptdf));
         let angles = [0.0, -0.05, -0.025];
 
         let hour0_violations = screen_branch_violations(
@@ -3158,7 +4599,7 @@ mod tests {
             vec![],
         );
 
-        let context = build_hourly_security_context(&hourly_network, &options, 1.0).unwrap();
+        let context = build_hourly_security_context(&hourly_network, &options, 1.0, None).unwrap();
 
         assert!(
             !context.branch_contingencies.contains_key(&1),
@@ -3219,7 +4660,7 @@ mod tests {
             vec![0],
         );
 
-        let context = build_hourly_security_context(&hourly_network, &options, 0.5).unwrap();
+        let context = build_hourly_security_context(&hourly_network, &options, 0.5, None).unwrap();
         let dispatch = RawDispatchPeriodResult {
             hvdc_dispatch_mw: vec![75.0],
             hvdc_band_dispatch_mw: vec![vec![50.0, 25.0]],

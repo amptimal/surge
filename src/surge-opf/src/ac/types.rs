@@ -10,7 +10,7 @@ use surge_network::Network;
 use surge_solution::{OpfSolution, PfSolution};
 
 use super::sensitivity::BendersCut;
-use crate::backends::NlpSolver;
+use crate::backends::{LpSolver, NlpSolver};
 
 pub use super::solve::solve_ac_opf;
 
@@ -181,6 +181,8 @@ impl WarmStart {
 /// not be mixed into the serializable/public AC-OPF problem specification.
 #[derive(Debug, Clone, Default)]
 pub struct AcOpfRuntime {
+    /// Override LP solver backend for internal DC-OPF warm starts/surrogates.
+    pub lp_solver: Option<Arc<dyn LpSolver>>,
     /// Override NLP solver backend. `None` = use the canonical default NLP policy.
     pub nlp_solver: Option<Arc<dyn NlpSolver>>,
     /// Warm-start the NLP solver from a prior AC operating point.
@@ -208,6 +210,12 @@ pub struct AcOpfRuntime {
 }
 
 impl AcOpfRuntime {
+    /// Set the LP solver backend for internal DC-OPF warm starts/surrogates (builder pattern).
+    pub fn with_lp_solver(mut self, solver: Arc<dyn LpSolver>) -> Self {
+        self.lp_solver = Some(solver);
+        self
+    }
+
     /// Set the NLP solver backend (builder pattern).
     pub fn with_nlp_solver(mut self, solver: Arc<dyn NlpSolver>) -> Self {
         self.nlp_solver = Some(solver);
@@ -449,6 +457,10 @@ pub struct AcOpfOptions {
     pub tolerance: f64,
     /// Maximum solver iterations.
     pub max_iterations: u32,
+    /// Optional wall-clock time limit per NLP attempt. `None` leaves the
+    /// backend unbounded; production market workflows should keep this
+    /// finite so AC-SCED can fail fast and hand control back to SCUC.
+    pub time_limit_secs: Option<f64>,
     /// NLP solver print level (0=silent, 5=verbose).
     pub print_level: i32,
     /// Whether to enforce branch thermal limits.
@@ -461,6 +473,8 @@ pub struct AcOpfOptions {
     /// `thermal_limit_slack_penalty_per_mva * sigma_mva`, allowing AC-OPF to
     /// return the minimum-overflow solution instead of hard-failing.
     ///
+    /// The time-coupled AC horizon uses one shared slack for both ends
+    /// of each branch and prices the larger terminal overload once.
     /// Default: `0.0` (disabled; historical hard-limit behavior).
     pub thermal_limit_slack_penalty_per_mva: f64,
     /// Penalty for per-bus active-power balance slack variables ($/MW-h).
@@ -539,6 +553,21 @@ pub struct AcOpfOptions {
     /// was already implemented and produces superior convergence for the vast
     /// majority of practical OPF problems.
     pub exact_hessian: bool,
+    /// Use linear epigraphs for convex piecewise-linear generator bids.
+    pub piecewise_linear_epigraph: bool,
+    /// Internal initialization for a coupled solve after local OPFs stall.
+    #[serde(skip)]
+    pub project_ac_start: bool,
+    /// Reconcile local generator starts with replacement bus voltages.
+    /// Applied to initialization only, including economic seed OPFs.
+    #[serde(skip)]
+    pub balance_ac_start: bool,
+    /// Optional zonal active reserve offers for time-coupled dispatch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_reserves: Option<Arc<super::horizon::reserves::Market>>,
+    /// Single branch outages screened after the coupled AC solve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branch_outages: Vec<usize>,
     /// Ipopt `nlp_scaling_method` setting (exact-Hessian path only).
     ///
     /// Default: `"gradient-based"` — Ipopt scales each constraint row by the
@@ -710,6 +739,7 @@ impl Default for AcOpfOptions {
         Self {
             tolerance: 1e-8,
             max_iterations: 0, // 0 = auto: max(500, n_buses / 20)
+            time_limit_secs: Some(300.0),
             print_level: 0,
             enforce_thermal_limits: true,
             thermal_limit_slack_penalty_per_mva: 0.0,
@@ -720,6 +750,11 @@ impl Default for AcOpfOptions {
             min_rate_a: 1.0,
             enforce_angle_limits: false,
             exact_hessian: true,
+            piecewise_linear_epigraph: false,
+            project_ac_start: false,
+            balance_ac_start: false,
+            active_reserves: None,
+            branch_outages: Vec::new(),
             nlp_scaling_method: "gradient-based".to_string(),
             optimize_switched_shunts: false,
             optimize_taps: false,

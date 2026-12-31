@@ -185,13 +185,13 @@ fn collect_dc_reduced_cost_overrides(
                     cfg.presets.at_pmin.downward_per_mw2,
                 )
             };
-            if let Some(scale) = cfg.shadow_scale_dollars_per_mw {
-                if scale > 0.0 {
-                    if is_upper {
-                        down += scale * shadow.abs();
-                    } else {
-                        up += scale * shadow.abs();
-                    }
+            if let Some(scale) = cfg.shadow_scale_dollars_per_mw
+                && scale > 0.0
+            {
+                if is_upper {
+                    down += scale * shadow.abs();
+                } else {
+                    up += scale * shadow.abs();
                 }
             }
             bump(&mut out, resource_id, up, down);
@@ -353,19 +353,19 @@ fn collect_lmp_marginal_cost_overrides(
             if arbitrage > cfg.arbitrage_tolerance_dollars_per_mwh {
                 let up = cfg.presets.at_pmax.upward_per_mw2;
                 let mut down = cfg.presets.at_pmax.downward_per_mw2;
-                if let Some(scale) = cfg.arbitrage_scale_per_dollar_per_mwh {
-                    if scale > 0.0 {
-                        down += scale * arbitrage;
-                    }
+                if let Some(scale) = cfg.arbitrage_scale_per_dollar_per_mwh
+                    && scale > 0.0
+                {
+                    down += scale * arbitrage;
                 }
                 bump(&mut out, &r.resource_id, up, down);
             } else if arbitrage < -cfg.arbitrage_tolerance_dollars_per_mwh {
                 let mut up = cfg.presets.at_pmin.upward_per_mw2;
                 let down = cfg.presets.at_pmin.downward_per_mw2;
-                if let Some(scale) = cfg.arbitrage_scale_per_dollar_per_mwh {
-                    if scale > 0.0 {
-                        up += scale * arbitrage.abs();
-                    }
+                if let Some(scale) = cfg.arbitrage_scale_per_dollar_per_mwh
+                    && scale > 0.0
+                {
+                    up += scale * arbitrage.abs();
                 }
                 bump(&mut out, &r.resource_id, up, down);
             }

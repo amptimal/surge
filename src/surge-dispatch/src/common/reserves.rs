@@ -42,6 +42,7 @@ pub struct ReserveLpCtx<'a> {
     pub generator_area: &'a [usize],
     pub prev_dispatch_mw: Option<&'a [f64]>,
     pub prev_dispatch_mask: Option<&'a [bool]>,
+    pub next_commitment: Option<&'a [bool]>,
     pub dt_hours: f64,
     pub base: f64,
     pub ramp_sharing: &'a RampSharingConfig,
@@ -69,6 +70,7 @@ impl<'a> ReserveLpCtx<'a> {
         let committed: Vec<bool> = (0..gen_indices.len())
             .map(|j| period_spec.is_committed(j))
             .collect();
+        let next_commitment = period_spec.next_fixed_commitment();
         let (dl_orig_idx, dl_list): (Vec<usize>, Vec<&DispatchableLoad>) = spec
             .dispatchable_loads
             .iter()
@@ -105,6 +107,7 @@ impl<'a> ReserveLpCtx<'a> {
             generator_area: spec.generator_area,
             prev_dispatch_mw,
             prev_dispatch_mask,
+            next_commitment,
             // Reserve costs and shortfall penalties are
             // `dt × c × variable`. Use the actual period duration so
             // non-uniform horizons stay dimensionally correct — the
@@ -322,6 +325,8 @@ pub(crate) struct ActiveZonalRequirement {
     /// Number of in-zone generator rows induced by
     /// `largest_generator_dispatch_coefficient`.
     pub largest_generator_row_count: usize,
+    /// Free column for the common zonal balance on large peak envelopes.
+    pub balance_col: Option<usize>,
 }
 
 impl ActiveProduct {
@@ -359,9 +364,95 @@ impl ActiveZonalRequirement {
         }
     }
 
-    fn row_count(&self) -> usize {
+    pub(crate) fn priced_rows(&self) -> usize {
         self.largest_generator_row_count.max(1)
     }
+
+    pub(crate) fn row_count(&self) -> usize {
+        self.priced_rows() + usize::from(self.balance_col.is_some())
+    }
+
+    /// Each generator sets a floor on the same expression B, consisting
+    /// of reserve awards, zonal slack and the served-load adjustment.
+    /// On large zones emit B once as the equality B - t = 0. Each of
+    /// the original rows becomes t - alpha * pg[j] >= requirement.
+    /// The last row has a fixed zero RHS and no direct price contribution.
+    pub(crate) fn emit_balance(
+        &self,
+        columns: ZonalColumns<'_>,
+        mut emit: impl FnMut(usize, usize, f64),
+    ) {
+        let ZonalColumns {
+            layout,
+            product,
+            generators,
+            loads,
+            groups,
+            slack,
+            pg,
+            dl,
+        } = columns;
+        let peak = self
+            .balance_largest_generator_dispatch_coefficient
+            .unwrap_or(0.0);
+        let served = self
+            .balance_served_dispatchable_load_coefficient
+            .unwrap_or(0.0);
+        let mut terms = Vec::new();
+        for &idx in &product.balance_product_indices {
+            let Some(balance) = layout.products.get(idx) else {
+                continue;
+            };
+            for &j in generators {
+                if let Some(col) = balance.gen_reserve_col(j) {
+                    terms.push((col, 1.0));
+                }
+            }
+            for &g in groups {
+                if let Some(col) = balance.dl_group_reserve_col(g) {
+                    terms.push((col, 1.0));
+                }
+            }
+        }
+        if served > 0.0 {
+            terms.extend(loads.iter().map(|&k| (dl + k, -served)));
+        }
+        terms.push((slack, 1.0));
+        if let Some(total) = self.balance_col {
+            let definition = self.priced_rows();
+            for &(j, v) in &terms {
+                emit(definition, j, v);
+            }
+            emit(definition, total, -1.0);
+            terms.clear();
+            terms.push((total, 1.0));
+        }
+        if peak > 0.0 && !generators.is_empty() {
+            debug_assert_eq!(self.priced_rows(), generators.len());
+            for (i, &g) in generators.iter().enumerate() {
+                for &(j, v) in &terms {
+                    emit(i, j, v);
+                }
+                emit(i, pg + g, -peak);
+            }
+        } else {
+            for (j, v) in terms {
+                emit(0, j, v);
+            }
+        }
+    }
+}
+
+/// All indices are relative to the current dispatch interval.
+pub(crate) struct ZonalColumns<'a> {
+    pub layout: &'a ReserveLpLayout,
+    pub product: &'a ActiveProduct,
+    pub generators: &'a [usize],
+    pub loads: &'a [usize],
+    pub groups: &'a [usize],
+    pub slack: usize,
+    pub pg: usize,
+    pub dl: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -921,6 +1012,7 @@ pub fn build_layout(
                         .served_dispatchable_load_coefficient,
                     balance_largest_generator_dispatch_coefficient: req
                         .largest_generator_dispatch_coefficient,
+                    balance_col: None,
                     largest_generator_row_count: req
                         .largest_generator_dispatch_coefficient
                         .filter(|coeff| *coeff > 0.0)
@@ -938,13 +1030,12 @@ pub fn build_layout(
         });
 
     for (idx, req) in zonal_reqs.iter().enumerate() {
-        if let Some(product_reqs) = zonal_reqs_by_product.get_mut(req.product_id.as_str()) {
-            if let Some(active_req) = product_reqs
+        if let Some(product_reqs) = zonal_reqs_by_product.get_mut(req.product_id.as_str())
+            && let Some(active_req) = product_reqs
                 .iter_mut()
                 .find(|candidate| candidate.zone_id == req.zone_id && candidate.req_idx == 0)
-            {
-                active_req.req_idx = idx;
-            }
+        {
+            active_req.req_idx = idx;
         }
     }
 
@@ -1161,6 +1252,31 @@ pub fn build_layout(
                     )
                 })
                 .unwrap_or(0);
+        }
+    }
+
+    // A peak floor repeats the entire cumulative award sum, even
+    // when the requirement itself has no served-load coefficient.
+    // Include demand awards from every substitutable product.
+    let demand_awards: Vec<_> = active
+        .iter()
+        .map(|ap| !ap.dl_group_participation.is_empty())
+        .collect();
+    for product in &mut active {
+        let includes_demand = product
+            .balance_product_indices
+            .iter()
+            .any(|&k| demand_awards[k]);
+        for req in &mut product.zonal_reqs {
+            let served_load = n_dl > 0
+                && req
+                    .balance_served_dispatchable_load_coefficient
+                    .is_some_and(|v| v > 0.);
+            let floors = req.largest_generator_row_count;
+            if floors >= 128 || (floors > 1 && (served_load || includes_demand)) {
+                req.balance_col = Some(var_cursor);
+                var_cursor += 1;
+            }
         }
     }
 
@@ -1585,6 +1701,10 @@ pub fn set_bounds(
             let col = ap.zonal_slack_offset + zi;
             col_lower[col] = 0.0;
             col_upper[col] = zonal_requirement_upper_bound_mw(req, ctx) / base;
+            if let Some(total) = req.balance_col {
+                col_lower[total] = f64::NEG_INFINITY;
+                col_upper[total] = f64::INFINITY;
+            }
         }
     }
 }
@@ -1729,10 +1849,10 @@ pub fn build_constraints(
                 val: 1.0,
             });
             for ap in &layout.products {
-                if ap.product.energy_coupling == EnergyCoupling::Headroom {
-                    if let Some(col) = ap.gen_reserve_col(j) {
-                        triplets.push(Triplet { row, col, val: 1.0 });
-                    }
+                if ap.product.energy_coupling == EnergyCoupling::Headroom
+                    && let Some(col) = ap.gen_reserve_col(j)
+                {
+                    triplets.push(Triplet { row, col, val: 1.0 });
                 }
             }
             row_lower[row - row_base] = f64::NEG_INFINITY;
@@ -1761,10 +1881,10 @@ pub fn build_constraints(
                 val: -1.0,
             });
             for ap in &layout.products {
-                if ap.product.energy_coupling == EnergyCoupling::Footroom {
-                    if let Some(col) = ap.gen_reserve_col(j) {
-                        triplets.push(Triplet { row, col, val: 1.0 });
-                    }
+                if ap.product.energy_coupling == EnergyCoupling::Footroom
+                    && let Some(col) = ap.gen_reserve_col(j)
+                {
+                    triplets.push(Triplet { row, col, val: 1.0 });
                 }
             }
             row_lower[row - row_base] = f64::NEG_INFINITY;
@@ -1802,10 +1922,10 @@ pub fn build_constraints(
                 pmax_sum_pu += ctx.dl_pmax_pu.get(k).copied().unwrap_or(dl.p_max_pu);
             }
             for ap in &layout.products {
-                if dl_energy_coupling(&ap.product) == EnergyCoupling::Headroom {
-                    if let Some(col) = ap.dl_group_reserve_col(gi) {
-                        triplets.push(Triplet { row, col, val: 1.0 });
-                    }
+                if dl_energy_coupling(&ap.product) == EnergyCoupling::Headroom
+                    && let Some(col) = ap.dl_group_reserve_col(gi)
+                {
+                    triplets.push(Triplet { row, col, val: 1.0 });
                 }
             }
             row_lower[row - row_base] = f64::NEG_INFINITY;
@@ -1837,10 +1957,10 @@ pub fn build_constraints(
                 pmin_sum_pu += ctx.dl_list[k].p_min_pu;
             }
             for ap in &layout.products {
-                if dl_energy_coupling(&ap.product) == EnergyCoupling::Footroom {
-                    if let Some(col) = ap.dl_group_reserve_col(gi) {
-                        triplets.push(Triplet { row, col, val: 1.0 });
-                    }
+                if dl_energy_coupling(&ap.product) == EnergyCoupling::Footroom
+                    && let Some(col) = ap.dl_group_reserve_col(gi)
+                {
+                    triplets.push(Triplet { row, col, val: 1.0 });
                 }
             }
             row_lower[row - row_base] = f64::NEG_INFINITY;
@@ -2176,64 +2296,31 @@ pub fn build_constraints(
             // which treats these coefficients as dimensionless on the display
             // side, and `zonal_requirement_upper_bound_mw` which multiplies
             // them against MW quantities directly.
-            let largest_coeff = req
-                .balance_largest_generator_dispatch_coefficient
-                .unwrap_or(0.0);
-            let served_dl_coeff = req
-                .balance_served_dispatchable_load_coefficient
-                .unwrap_or(0.0);
-            let has_peak_rows = largest_coeff > 0.0 && !zone_gen_indices.is_empty();
-
-            let mut emit_row = |peak_gen_local: Option<usize>, row: usize| {
-                for balance_idx in &ap.balance_product_indices {
-                    let Some(balance_product) = layout.products.get(*balance_idx) else {
-                        continue;
-                    };
-                    for &j in &zone_gen_indices {
-                        if let Some(col) = balance_product.gen_reserve_col(j) {
-                            triplets.push(Triplet { row, col, val: 1.0 });
-                        }
-                    }
-                    for &gi in &zone_group_indices {
-                        if let Some(col) = balance_product.dl_group_reserve_col(gi) {
-                            triplets.push(Triplet { row, col, val: 1.0 });
-                        }
-                    }
-                }
-                for &k in &zone_dl_indices {
-                    if served_dl_coeff > 0.0 {
-                        triplets.push(Triplet {
-                            row,
-                            col: dl_offset + k,
-                            val: -served_dl_coeff,
-                        });
-                    }
-                }
-                if let Some(j) = peak_gen_local {
-                    triplets.push(Triplet {
-                        row,
-                        col: pg_offset + j,
-                        val: -largest_coeff,
-                    });
-                }
-                triplets.push(Triplet {
-                    row,
-                    col: ap.zonal_slack_offset + zi,
-                    val: 1.0,
-                });
-                row_lower[row - row_base] = zonal_rhs;
-                row_upper[row - row_base] = f64::INFINITY;
+            let columns = ZonalColumns {
+                layout,
+                product: ap,
+                generators: &zone_gen_indices,
+                loads: &zone_dl_indices,
+                groups: &zone_group_indices,
+                slack: ap.zonal_slack_offset + zi,
+                pg: pg_offset,
+                dl: dl_offset,
             };
-
-            if has_peak_rows {
-                for &peak_gen_local in &zone_gen_indices {
-                    emit_row(Some(peak_gen_local), row_cursor);
-                    row_cursor += 1;
-                }
-            } else {
-                emit_row(None, row_cursor);
-                row_cursor += 1;
+            req.emit_balance(columns, |offset, col, val| {
+                triplets.push(Triplet {
+                    row: row_cursor + offset,
+                    col,
+                    val,
+                });
+            });
+            let first = row_cursor - row_base;
+            row_lower[first..first + req.priced_rows()].fill(zonal_rhs);
+            if req.balance_col.is_some() {
+                let eq = first + req.priced_rows();
+                row_lower[eq] = 0.0;
+                row_upper[eq] = 0.0;
             }
+            row_cursor += req.row_count();
         }
     }
 
@@ -2263,24 +2350,30 @@ pub fn build_constraints(
                 });
 
                 for ap in &layout.products {
-                    if ap.product.direction == ReserveDirection::Up {
-                        if let Some(col) = ap.gen_reserve_col(j) {
-                            triplets.push(Triplet {
-                                row,
-                                col,
-                                val: coeff,
-                            });
-                        }
+                    if ap.product.direction == ReserveDirection::Up
+                        && let Some(col) = ap.gen_reserve_col(j)
+                    {
+                        triplets.push(Triplet {
+                            row,
+                            col,
+                            val: coeff,
+                        });
                     }
                 }
 
                 row_lower[row - row_base] = f64::NEG_INFINITY;
                 row_upper[row - row_base] = if let Some(prev_pg_mw) = ctx.prev_dispatch_at(j) {
-                    let ramp_up_mw = g
-                        .ramp_up_mw_per_min()
-                        .map(|r| r * 60.0 * ctx.dt_hours)
-                        .unwrap_or(f64::INFINITY);
-                    (prev_pg_mw + ramp_up_mw) / base
+                    let is_committed = ctx.committed.get(j).copied().unwrap_or(true);
+                    let ramp_up_mw = if is_committed && prev_pg_mw <= 1e-6 {
+                        g.startup_ramp_mw_per_period(1.0)
+                    } else {
+                        g.ramp_up_mw_per_min()
+                            .map(|r| r * 60.0 * ctx.dt_hours)
+                            .unwrap_or(f64::INFINITY)
+                    };
+                    let raw_upper_mw = prev_pg_mw + ramp_up_mw;
+                    let min_feasible_pg_mw = if is_committed { g.pmin } else { 0.0 };
+                    raw_upper_mw.max(min_feasible_pg_mw) / base
                 } else {
                     f64::INFINITY
                 };
@@ -2301,24 +2394,38 @@ pub fn build_constraints(
                 });
 
                 for ap in &layout.products {
-                    if ap.product.direction == ReserveDirection::Down {
-                        if let Some(col) = ap.gen_reserve_col(j) {
-                            triplets.push(Triplet {
-                                row,
-                                col,
-                                val: coeff,
-                            });
-                        }
+                    if ap.product.direction == ReserveDirection::Down
+                        && let Some(col) = ap.gen_reserve_col(j)
+                    {
+                        triplets.push(Triplet {
+                            row,
+                            col,
+                            val: coeff,
+                        });
                     }
                 }
 
                 row_lower[row - row_base] = f64::NEG_INFINITY;
                 row_upper[row - row_base] = if let Some(prev_pg_mw) = ctx.prev_dispatch_at(j) {
-                    let ramp_dn_mw = g
-                        .ramp_down_mw_per_min()
-                        .map(|r| r * 60.0 * ctx.dt_hours)
-                        .unwrap_or(f64::INFINITY);
-                    (-prev_pg_mw + ramp_dn_mw) / base
+                    let is_committed = ctx.committed.get(j).copied().unwrap_or(true);
+                    let ramp_dn_mw = if !is_committed && prev_pg_mw > 1e-6 {
+                        g.shutdown_ramp_mw_per_period(1.0)
+                    } else {
+                        g.ramp_down_mw_per_min()
+                            .map(|r| r * 60.0 * ctx.dt_hours)
+                            .unwrap_or(f64::INFINITY)
+                    };
+                    let raw_upper_mw = -prev_pg_mw + ramp_dn_mw;
+                    let mut max_feasible_pg_mw = if is_committed { g.pmax } else { 0.0 };
+                    if ctx.spec.enforce_shutdown_deloading
+                        && is_committed
+                        && ctx.next_commitment.and_then(|next| next.get(j)).copied() == Some(false)
+                    {
+                        let shutdown_cap_mw =
+                            g.shutdown_ramp_mw_per_period(ctx.dt_hours).max(g.pmin);
+                        max_feasible_pg_mw = max_feasible_pg_mw.min(shutdown_cap_mw);
+                    }
+                    raw_upper_mw.max(-max_feasible_pg_mw) / base
                 } else {
                     f64::INFINITY
                 };
@@ -2472,7 +2579,7 @@ pub fn extract_results(
         for (zi, req) in ap.zonal_reqs.iter().enumerate() {
             let price = match row_dual {
                 Some(d) => {
-                    let zonal_dual = (0..req.row_count())
+                    let zonal_dual = (0..req.priced_rows())
                         .map(|offset| d[row_cursor + offset])
                         .sum::<f64>();
                     -zonal_dual / base
@@ -2595,16 +2702,16 @@ pub fn extract_constraint_results(
                 continue;
             }
             let shadow_price = -row_dual[row_cursor + local] / base;
-            if shadow_price.abs() > dual_tol {
-                if let Some(rid) = group_resource_id(gi) {
-                    results.push(RawConstraintPeriodResult {
-                        constraint_id: format!("reserve:coupling:aggregate:headroom:{}", rid),
-                        kind: ConstraintKind::ReserveCoupling,
-                        scope: ConstraintScope::Resource,
-                        shadow_price: Some(shadow_price),
-                        ..Default::default()
-                    });
-                }
+            if shadow_price.abs() > dual_tol
+                && let Some(rid) = group_resource_id(gi)
+            {
+                results.push(RawConstraintPeriodResult {
+                    constraint_id: format!("reserve:coupling:aggregate:headroom:{}", rid),
+                    kind: ConstraintKind::ReserveCoupling,
+                    scope: ConstraintScope::Resource,
+                    shadow_price: Some(shadow_price),
+                    ..Default::default()
+                });
             }
             local += 1;
         }
@@ -2622,16 +2729,16 @@ pub fn extract_constraint_results(
                 continue;
             }
             let shadow_price = -row_dual[row_cursor + local] / base;
-            if shadow_price.abs() > dual_tol {
-                if let Some(rid) = group_resource_id(gi) {
-                    results.push(RawConstraintPeriodResult {
-                        constraint_id: format!("reserve:coupling:aggregate:footroom:{}", rid),
-                        kind: ConstraintKind::ReserveCoupling,
-                        scope: ConstraintScope::Resource,
-                        shadow_price: Some(shadow_price),
-                        ..Default::default()
-                    });
-                }
+            if shadow_price.abs() > dual_tol
+                && let Some(rid) = group_resource_id(gi)
+            {
+                results.push(RawConstraintPeriodResult {
+                    constraint_id: format!("reserve:coupling:aggregate:footroom:{}", rid),
+                    kind: ConstraintKind::ReserveCoupling,
+                    scope: ConstraintScope::Resource,
+                    shadow_price: Some(shadow_price),
+                    ..Default::default()
+                });
             }
             local += 1;
         }
@@ -2692,16 +2799,16 @@ pub fn extract_constraint_results(
                 continue;
             }
             let shadow_price = -row_dual[row_cursor + local] / base;
-            if shadow_price.abs() > dual_tol {
-                if let Some(rid) = group_resource_id(gi) {
-                    results.push(RawConstraintPeriodResult {
-                        constraint_id: format!("reserve:shared_limit:{}:{}", ap.product.id, rid),
-                        kind: ConstraintKind::ReserveCoupling,
-                        scope: ConstraintScope::Resource,
-                        shadow_price: Some(shadow_price),
-                        ..Default::default()
-                    });
-                }
+            if shadow_price.abs() > dual_tol
+                && let Some(rid) = group_resource_id(gi)
+            {
+                results.push(RawConstraintPeriodResult {
+                    constraint_id: format!("reserve:shared_limit:{}:{}", ap.product.id, rid),
+                    kind: ConstraintKind::ReserveCoupling,
+                    scope: ConstraintScope::Resource,
+                    shadow_price: Some(shadow_price),
+                    ..Default::default()
+                });
             }
             local += 1;
         }
@@ -2756,19 +2863,19 @@ pub fn extract_constraint_results(
             EnergyCoupling::Headroom => {
                 for (local, &gi) in ap.dl_group_participation.iter().enumerate() {
                     let shadow_price = -row_dual[row_cursor + local] / base;
-                    if shadow_price.abs() > dual_tol {
-                        if let Some(rid) = group_resource_id(gi) {
-                            results.push(RawConstraintPeriodResult {
-                                constraint_id: format!(
-                                    "reserve:coupling:{}:headroom:{}",
-                                    ap.product.id, rid
-                                ),
-                                kind: ConstraintKind::ReserveCoupling,
-                                scope: ConstraintScope::Resource,
-                                shadow_price: Some(shadow_price),
-                                ..Default::default()
-                            });
-                        }
+                    if shadow_price.abs() > dual_tol
+                        && let Some(rid) = group_resource_id(gi)
+                    {
+                        results.push(RawConstraintPeriodResult {
+                            constraint_id: format!(
+                                "reserve:coupling:{}:headroom:{}",
+                                ap.product.id, rid
+                            ),
+                            kind: ConstraintKind::ReserveCoupling,
+                            scope: ConstraintScope::Resource,
+                            shadow_price: Some(shadow_price),
+                            ..Default::default()
+                        });
                     }
                 }
                 row_cursor += ap.dl_group_participation.len();
@@ -2776,19 +2883,19 @@ pub fn extract_constraint_results(
             EnergyCoupling::Footroom => {
                 for (local, &gi) in ap.dl_group_participation.iter().enumerate() {
                     let shadow_price = -row_dual[row_cursor + local] / base;
-                    if shadow_price.abs() > dual_tol {
-                        if let Some(rid) = group_resource_id(gi) {
-                            results.push(RawConstraintPeriodResult {
-                                constraint_id: format!(
-                                    "reserve:coupling:{}:footroom:{}",
-                                    ap.product.id, rid
-                                ),
-                                kind: ConstraintKind::ReserveCoupling,
-                                scope: ConstraintScope::Resource,
-                                shadow_price: Some(shadow_price),
-                                ..Default::default()
-                            });
-                        }
+                    if shadow_price.abs() > dual_tol
+                        && let Some(rid) = group_resource_id(gi)
+                    {
+                        results.push(RawConstraintPeriodResult {
+                            constraint_id: format!(
+                                "reserve:coupling:{}:footroom:{}",
+                                ap.product.id, rid
+                            ),
+                            kind: ConstraintKind::ReserveCoupling,
+                            scope: ConstraintScope::Resource,
+                            shadow_price: Some(shadow_price),
+                            ..Default::default()
+                        });
                     }
                 }
                 row_cursor += ap.dl_group_participation.len();
@@ -2807,6 +2914,9 @@ pub fn extract_constraint_results(
     }
 
     if layout.n_ramp_sharing_rows > 0 {
+        let ramp_row_start = row_base + layout.ramp_sharing_row_offset;
+        let ramp_row_end = ramp_row_start + layout.n_ramp_sharing_rows;
+        let mut ramp_row_cursor = ramp_row_start;
         let has_up = layout
             .products
             .iter()
@@ -2816,9 +2926,9 @@ pub fn extract_constraint_results(
             .iter()
             .any(|ap| ap.product.direction == ReserveDirection::Down);
 
-        if has_up {
+        if has_up && ramp_row_cursor + n_gen <= ramp_row_end {
             for (j, &gi) in ctx.gen_indices.iter().enumerate() {
-                let shadow_price = -row_dual[row_cursor + j] / base;
+                let shadow_price = -row_dual[ramp_row_cursor + j] / base;
                 if shadow_price.abs() > dual_tol {
                     results.push(RawConstraintPeriodResult {
                         constraint_id: format!(
@@ -2832,12 +2942,12 @@ pub fn extract_constraint_results(
                     });
                 }
             }
-            row_cursor += n_gen;
+            ramp_row_cursor += n_gen;
         }
 
-        if has_down {
+        if has_down && ramp_row_cursor + n_gen <= ramp_row_end {
             for (j, &gi) in ctx.gen_indices.iter().enumerate() {
-                let shadow_price = -row_dual[row_cursor + j] / base;
+                let shadow_price = -row_dual[ramp_row_cursor + j] / base;
                 if shadow_price.abs() > dual_tol {
                     results.push(RawConstraintPeriodResult {
                         constraint_id: format!(
@@ -3150,6 +3260,103 @@ mod tests {
     }
 
     #[test]
+    fn large_peak_envelope_preserves_every_floor_and_the_scarcity_price() {
+        check_peak_envelope::<160>();
+    }
+
+    #[test]
+    fn small_peak_envelope_shares_repeated_load_terms() {
+        check_peak_envelope::<3>();
+    }
+
+    fn check_peak_envelope<const N: usize>() {
+        let products = vec![make_test_products()[0].clone()];
+        let buses: Vec<u32> = (1..=N as u32).collect();
+        let reqs = vec![ZonalReserveRequirement {
+            zone_id: 7,
+            product_id: "spin".into(),
+            requirement_mw: 100.0,
+            per_period_mw: None,
+            shortfall_cost_per_unit: None,
+            served_dispatchable_load_coefficient: Some(0.125),
+            largest_generator_dispatch_coefficient: Some(0.75),
+            participant_bus_numbers: Some(buses.clone()),
+        }];
+        let base = N + 2;
+        let layout = build_layout(
+            &products,
+            &[],
+            &reqs,
+            &RampSharingConfig::default(),
+            &[0; N],
+            &buses,
+            N,
+            0,
+            2,
+            base,
+            false,
+            &dense_gen_participation(&products, N),
+            &[DlConsumerGroup {
+                key: None,
+                member_dl_indices: vec![0, 1],
+                canonical_bus: 1,
+            }],
+            &[vec![]],
+        );
+        let ap = &layout.products[0];
+        let req = &ap.zonal_reqs[0];
+        let total = req.balance_col.unwrap();
+        assert_eq!(req.priced_rows(), N);
+        assert_eq!(req.row_count(), N + 1);
+        assert_eq!(layout.n_reserve_rows, 2 * N + 1);
+        assert_eq!(total + 1, base + layout.n_reserve_vars);
+
+        let generators: Vec<usize> = (0..N).collect();
+        let mut x = vec![0.; base + layout.n_reserve_vars];
+        x[N] = 12.;
+        x[N + 1] = 4.;
+        x[ap.zonal_slack_offset] = 0.25;
+        for j in 0..N {
+            x[j] = j as f64 / 8.;
+            x[ap.gen_reserve_col(j).unwrap()] = 1. / 128.;
+        }
+        let mut terms = Vec::new();
+        req.emit_balance(
+            ZonalColumns {
+                layout: &layout,
+                product: ap,
+                generators: &generators,
+                loads: &[0, 1],
+                groups: &[],
+                pg: 0,
+                dl: N,
+                slack: ap.zonal_slack_offset,
+            },
+            |i, j, v| terms.push((i, j, v)),
+        );
+        assert_eq!(terms.len(), 3 * N + 4);
+        // Deliberately negative, so a nonnegative auxiliary would cut off
+        // an admissible balance before the generator floors are imposed.
+        x[total] = N as f64 / 128. + 0.25 - 0.125 * (x[N] + x[N + 1]);
+        let mut activity = vec![0.; N + 1];
+        for (i, j, v) in terms {
+            activity[i] += v * x[j];
+        }
+        assert_eq!(activity[N], 0.);
+        for i in 0..N {
+            assert_eq!(activity[i], x[total] - 0.75 * x[i]);
+        }
+
+        let mut dual = vec![0.; layout.n_reserve_rows];
+        dual[N] = -200.;
+        dual[2 * N - 1] = -500.;
+        dual[2 * N] = -700.;
+        let prices = extract_results(&layout, &x, Some(&dual), 0, N, 0, 0, 100.);
+        assert_eq!(prices.zonal_prices["7:spin"], 7.);
+        assert_eq!(prices.zonal_shortfall["7:spin"], 25.);
+    }
+
+    #[test]
     fn test_explicit_participant_zonal_peak_rows_match_participating_generators() {
         let products = vec![make_test_products()[0].clone()];
         let zonal_reqs = vec![ZonalReserveRequirement {
@@ -3186,6 +3393,64 @@ mod tests {
         assert_eq!(zonal_req.largest_generator_row_count, 2);
         assert_eq!(zonal_req.row_count(), 2);
         assert_eq!(layout.n_reserve_rows, 5); // 3 headroom + 2 zonal
+    }
+
+    #[test]
+    fn peak_without_load_coefficient_shares_demand_awards() {
+        let products = vec![make_test_products()[0].clone()];
+        let req = ZonalReserveRequirement {
+            zone_id: 1,
+            product_id: "spin".into(),
+            requirement_mw: 0.,
+            per_period_mw: None,
+            shortfall_cost_per_unit: None,
+            served_dispatchable_load_coefficient: None,
+            largest_generator_dispatch_coefficient: Some(2.),
+            participant_bus_numbers: Some(vec![1, 2, 3]),
+        };
+        let layout = build_layout(
+            &products,
+            &[],
+            &[req],
+            &RampSharingConfig::default(),
+            &[1; 3],
+            &[1, 2, 3],
+            3,
+            0,
+            1,
+            4,
+            false,
+            &dense_gen_participation(&products, 3),
+            &[DlConsumerGroup {
+                key: None,
+                member_dl_indices: vec![0],
+                canonical_bus: 1,
+            }],
+            &dense_dl_participation(&products, 1),
+        );
+        let product = &layout.products[0];
+        let req = &product.zonal_reqs[0];
+        let award = product.dl_group_reserve_col(0).unwrap();
+        let mut terms = Vec::new();
+        req.emit_balance(
+            ZonalColumns {
+                layout: &layout,
+                product,
+                generators: &[0, 1, 2],
+                loads: &[0],
+                groups: &[0],
+                pg: 0,
+                dl: 3,
+                slack: product.zonal_slack_offset,
+            },
+            |i, j, v| {
+                if j == award {
+                    terms.push((i, v))
+                }
+            },
+        );
+        assert_eq!(terms, vec![(3, 1.)]);
+        assert_eq!(req.priced_rows(), 3);
     }
 
     #[test]
@@ -3440,6 +3705,7 @@ mod tests {
             generator_area: &gen_area,
             prev_dispatch_mw: None,
             prev_dispatch_mask: None,
+            next_commitment: None,
             dt_hours: 1.0,
             base: 100.0,
             ramp_sharing: &sharing,
@@ -3550,6 +3816,7 @@ mod tests {
             generator_area: &gen_area,
             prev_dispatch_mw: None,
             prev_dispatch_mask: None,
+            next_commitment: None,
             dt_hours: 1.0,
             base: 100.0,
             ramp_sharing: &sharing,
@@ -3654,6 +3921,7 @@ mod tests {
             generator_area: &gen_area,
             prev_dispatch_mw: None,
             prev_dispatch_mask: None,
+            next_commitment: None,
             dt_hours: 1.0,
             base: 100.0,
             ramp_sharing: &sharing,
@@ -3782,6 +4050,7 @@ mod tests {
             generator_area: &gen_area,
             prev_dispatch_mw: None,
             prev_dispatch_mask: None,
+            next_commitment: None,
             dt_hours: 1.0,
             base: 100.0,
             ramp_sharing: &sharing,
@@ -3911,6 +4180,7 @@ mod tests {
             generator_area: &gen_area,
             prev_dispatch_mw: None,
             prev_dispatch_mask: None,
+            next_commitment: None,
             dt_hours: 1.0,
             base: 100.0,
             ramp_sharing: &sharing,
@@ -3990,5 +4260,86 @@ mod tests {
             &dense_dl_participation(&products, 0),
         );
         assert_eq!(layout.n_ramp_sharing_rows, 6); // 3 up + 3 down
+    }
+
+    #[test]
+    fn test_down_ramp_sharing_clamps_shutdown_transition_to_zero_award() {
+        use surge_network::Network;
+        use surge_network::network::Generator;
+
+        let mut base_products = make_test_products();
+        let products = vec![base_products.remove(1)];
+        let sys_reqs = vec![SystemReserveRequirement {
+            product_id: "reg_dn".into(),
+            requirement_mw: 1.0,
+            per_period_mw: None,
+        }];
+        let sharing = RampSharingConfig { sharing_ratio: 0.5 };
+        let generator_area = vec![0];
+        let participation = dense_gen_participation(&products, 1);
+        let layout = build_layout(
+            &products,
+            &sys_reqs,
+            &[],
+            &sharing,
+            &generator_area,
+            &make_generator_bus_numbers(1),
+            1,
+            0,
+            0,
+            50,
+            true,
+            &participation,
+            &[],
+            &dense_dl_participation(&products, 0),
+        );
+
+        let mut network = Network::new("reserve_down_shutdown");
+        network.base_mva = 100.0;
+        let mut generator = Generator::new(1, 0.0, 1.0);
+        generator.id = "g0".into();
+        generator.pmin = 8.0;
+        generator.pmax = 20.0;
+        generator.ramping.get_or_insert_default().ramp_down_curve = vec![(0.0, 20.0 / 60.0)];
+        generator
+            .commitment
+            .get_or_insert_default()
+            .shutdown_ramp_mw_per_min = Some(0.1);
+        network.generators.push(generator);
+
+        let options = crate::legacy::DispatchOptions {
+            enforce_shutdown_deloading: true,
+            ..Default::default()
+        };
+        let spec = DispatchProblemSpec::from_options(&options);
+        let gen_indices = vec![0usize];
+        let prev_dispatch = [21.0];
+        let next_commitment = [false];
+        let ctx = ReserveLpCtx {
+            spec: &spec,
+            period: 0,
+            network: &network,
+            gen_indices: &gen_indices,
+            committed: vec![true],
+            generator_area: &generator_area,
+            prev_dispatch_mw: Some(&prev_dispatch),
+            prev_dispatch_mask: None,
+            next_commitment: Some(&next_commitment),
+            dt_hours: 0.25,
+            base: 100.0,
+            ramp_sharing: &sharing,
+            dl_list: vec![],
+            dl_indices: vec![],
+            dl_pmax_pu: vec![],
+            dl_area: vec![],
+        };
+
+        let (_, _, row_upper) = build_constraints(&layout, 0, 10, 20, &ctx);
+        let down_ramp_row = layout.ramp_sharing_row_offset;
+        assert!(
+            (row_upper[down_ramp_row] + 0.08).abs() <= 1e-9,
+            "down reserve sharing should allow zero award at shutdown pmin, got {}",
+            row_upper[down_ramp_row]
+        );
     }
 }

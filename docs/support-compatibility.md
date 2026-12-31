@@ -13,7 +13,7 @@ repository.
 
 ### Rust
 
-- MSRV: Rust 1.87+
+- MSRV: Rust 1.88+
 
 ### Python
 
@@ -28,28 +28,41 @@ range exactly.
 
 - C/C++ compiler (`gcc`, `clang`, or MSVC)
 
-### Optional: HiGHS (LP Solver)
+### Default LP backend
 
-HiGHS is the default LP backend for `surge-opf`. It is loaded at runtime via
-`libloading`, the same as Ipopt, Gurobi, COPT, and CPLEX.
+Surge builds [Xepa 0.1.0](https://github.com/amptimal/xepa/tree/v0.1.0) into
+`surge-opf` by default. The native backend needs no separate solver installation.
+Set `XEPA_LIBRARY` to an absolute shared-library path only to override it.
 
-Install with your system package manager:
+### Optional HiGHS backend
 
-- macOS: `brew install highs`
-- Ubuntu / Debian: `sudo apt install libhighs-dev`
+Surge loads HiGHS at runtime via `libloading`, as it does for Ipopt, Gurobi,
+COPT and CPLEX.
+
+For benchmark and release parity, build HiGHS from source and point
+`HIGHS_LIB_DIR` at that shared-library directory. The local development layout
+uses a sibling checkout such as `../HiGHS/build/lib`.
 
 If HiGHS is installed to a custom location, set `HIGHS_LIB_DIR` to the
 directory containing `libhighs.{so,dylib}`.
 
 > **Note:** `pip install highspy` does **not** provide `libhighs`. The pip
 > package statically links HiGHS into a Python extension module and does not
-> install a standalone shared library. You must use your system package manager.
+> install a standalone shared library.
 
 ### Required For AC Workflows
 
 - SuiteSparse / KLU development libraries
 
-### Required For AC-OPF
+### Default AC-OPF backend
+
+Surge includes a built-in pure-Rust interior-point solver (**Surge-IPM**) that
+runs by default for supported AC-OPF formulations with no external NLP library
+required. When a problem uses features outside Surge-IPM or requires an
+external backend, Surge falls back to runtime-loaded NLP solvers (`COPT → Ipopt
+→ Gurobi`).
+
+### Optional Ipopt backend
 
 - Ipopt runtime library (`libipopt.so` on Linux, `libipopt.dylib` on macOS)
 

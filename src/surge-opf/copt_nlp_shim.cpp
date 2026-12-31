@@ -22,15 +22,21 @@
 
 #include "coptcpp_pch.h"
 #include <memory>
+#include <mutex>
 #include <vector>
 
 // Suppress COPT license warnings written to stdout during Envr() construction.
 #if !defined(_WIN32)
 #include <unistd.h>
 #include <fcntl.h>
+static std::mutex& copt_stdout_mutex() {
+    static std::mutex m;
+    return m;
+}
 struct StdoutSuppressor {
+    std::unique_lock<std::mutex> lock;
     int saved_fd = -1;
-    StdoutSuppressor() {
+    StdoutSuppressor() : lock(copt_stdout_mutex()) {
         saved_fd = dup(STDOUT_FILENO);
         if (saved_fd >= 0) {
             int devnull = open("/dev/null", O_WRONLY);

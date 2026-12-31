@@ -148,24 +148,29 @@ def test_solve_dispatch_with_storage_time_coupled() -> None:
         "commitment": "all_committed",
         "coupling": "time_coupled",
     }
-    result = surge.solve_dispatch(net, req, lp_solver="highs")
+    result = surge.solve_dispatch(net, req)
     assert result.study["periods"] == 3
 
     # Because gen_1_2 is expensive ($30/MWh) and the BESS is free, the
-    # BESS discharges first until SOC hits the 10 MWh floor, then
-    # gen_1_2 serves the remainder.
+    # BESS discharges all usable energy down to the 10 MWh floor and
+    # gen_1_2 serves the remaining load. (With flat prices across all
+    # three periods, any timing of the 20 MW gen dispatch that empties
+    # the battery is an equally optimal LP vertex.)
     storage_soc = []
+    storage_power = []
     gen_power = []
     for p in result.periods:
         for res in p["resource_results"]:
             if res["resource_id"] == bess_id:
                 storage_soc.append(res["detail"]["soc_mwh"])
+                storage_power.append(res["power_mw"])
             elif res["resource_id"] == "gen_1_2":
                 gen_power.append(res["power_mw"])
 
     # SOC monotonically decreases (battery only discharges here).
     assert storage_soc == sorted(storage_soc, reverse=True), storage_soc
-    # SOC floors at 10 MWh.
-    assert min(storage_soc) == pytest.approx(10.0, abs=1e-3)
-    # Conventional gen picks up the slack once storage empties.
-    assert gen_power[-1] > gen_power[0]
+    # SOC floors at 10 MWh by the end of the horizon.
+    assert storage_soc[-1] == pytest.approx(10.0, abs=1e-3)
+    # Conventional gen picks up the remaining load not served by storage.
+    assert sum(gen_power) > 0.0
+    assert sum(gen_power) + sum(storage_power) == pytest.approx(60.0, abs=1e-3)

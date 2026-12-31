@@ -15,21 +15,12 @@
 //! now centers canonical routing, runtime state, and unified dispatch results.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use surge_network::Network;
 
-/// Side-channel for capturing the caller-side wall of
-/// `solve_scuc_with_problem_spec` (including the function-return
-/// epilogue that fn-local instrumentation can't see) so it can be
-/// folded into the phase_timings block after the routing `match`
-/// returns its result. AtomicU64 holds the f64 bits. This is a
-/// process-global — concurrent solves would race, but the runner
-/// is single-threaded per process.
-static SCUC_EXTERNAL_WALL_BITS: AtomicU64 = AtomicU64::new(0);
 static AC_SCED_THREAD_POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> =
     OnceLock::new();
 use surge_network::market::DispatchableLoad;
@@ -38,10 +29,7 @@ use surge_solution::{ObjectiveBucket, ObjectiveTerm, ObjectiveTermKind, OpfSolut
 use tracing::info;
 
 use crate::common::catalog::DispatchCatalog;
-use crate::common::costs::{
-    resolve_generator_economics_for_period, storage_offer_curve_cost,
-    validate_storage_offer_curve_points,
-};
+use crate::common::costs::{resolve_generator_economics_for_period, storage_offer_curve_cost};
 use crate::common::reserves::{
     dispatchable_load_reserve_offer_for_period, generator_reserve_offer_for_period,
 };
@@ -83,9 +71,8 @@ pub(crate) enum Horizon {
     /// anticipate future load/price changes.
     #[default]
     Sequential,
-    /// Solve all intervals in one monolithic LP/MILP. Ramp and SoC
-    /// constraints couple intervals inside the optimization. Globally
-    /// optimal inter-temporal dispatch at higher computational cost.
+    /// Solve all intervals together with intertemporal constraints.
+    /// DC uses LP/MILP and fixed-commitment AC uses a sparse nonlinear model.
     TimeCoupled,
 }
 
@@ -152,11 +139,11 @@ pub struct IndexedCommitmentOptions {
     pub mip_rel_gap: Option<f64>,
     /// Optional time-varying MIP gap schedule (piecewise-constant, keyed by
     /// wall-clock seconds). See [`surge_opf::backends::MipGapSchedule`] for
-    /// semantics. Solver backends that support progress callbacks (Gurobi
-    /// today, HiGHS to follow) tighten `mip_rel_gap` dynamically and
-    /// record a per-solve [`surge_opf::backends::MipTrace`]. Backends
-    /// without callback support ignore the schedule and fall back to the
-    /// static `mip_rel_gap` / `time_limit_secs` safety net.
+    /// semantics. Solver backends that support progress callbacks (HiGHS
+    /// today) terminate once the current gap meets the active scheduled
+    /// target and record a per-solve [`surge_opf::backends::MipTrace`].
+    /// Backends without callback support ignore the schedule and fall
+    /// back to the static `mip_rel_gap` / `time_limit_secs` safety net.
     pub mip_gap_schedule: Option<Vec<(f64, f64)>>,
 
     /// When `true`, `solve_problem` skips the whole warm-start pipeline
@@ -868,66 +855,6 @@ fn reserve_balance_product_ids<'a>(
     ids
 }
 
-fn system_balance_requirement_mw_for_period(
-    product_id: &str,
-    period_idx: usize,
-    problem_spec: &DispatchProblemSpec<'_>,
-    reserve_products_by_id: &HashMap<&str, &surge_network::market::ReserveProduct>,
-) -> f64 {
-    reserve_balance_product_ids(product_id, reserve_products_by_id)
-        .into_iter()
-        .map(|balance_product_id| {
-            problem_spec
-                .system_reserve_requirements
-                .iter()
-                .filter(|requirement| requirement.product_id == balance_product_id)
-                .map(|requirement| requirement.requirement_mw_for_period(period_idx))
-                .sum::<f64>()
-        })
-        .sum::<f64>()
-}
-
-fn zonal_balance_requirement_mw_for_period(
-    product_id: &str,
-    zone_id: usize,
-    period_idx: usize,
-    period: &RawDispatchPeriodResult,
-    network: &Network,
-    problem_spec: &DispatchProblemSpec<'_>,
-    active_dispatchable_loads: &[(usize, &DispatchableLoad)],
-    in_service_gen_bus_numbers: &[u32],
-    reserve_products_by_id: &HashMap<&str, &surge_network::market::ReserveProduct>,
-    zonal_participant_sets: &[Option<HashSet<u32>>],
-) -> f64 {
-    reserve_balance_product_ids(product_id, reserve_products_by_id)
-        .into_iter()
-        .map(|balance_product_id| {
-            problem_spec
-                .zonal_reserve_requirements
-                .iter()
-                .enumerate()
-                .filter(|(_, requirement)| {
-                    requirement.product_id == balance_product_id && requirement.zone_id == zone_id
-                })
-                .map(|(req_idx, requirement)| {
-                    let participant_set =
-                        zonal_participant_sets.get(req_idx).and_then(|s| s.as_ref());
-                    zonal_requirement_mw_for_period(
-                        requirement,
-                        period_idx,
-                        period,
-                        network,
-                        problem_spec,
-                        active_dispatchable_loads,
-                        in_service_gen_bus_numbers,
-                        participant_set,
-                    )
-                })
-                .sum::<f64>()
-        })
-        .sum::<f64>()
-}
-
 fn commitment_policy_kind(commitment: &CommitmentMode) -> CommitmentPolicyKind {
     match commitment {
         CommitmentMode::AllCommitted => CommitmentPolicyKind::AllCommitted,
@@ -948,6 +875,9 @@ fn attach_public_catalogs_and_solve_metadata(
         commitment: commitment_policy_kind(&normalized.commitment),
         periods: result.periods.len(),
         security_enabled: normalized.security.is_some(),
+        ac_active_reserves_cleared: normalized.formulation == Formulation::Ac
+            && normalized.coupling == crate::IntervalCoupling::TimeCoupled
+            && normalized.ac_opf.active_reserves.is_some(),
         stage: None,
     };
     result.resources =
@@ -1882,12 +1812,14 @@ fn attach_keyed_period_views(
                         product_id: requirement.product_id.clone(),
                         scope: keyed::ReserveScope::System,
                         zone_id: None,
-                        requirement_mw: system_balance_requirement_mw_for_period(
-                            &requirement.product_id,
-                            t,
-                            &problem_spec,
-                            &reserve_products_by_id,
-                        ),
+                        // Substitution combines awards. Only the product's own
+                        // requirements contribute to the LP right-hand side.
+                        requirement_mw: problem_spec
+                            .system_reserve_requirements
+                            .iter()
+                            .filter(|r| r.product_id == requirement.product_id)
+                            .map(|r| r.requirement_mw_for_period(t))
+                            .sum(),
                         provided_mw: reserve_balance_product_ids(
                             requirement.product_id.as_str(),
                             &reserve_products_by_id,
@@ -1951,17 +1883,15 @@ fn attach_keyed_period_views(
                     product_id: requirement.product_id.clone(),
                     scope: keyed::ReserveScope::Zone,
                     zone_id: Some(requirement.zone_id),
-                    requirement_mw: zonal_balance_requirement_mw_for_period(
-                        &requirement.product_id,
-                        requirement.zone_id,
+                    requirement_mw: zonal_requirement_mw_for_period(
+                        requirement,
                         t,
                         period,
                         network,
                         &problem_spec,
                         &active_dispatchable_loads,
                         &in_service_gen_bus_numbers,
-                        &reserve_products_by_id,
-                        &zonal_participant_sets,
+                        participant_set,
                     ),
                     provided_mw: reserve_balance_product_ids(
                         requirement.product_id.as_str(),
@@ -3577,6 +3507,7 @@ fn solve_prepared_dispatch_raw(
     let network = model.network();
     let normalized = &prepared.normalized;
     let mut problem_spec_secs: f64 = 0.0;
+    let mut scuc_external_secs: f64 = 0.0;
     let mut result = if let Some(security) = normalized.security.clone() {
         let security_mode = security.embedding;
         let security_dispatch = security
@@ -3588,8 +3519,7 @@ fn solve_prepared_dispatch_raw(
                     network,
                     &security_dispatch,
                 );
-                SCUC_EXTERNAL_WALL_BITS
-                    .store(t.elapsed().as_secs_f64().to_bits(), Ordering::SeqCst);
+                scuc_external_secs = t.elapsed().as_secs_f64();
                 r
             }
             SecurityEmbedding::IterativeScreening => {
@@ -3635,10 +3565,7 @@ fn solve_prepared_dispatch_raw(
                 // epilogue (move of the returned RawDispatchSolution,
                 // destructors of function-scoped locals like
                 // `model_plan`) that fn-local instrumentation can't see.
-                SCUC_EXTERNAL_WALL_BITS.store(
-                    t_scuc_call.elapsed().as_secs_f64().to_bits(),
-                    Ordering::SeqCst,
-                );
+                scuc_external_secs = t_scuc_call.elapsed().as_secs_f64();
                 r
             }
             (Formulation::Dc, Horizon::Sequential, CommitmentMode::Optimize(_))
@@ -3656,15 +3583,23 @@ fn solve_prepared_dispatch_raw(
                     &normalized.ac_opf_runtime,
                 )
             }
-            (Formulation::Ac, Horizon::TimeCoupled, _) => Err(ScedError::SolverError(
-                "AC time-coupled dispatch requires stacked NLP — not yet implemented".to_string(),
+            (
+                Formulation::Ac,
+                Horizon::TimeCoupled,
+                CommitmentMode::AllCommitted | CommitmentMode::Fixed { .. },
+            ) => coupled_ac::solve(
+                network,
+                problem_spec,
+                &normalized.ac_opf,
+                &normalized.ac_opf_runtime,
+            ),
+            (
+                Formulation::Ac,
+                _,
+                CommitmentMode::Optimize(_) | CommitmentMode::Additional { .. },
+            ) => Err(ScedError::SolverError(
+                "commitment optimization with AC formulation is not supported".to_string(),
             )),
-            (Formulation::Ac, Horizon::Sequential, CommitmentMode::Optimize(_))
-            | (Formulation::Ac, Horizon::Sequential, CommitmentMode::Additional { .. }) => {
-                Err(ScedError::SolverError(
-                    "commitment optimization with AC formulation is not supported".to_string(),
-                ))
-            }
         }
     }?;
     let t = Instant::now();
@@ -3677,7 +3612,6 @@ fn solve_prepared_dispatch_raw(
 
     // Fold the post-solve attach wall times into the phase_timings block
     // so callers can see where the non-optimizer wall went.
-    let scuc_external_secs = f64::from_bits(SCUC_EXTERNAL_WALL_BITS.swap(0, Ordering::SeqCst));
     {
         let timings = result
             .diagnostics
@@ -3701,1406 +3635,7 @@ pub(crate) fn solve_dispatch_raw(
     solve_prepared_dispatch_raw(&model, &prepared)
 }
 
-fn validate_dispatch_request_inputs(
-    network: &Network,
-    normalized: &NormalizedDispatchRequest,
-) -> Result<(), ScedError> {
-    let problem_spec = normalized.problem_spec();
-    let catalog = DispatchCatalog::from_network(network, &normalized.input.dispatchable_loads);
-    let n_in_service_gens = catalog.in_service_gen_indices.len();
-    let n_buses = network.buses.len();
-
-    validate_load_profiles(network, &problem_spec)?;
-    validate_ac_bus_load_profiles(network, &problem_spec)?;
-    validate_generator_dispatch_economics(network, &problem_spec, &catalog)?;
-    validate_generator_profile_targets(network, &problem_spec)?;
-    validate_branch_derate_profiles(network, &problem_spec)?;
-    validate_hvdc_derate_profiles(network, &problem_spec)?;
-    validate_initial_state(network, &problem_spec, n_in_service_gens)?;
-    validate_reserve_configuration(network, &problem_spec)?;
-    validate_virtual_bids(network, &problem_spec)?;
-    validate_area_configuration(&problem_spec, n_in_service_gens, n_buses)?;
-    validate_security_screening(network, normalized)?;
-    validate_commitment_inputs(
-        network,
-        &normalized.commitment,
-        problem_spec.n_periods,
-        &catalog.in_service_gen_indices,
-    )?;
-    validate_startup_window_limits(&problem_spec, n_in_service_gens)?;
-    validate_energy_window_limits(&problem_spec, n_in_service_gens)?;
-    validate_peak_demand_charges(&problem_spec, n_in_service_gens)?;
-    validate_commitment_constraints(&problem_spec, n_in_service_gens)?;
-    validate_storage_inputs(network, &problem_spec)?;
-    Ok(())
-}
-
-fn validate_generator_dispatch_economics(
-    network: &Network,
-    problem_spec: &DispatchProblemSpec<'_>,
-    catalog: &DispatchCatalog,
-) -> Result<(), ScedError> {
-    for &global_gen_idx in &catalog.in_service_gen_indices {
-        let generator = &network.generators[global_gen_idx];
-        if generator.is_storage() {
-            validate_storage_dispatch_economics(global_gen_idx, generator)?;
-            continue;
-        }
-
-        let missing_period = (0..problem_spec.n_periods).find(|&period| {
-            resolve_generator_economics_for_period(
-                global_gen_idx,
-                period,
-                generator,
-                problem_spec.offer_schedules,
-                Some(generator.pmax),
-            )
-            .is_none()
-        });
-
-        if let Some(period) = missing_period {
-            if generator.cost.is_none() {
-                return if problem_spec.offer_schedules.contains_key(&global_gen_idx) {
-                    Err(ScedError::InvalidInput(format!(
-                        "generator {global_gen_idx} (bus {}) is missing dispatch economics for period {period}; provide Generator.cost or an offer_schedules override for every period",
-                        generator.bus
-                    )))
-                } else {
-                    Err(ScedError::MissingCost {
-                        gen_idx: global_gen_idx,
-                        bus: generator.bus,
-                    })
-                };
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_storage_dispatch_economics(
-    global_gen_idx: usize,
-    generator: &surge_network::network::Generator,
-) -> Result<(), ScedError> {
-    let Some(storage) = generator.storage.as_ref() else {
-        return Ok(());
-    };
-
-    match storage.dispatch_mode {
-        surge_network::network::StorageDispatchMode::CostMinimization => Ok(()),
-        surge_network::network::StorageDispatchMode::SelfSchedule => {
-            if let Some(points) = storage.discharge_offer.as_deref() {
-                validate_storage_offer_curve_points(
-                    points,
-                    &format!("storage generator {global_gen_idx} discharge_offer"),
-                )
-                .map_err(ScedError::InvalidInput)?;
-            }
-            if let Some(points) = storage.charge_bid.as_deref() {
-                validate_storage_offer_curve_points(
-                    points,
-                    &format!("storage generator {global_gen_idx} charge_bid"),
-                )
-                .map_err(ScedError::InvalidInput)?;
-            }
-            Ok(())
-        }
-        surge_network::network::StorageDispatchMode::OfferCurve => {
-            if let Some(points) = storage.discharge_offer.as_deref() {
-                validate_storage_offer_curve_points(
-                    points,
-                    &format!("storage generator {global_gen_idx} discharge_offer"),
-                )
-                .map_err(ScedError::InvalidInput)?;
-            }
-            if let Some(points) = storage.charge_bid.as_deref() {
-                validate_storage_offer_curve_points(
-                    points,
-                    &format!("storage generator {global_gen_idx} charge_bid"),
-                )
-                .map_err(ScedError::InvalidInput)?;
-            }
-            if generator.pmax > 0.0 && storage.discharge_offer.is_none() {
-                return Err(ScedError::InvalidInput(format!(
-                    "storage generator {global_gen_idx} in OfferCurve mode requires discharge_offer when pmax > 0"
-                )));
-            }
-            if generator.pmin < 0.0 && storage.charge_bid.is_none() {
-                return Err(ScedError::InvalidInput(format!(
-                    "storage generator {global_gen_idx} in OfferCurve mode requires charge_bid when pmin < 0"
-                )));
-            }
-            Ok(())
-        }
-    }
-}
-
-fn validate_exact_length(
-    context: &str,
-    actual_len: usize,
-    expected_len: usize,
-) -> Result<(), ScedError> {
-    if actual_len != expected_len {
-        return Err(ScedError::InvalidInput(format!(
-            "{context} length {actual_len} does not match n_periods {expected_len}"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_profile_collection_length(
-    context: &str,
-    declared_timesteps: usize,
-    expected_timesteps: usize,
-) -> Result<(), ScedError> {
-    if declared_timesteps != expected_timesteps {
-        return Err(ScedError::InvalidInput(format!(
-            "{context}.n_timesteps {declared_timesteps} does not match n_periods {expected_timesteps}"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_load_profiles(
-    network: &Network,
-    problem_spec: &DispatchProblemSpec<'_>,
-) -> Result<(), ScedError> {
-    if !problem_spec.load_profiles.profiles.is_empty() {
-        validate_profile_collection_length(
-            "load_profiles",
-            problem_spec.load_profiles.n_timesteps,
-            problem_spec.n_periods,
-        )?;
-    }
-    let bus_map = network.bus_index_map();
-    let mut seen = HashSet::new();
-    for profile in &problem_spec.load_profiles.profiles {
-        if !seen.insert(profile.bus) {
-            return Err(ScedError::InvalidInput(format!(
-                "duplicate load profile for bus {}",
-                profile.bus
-            )));
-        }
-        if !bus_map.contains_key(&profile.bus) {
-            return Err(ScedError::InvalidInput(format!(
-                "unknown bus {} in load_profiles",
-                profile.bus
-            )));
-        }
-        validate_exact_length(
-            &format!("load profile for bus {}", profile.bus),
-            profile.load_mw.len(),
-            problem_spec.n_periods,
-        )?;
-        for (period, &load_mw) in profile.load_mw.iter().enumerate() {
-            if !load_mw.is_finite() {
-                return Err(ScedError::InvalidInput(format!(
-                    "load profile for bus {} has non-finite value at period {}",
-                    profile.bus, period
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_ac_bus_load_profiles(
-    network: &Network,
-    problem_spec: &DispatchProblemSpec<'_>,
-) -> Result<(), ScedError> {
-    let bus_map = network.bus_index_map();
-    let active_load_profile_buses: HashSet<u32> = problem_spec
-        .load_profiles
-        .profiles
-        .iter()
-        .map(|profile| profile.bus)
-        .collect();
-    let mut seen = HashSet::new();
-    for profile in &problem_spec.ac_bus_load_profiles.profiles {
-        if !seen.insert(profile.bus_number) {
-            return Err(ScedError::InvalidInput(format!(
-                "duplicate AC bus load profile for bus {}",
-                profile.bus_number
-            )));
-        }
-        if !bus_map.contains_key(&profile.bus_number) {
-            return Err(ScedError::InvalidInput(format!(
-                "unknown bus {} in ac_bus_load_profiles",
-                profile.bus_number
-            )));
-        }
-        if profile.p_mw.is_none() && profile.q_mvar.is_none() {
-            return Err(ScedError::InvalidInput(format!(
-                "AC bus load profile for bus {} must provide at least one of p_mw or q_mvar",
-                profile.bus_number
-            )));
-        }
-        if profile.p_mw.is_some() && active_load_profile_buses.contains(&profile.bus_number) {
-            return Err(ScedError::InvalidInput(format!(
-                "AC bus load profile for bus {} duplicates the active-power source from load_profiles; use either load_profiles or ac_bus_load_profiles.p_mw for that bus",
-                profile.bus_number
-            )));
-        }
-        if let Some(p_mw) = profile.p_mw.as_ref() {
-            validate_exact_length(
-                &format!("ac_bus_load_profiles[bus={}].p_mw", profile.bus_number),
-                p_mw.len(),
-                problem_spec.n_periods,
-            )?;
-            for (period, &value_mw) in p_mw.iter().enumerate() {
-                if !value_mw.is_finite() {
-                    return Err(ScedError::InvalidInput(format!(
-                        "ac_bus_load_profiles[bus={}].p_mw[{period}] must be finite",
-                        profile.bus_number
-                    )));
-                }
-            }
-        }
-        if let Some(q_mvar) = profile.q_mvar.as_ref() {
-            validate_exact_length(
-                &format!("ac_bus_load_profiles[bus={}].q_mvar", profile.bus_number),
-                q_mvar.len(),
-                problem_spec.n_periods,
-            )?;
-            for (period, &value_mvar) in q_mvar.iter().enumerate() {
-                if !value_mvar.is_finite() {
-                    return Err(ScedError::InvalidInput(format!(
-                        "ac_bus_load_profiles[bus={}].q_mvar[{period}] must be finite",
-                        profile.bus_number
-                    )));
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_generator_profile_targets(
-    network: &Network,
-    problem_spec: &DispatchProblemSpec<'_>,
-) -> Result<(), ScedError> {
-    let gen_index_by_id = network.gen_index_by_id();
-
-    if !problem_spec.gen_derate_profiles.profiles.is_empty() {
-        validate_profile_collection_length(
-            "gen_derate_profiles",
-            problem_spec.gen_derate_profiles.n_timesteps,
-            problem_spec.n_periods,
-        )?;
-    }
-    let mut seen_derates = HashSet::new();
-    for profile in &problem_spec.gen_derate_profiles.profiles {
-        if !seen_derates.insert(profile.generator_id.clone()) {
-            return Err(ScedError::InvalidInput(format!(
-                "duplicate generator derate profile for generator_id {}",
-                profile.generator_id
-            )));
-        }
-        if !gen_index_by_id.contains_key(&profile.generator_id) {
-            return Err(ScedError::InvalidInput(format!(
-                "unknown generator_id {} in generator derate profiles",
-                profile.generator_id
-            )));
-        }
-        validate_exact_length(
-            &format!(
-                "generator derate profile for generator_id {}",
-                profile.generator_id
-            ),
-            profile.derate_factors.len(),
-            problem_spec.n_periods,
-        )?;
-        for (period, &derate) in profile.derate_factors.iter().enumerate() {
-            if !(0.0..=1.0).contains(&derate) {
-                return Err(ScedError::InvalidInput(format!(
-                    "invalid generator derate factor {} for generator_id {} at period {}; expected 0.0..=1.0",
-                    derate, profile.generator_id, period
-                )));
-            }
-        }
-    }
-
-    if !problem_spec.renewable_profiles.profiles.is_empty() {
-        validate_profile_collection_length(
-            "renewable_profiles",
-            problem_spec.renewable_profiles.n_timesteps,
-            problem_spec.n_periods,
-        )?;
-    }
-    let mut seen_renewables = HashSet::new();
-    for profile in &problem_spec.renewable_profiles.profiles {
-        if !seen_renewables.insert(profile.generator_id.clone()) {
-            return Err(ScedError::InvalidInput(format!(
-                "duplicate renewable profile for generator_id {}",
-                profile.generator_id
-            )));
-        }
-        for (period, &capacity_factor) in profile.capacity_factors.iter().enumerate() {
-            if !(0.0..=1.0).contains(&capacity_factor) {
-                return Err(ScedError::InvalidInput(format!(
-                    "invalid renewable capacity factor {} for generator_id {} at period {}; expected 0.0..=1.0",
-                    capacity_factor, profile.generator_id, period
-                )));
-            }
-        }
-        if !gen_index_by_id.contains_key(&profile.generator_id) {
-            return Err(ScedError::InvalidInput(format!(
-                "unknown generator_id {} in renewable profiles",
-                profile.generator_id
-            )));
-        }
-        validate_exact_length(
-            &format!(
-                "renewable profile for generator_id {}",
-                profile.generator_id
-            ),
-            profile.capacity_factors.len(),
-            problem_spec.n_periods,
-        )?;
-    }
-
-    Ok(())
-}
-
-fn validate_branch_derate_profiles(
-    network: &Network,
-    problem_spec: &DispatchProblemSpec<'_>,
-) -> Result<(), ScedError> {
-    if !problem_spec.branch_derate_profiles.profiles.is_empty() {
-        validate_profile_collection_length(
-            "branch_derate_profiles",
-            problem_spec.branch_derate_profiles.n_timesteps,
-            problem_spec.n_periods,
-        )?;
-    }
-    let branch_map = network.branch_index_map();
-    let mut seen = HashSet::new();
-    for profile in &problem_spec.branch_derate_profiles.profiles {
-        let key = (profile.from_bus, profile.to_bus, profile.circuit.clone());
-        if !seen.insert(key.clone()) {
-            return Err(ScedError::InvalidInput(format!(
-                "duplicate branch derate profile for branch ({}, {}, {})",
-                profile.from_bus, profile.to_bus, profile.circuit
-            )));
-        }
-        if !branch_map.contains_key(&key) {
-            return Err(ScedError::InvalidInput(format!(
-                "unknown branch ({}, {}, {}) in branch_derate_profiles",
-                profile.from_bus, profile.to_bus, profile.circuit
-            )));
-        }
-        validate_exact_length(
-            &format!(
-                "branch derate profile for branch ({}, {}, {})",
-                profile.from_bus, profile.to_bus, profile.circuit
-            ),
-            profile.derate_factors.len(),
-            problem_spec.n_periods,
-        )?;
-        for (period, &derate) in profile.derate_factors.iter().enumerate() {
-            // Factors below 0 are illegal. Factors above 1 act as uprates
-            // (e.g. relaxing a thermal limit to absorb DC-stage slack
-            // before AC SCED takes over). Reject NaN/negative only.
-            if !derate.is_finite() || derate < 0.0 {
-                return Err(ScedError::InvalidInput(format!(
-                    "invalid branch derate factor {} for branch ({}, {}, {}) at period {}; expected finite >= 0.0",
-                    derate, profile.from_bus, profile.to_bus, profile.circuit, period
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_hvdc_derate_profiles(
-    network: &Network,
-    problem_spec: &DispatchProblemSpec<'_>,
-) -> Result<(), ScedError> {
-    if !problem_spec.hvdc_derate_profiles.profiles.is_empty() {
-        validate_profile_collection_length(
-            "hvdc_derate_profiles",
-            problem_spec.hvdc_derate_profiles.n_timesteps,
-            problem_spec.n_periods,
-        )?;
-    }
-    let dc_names: HashSet<&str> = network
-        .hvdc
-        .links
-        .iter()
-        .filter_map(|link| link.as_lcc().map(|line| line.name.as_str()))
-        .collect();
-    let mut seen = HashSet::new();
-    for profile in &problem_spec.hvdc_derate_profiles.profiles {
-        if !seen.insert(profile.name.clone()) {
-            return Err(ScedError::InvalidInput(format!(
-                "duplicate hvdc derate profile for line {}",
-                profile.name
-            )));
-        }
-        if !dc_names.contains(profile.name.as_str()) {
-            return Err(ScedError::InvalidInput(format!(
-                "unknown HVDC line {} in hvdc_derate_profiles",
-                profile.name
-            )));
-        }
-        validate_exact_length(
-            &format!("HVDC derate profile for line {}", profile.name),
-            profile.derate_factors.len(),
-            problem_spec.n_periods,
-        )?;
-        for (period, &derate) in profile.derate_factors.iter().enumerate() {
-            if !(0.0..=1.0).contains(&derate) {
-                return Err(ScedError::InvalidInput(format!(
-                    "invalid HVDC derate factor {} for line {} at period {}; expected 0.0..=1.0",
-                    derate, profile.name, period
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_initial_state(
-    network: &Network,
-    problem_spec: &DispatchProblemSpec<'_>,
-    n_in_service_gens: usize,
-) -> Result<(), ScedError> {
-    if let Some(prev_dispatch_mw) = problem_spec.initial_state.prev_dispatch_mw.as_ref() {
-        if prev_dispatch_mw.len() != n_in_service_gens {
-            return Err(ScedError::InvalidInput(format!(
-                "prev_dispatch_mw length {} does not match in-service generator count {}",
-                prev_dispatch_mw.len(),
-                n_in_service_gens
-            )));
-        }
-        if let Some(mask) = problem_spec.initial_state.prev_dispatch_mask.as_ref()
-            && mask.len() != n_in_service_gens
-        {
-            return Err(ScedError::InvalidInput(format!(
-                "prev_dispatch_mw mask length {} does not match in-service generator count {}",
-                mask.len(),
-                n_in_service_gens
-            )));
-        }
-        for gen_idx in 0..n_in_service_gens {
-            if let Some(pg_mw) = problem_spec.initial_state.prev_dispatch_at(gen_idx)
-                && !pg_mw.is_finite()
-            {
-                return Err(ScedError::InvalidInput(format!(
-                    "prev_dispatch_mw has non-finite value at generator {}",
-                    gen_idx
-                )));
-            }
-        }
-    }
-    if let Some(prev_hvdc_dispatch_mw) = problem_spec.initial_state.prev_hvdc_dispatch_mw.as_ref() {
-        let expected_len = problem_spec.hvdc_links.len();
-        if prev_hvdc_dispatch_mw.len() != expected_len {
-            return Err(ScedError::InvalidInput(format!(
-                "prev_hvdc_dispatch_mw length {} does not match hvdc_links count {}",
-                prev_hvdc_dispatch_mw.len(),
-                expected_len
-            )));
-        }
-        if let Some(mask) = problem_spec.initial_state.prev_hvdc_dispatch_mask.as_ref()
-            && mask.len() != expected_len
-        {
-            return Err(ScedError::InvalidInput(format!(
-                "prev_hvdc_dispatch_mw mask length {} does not match hvdc_links count {}",
-                mask.len(),
-                expected_len
-            )));
-        }
-        for link_idx in 0..expected_len {
-            if let Some(dispatch_mw) = problem_spec.initial_state.prev_hvdc_dispatch_at(link_idx)
-                && !dispatch_mw.is_finite()
-            {
-                return Err(ScedError::InvalidInput(format!(
-                    "prev_hvdc_dispatch_mw has non-finite value at HVDC link {}",
-                    link_idx
-                )));
-            }
-        }
-    }
-    if let Some(storage_soc_override) = problem_spec.initial_state.storage_soc_override.as_ref() {
-        for (&gen_idx, &soc_mwh) in storage_soc_override {
-            let Some(generator) = network.generators.get(gen_idx) else {
-                return Err(ScedError::InvalidInput(format!(
-                    "storage_soc_override references unknown generator index {}",
-                    gen_idx
-                )));
-            };
-            if !generator.is_storage() {
-                return Err(ScedError::InvalidInput(format!(
-                    "storage_soc_override generator index {} is not a storage unit",
-                    gen_idx
-                )));
-            }
-            if !soc_mwh.is_finite() {
-                return Err(ScedError::InvalidInput(format!(
-                    "storage_soc_override for generator index {} is non-finite",
-                    gen_idx
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_reserve_configuration(
-    network: &Network,
-    problem_spec: &DispatchProblemSpec<'_>,
-) -> Result<(), ScedError> {
-    let mut product_ids = HashSet::new();
-    let mut system_requirement_product_ids = HashSet::new();
-    let bus_map = network.bus_index_map();
-    for product in problem_spec.reserve_products {
-        if product.id.is_empty() {
-            return Err(ScedError::InvalidInput(
-                "reserve_products entries require a non-empty id".to_string(),
-            ));
-        }
-        if !product_ids.insert(product.id.as_str()) {
-            return Err(ScedError::InvalidInput(format!(
-                "duplicate reserve product id {}",
-                product.id
-            )));
-        }
-    }
-    for product in problem_spec.reserve_products {
-        let mut seen_balance = HashSet::new();
-        for dep in &product.balance_products {
-            if dep.is_empty() {
-                return Err(ScedError::InvalidInput(format!(
-                    "reserve product {} has an empty balance_products entry",
-                    product.id
-                )));
-            }
-            if dep == &product.id {
-                return Err(ScedError::InvalidInput(format!(
-                    "reserve product {} cannot list itself in balance_products",
-                    product.id
-                )));
-            }
-            if !product_ids.contains(dep.as_str()) {
-                return Err(ScedError::InvalidInput(format!(
-                    "reserve product {} balance_products references unknown product_id {}",
-                    product.id, dep
-                )));
-            }
-            if !seen_balance.insert(dep.as_str()) {
-                return Err(ScedError::InvalidInput(format!(
-                    "reserve product {} balance_products contains duplicate product_id {}",
-                    product.id, dep
-                )));
-            }
-        }
-        let mut seen_shared = HashSet::new();
-        for dep in &product.shared_limit_products {
-            if dep.is_empty() {
-                return Err(ScedError::InvalidInput(format!(
-                    "reserve product {} has an empty shared_limit_products entry",
-                    product.id
-                )));
-            }
-            if dep == &product.id {
-                return Err(ScedError::InvalidInput(format!(
-                    "reserve product {} cannot list itself in shared_limit_products",
-                    product.id
-                )));
-            }
-            if !product_ids.contains(dep.as_str()) {
-                return Err(ScedError::InvalidInput(format!(
-                    "reserve product {} shared_limit_products references unknown product_id {}",
-                    product.id, dep
-                )));
-            }
-            if !seen_shared.insert(dep.as_str()) {
-                return Err(ScedError::InvalidInput(format!(
-                    "reserve product {} shared_limit_products contains duplicate product_id {}",
-                    product.id, dep
-                )));
-            }
-        }
-    }
-
-    for requirement in problem_spec.system_reserve_requirements {
-        if !system_requirement_product_ids.insert(requirement.product_id.as_str()) {
-            return Err(ScedError::InvalidInput(format!(
-                "duplicate system reserve requirement for product {}",
-                requirement.product_id
-            )));
-        }
-        if !product_ids.contains(requirement.product_id.as_str()) {
-            return Err(ScedError::InvalidInput(format!(
-                "system_reserve_requirements references unknown product_id {}",
-                requirement.product_id
-            )));
-        }
-        if !(requirement.requirement_mw.is_finite() && requirement.requirement_mw >= 0.0) {
-            return Err(ScedError::InvalidInput(format!(
-                "system reserve requirement for product {} must be finite and >= 0, got {}",
-                requirement.product_id, requirement.requirement_mw
-            )));
-        }
-        if let Some(per_period_mw) = requirement.per_period_mw.as_ref() {
-            validate_exact_length(
-                &format!(
-                    "system reserve per-period requirement for product {}",
-                    requirement.product_id
-                ),
-                per_period_mw.len(),
-                problem_spec.n_periods,
-            )?;
-            for (period, &requirement_mw) in per_period_mw.iter().enumerate() {
-                if !(requirement_mw.is_finite() && requirement_mw >= 0.0) {
-                    return Err(ScedError::InvalidInput(format!(
-                        "system reserve requirement for product {} has invalid value {} at period {}; expected finite and >= 0",
-                        requirement.product_id, requirement_mw, period
-                    )));
-                }
-            }
-        }
-    }
-
-    for requirement in problem_spec.zonal_reserve_requirements {
-        if !product_ids.contains(requirement.product_id.as_str()) {
-            return Err(ScedError::InvalidInput(format!(
-                "zonal_reserve_requirements references unknown product_id {}",
-                requirement.product_id
-            )));
-        }
-        if !(requirement.requirement_mw.is_finite() && requirement.requirement_mw >= 0.0) {
-            return Err(ScedError::InvalidInput(format!(
-                "zonal reserve requirement for product {} in zone {} must be finite and >= 0, got {}",
-                requirement.product_id, requirement.zone_id, requirement.requirement_mw
-            )));
-        }
-        if let Some(per_period_mw) = requirement.per_period_mw.as_ref() {
-            validate_exact_length(
-                &format!(
-                    "zonal reserve per-period requirement for product {} zone {}",
-                    requirement.product_id, requirement.zone_id
-                ),
-                per_period_mw.len(),
-                problem_spec.n_periods,
-            )?;
-            for (period, &requirement_mw) in per_period_mw.iter().enumerate() {
-                if !(requirement_mw.is_finite() && requirement_mw >= 0.0) {
-                    return Err(ScedError::InvalidInput(format!(
-                        "zonal reserve requirement for product {} zone {} has invalid value {} at period {}; expected finite and >= 0",
-                        requirement.product_id, requirement.zone_id, requirement_mw, period
-                    )));
-                }
-            }
-        }
-        if let Some(cost) = requirement.shortfall_cost_per_unit
-            && !(cost.is_finite() && cost >= 0.0)
-        {
-            return Err(ScedError::InvalidInput(format!(
-                "zonal reserve shortfall cost for product {} in zone {} must be finite and >= 0, got {}",
-                requirement.product_id, requirement.zone_id, cost
-            )));
-        }
-        if let Some(coeff) = requirement.served_dispatchable_load_coefficient
-            && !(coeff.is_finite() && coeff >= 0.0)
-        {
-            return Err(ScedError::InvalidInput(format!(
-                "zonal reserve served_dispatchable_load_coefficient for product {} in zone {} must be finite and >= 0, got {}",
-                requirement.product_id, requirement.zone_id, coeff
-            )));
-        }
-        if let Some(coeff) = requirement.largest_generator_dispatch_coefficient
-            && !(coeff.is_finite() && coeff >= 0.0)
-        {
-            return Err(ScedError::InvalidInput(format!(
-                "zonal reserve largest_generator_dispatch_coefficient for product {} in zone {} must be finite and >= 0, got {}",
-                requirement.product_id, requirement.zone_id, coeff
-            )));
-        }
-        if let Some(participant_bus_numbers) = requirement.participant_bus_numbers.as_ref() {
-            let mut seen_buses = HashSet::new();
-            for &bus_number in participant_bus_numbers {
-                if !bus_map.contains_key(&bus_number) {
-                    return Err(ScedError::InvalidInput(format!(
-                        "zonal reserve requirement for product {} zone {} references unknown participant bus {}",
-                        requirement.product_id, requirement.zone_id, bus_number
-                    )));
-                }
-                if !seen_buses.insert(bus_number) {
-                    return Err(ScedError::InvalidInput(format!(
-                        "zonal reserve requirement for product {} zone {} contains duplicate participant bus {}",
-                        requirement.product_id, requirement.zone_id, bus_number
-                    )));
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_virtual_bids(
-    network: &Network,
-    problem_spec: &DispatchProblemSpec<'_>,
-) -> Result<(), ScedError> {
-    let bus_map = network.bus_index_map();
-    let mut seen: HashSet<(&str, u32, usize)> = HashSet::new();
-    for bid in problem_spec.virtual_bids {
-        if !seen.insert((bid.position_id.as_str(), bid.bus, bid.period)) {
-            return Err(ScedError::InvalidInput(format!(
-                "duplicate virtual bid position_id {} at bus {} period {}",
-                bid.position_id, bid.bus, bid.period
-            )));
-        }
-        if !bus_map.contains_key(&bid.bus) {
-            return Err(ScedError::InvalidInput(format!(
-                "virtual bid {} references unknown bus {}",
-                bid.position_id, bid.bus
-            )));
-        }
-        if bid.period >= problem_spec.n_periods {
-            return Err(ScedError::InvalidInput(format!(
-                "virtual bid {} period {} is out of range for n_periods {}",
-                bid.position_id, bid.period, problem_spec.n_periods
-            )));
-        }
-        if !(bid.mw_limit.is_finite() && bid.mw_limit >= 0.0) {
-            return Err(ScedError::InvalidInput(format!(
-                "virtual bid {} has invalid mw_limit {}; expected finite and >= 0",
-                bid.position_id, bid.mw_limit
-            )));
-        }
-        if !bid.price_per_mwh.is_finite() {
-            return Err(ScedError::InvalidInput(format!(
-                "virtual bid {} has non-finite price_per_mwh {}",
-                bid.position_id, bid.price_per_mwh
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_area_configuration(
-    problem_spec: &DispatchProblemSpec<'_>,
-    n_in_service_gens: usize,
-    n_buses: usize,
-) -> Result<(), ScedError> {
-    if !problem_spec.generator_area.is_empty()
-        && problem_spec.generator_area.len() != n_in_service_gens
-    {
-        return Err(ScedError::InvalidInput(format!(
-            "generator_area length {} does not match in-service generator count {}",
-            problem_spec.generator_area.len(),
-            n_in_service_gens
-        )));
-    }
-    if !problem_spec.load_area.is_empty() && problem_spec.load_area.len() != n_buses {
-        return Err(ScedError::InvalidInput(format!(
-            "load_area length {} does not match bus count {}",
-            problem_spec.load_area.len(),
-            n_buses
-        )));
-    }
-    if problem_spec
-        .regulation_eligible
-        .is_some_and(|flags| flags.len() != n_in_service_gens)
-    {
-        return Err(ScedError::InvalidInput(format!(
-            "regulation_eligible length {} does not match in-service generator count {}",
-            problem_spec
-                .regulation_eligible
-                .expect("regulation_eligible checked is_some_and above")
-                .len(),
-            n_in_service_gens
-        )));
-    }
-    if !problem_spec.zonal_reserve_requirements.is_empty()
-        && problem_spec.generator_area.is_empty()
-        && problem_spec
-            .zonal_reserve_requirements
-            .iter()
-            .any(|req| !req.has_explicit_participant_buses())
-    {
-        return Err(ScedError::InvalidInput(
-            "zonal_reserve_requirements require generator_area to be provided".to_string(),
-        ));
-    }
-    if let Some(tie_line_limits) = problem_spec.tie_line_limits {
-        if problem_spec.load_area.is_empty() {
-            return Err(ScedError::InvalidInput(
-                "tie_line_limits require load_area to be provided".to_string(),
-            ));
-        }
-        let known_areas: HashSet<usize> = problem_spec.load_area.iter().copied().collect();
-        for (&(from_area, to_area), &limit_mw) in &tie_line_limits.limits_mw {
-            if from_area == to_area {
-                return Err(ScedError::InvalidInput(format!(
-                    "tie-line limit ({from_area}, {to_area}) must span two distinct areas"
-                )));
-            }
-            if !(limit_mw.is_finite() && limit_mw >= 0.0) {
-                return Err(ScedError::InvalidInput(format!(
-                    "tie-line limit ({from_area}, {to_area}) must be finite and >= 0, got {limit_mw}"
-                )));
-            }
-            if !known_areas.contains(&from_area) || !known_areas.contains(&to_area) {
-                return Err(ScedError::InvalidInput(format!(
-                    "tie-line limit ({from_area}, {to_area}) references an area that is not present in load_area"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_security_screening(
-    network: &Network,
-    normalized: &NormalizedDispatchRequest,
-) -> Result<(), ScedError> {
-    let Some(security) = normalized.security.as_ref() else {
-        return Ok(());
-    };
-
-    if !security.violation_tolerance_pu.is_finite() || security.violation_tolerance_pu < 0.0 {
-        return Err(ScedError::InvalidInput(format!(
-            "security.violation_tolerance_pu must be finite and >= 0, got {}",
-            security.violation_tolerance_pu
-        )));
-    }
-    if security.embedding == SecurityEmbedding::IterativeScreening
-        && security.max_iterations > 0
-        && security.max_cuts_per_iteration == 0
-    {
-        return Err(ScedError::InvalidInput(
-            "security.max_cuts_per_iteration must be > 0 when security.max_iterations is nonzero"
-                .to_string(),
-        ));
-    }
-
-    let mut seen_branch_indices = HashSet::new();
-    for &branch_idx in &security.contingency_branches {
-        if branch_idx >= network.branches.len() {
-            return Err(ScedError::InvalidInput(format!(
-                "security.contingency_branches references unknown branch index {}",
-                branch_idx
-            )));
-        }
-        if !seen_branch_indices.insert(branch_idx) {
-            return Err(ScedError::InvalidInput(format!(
-                "security.contingency_branches contains duplicate branch index {}",
-                branch_idx
-            )));
-        }
-    }
-
-    let mut seen_hvdc_indices = HashSet::new();
-    for &hvdc_idx in &security.hvdc_contingency_indices {
-        if hvdc_idx >= normalized.input.hvdc_links.len() {
-            return Err(ScedError::InvalidInput(format!(
-                "security.hvdc_contingency_indices references unknown HVDC link index {}",
-                hvdc_idx
-            )));
-        }
-        if !seen_hvdc_indices.insert(hvdc_idx) {
-            return Err(ScedError::InvalidInput(format!(
-                "security.hvdc_contingency_indices contains duplicate HVDC link index {}",
-                hvdc_idx
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_commitment_vector_length(
-    context: &str,
-    values: &[bool],
-    expected_len: usize,
-) -> Result<(), ScedError> {
-    if values.len() != expected_len {
-        return Err(ScedError::InvalidInput(format!(
-            "{context} length {} does not match in-service generator count {}",
-            values.len(),
-            expected_len
-        )));
-    }
-    Ok(())
-}
-
-fn validate_commitment_option_length<T>(
-    context: &str,
-    values: &[T],
-    expected_len: usize,
-) -> Result<(), ScedError> {
-    if values.len() != expected_len {
-        return Err(ScedError::InvalidInput(format!(
-            "{context} length {} does not match in-service generator count {}",
-            values.len(),
-            expected_len
-        )));
-    }
-    Ok(())
-}
-
-fn validate_sparse_mask_length(
-    context: &str,
-    mask: Option<&[bool]>,
-    expected_len: usize,
-) -> Result<(), ScedError> {
-    if let Some(mask) = mask
-        && mask.len() != expected_len
-    {
-        return Err(ScedError::InvalidInput(format!(
-            "{context} mask length {} does not match in-service generator count {}",
-            mask.len(),
-            expected_len
-        )));
-    }
-    Ok(())
-}
-
-fn validate_storage_commitment_mask(
-    context: &str,
-    schedule: &[bool],
-    network: &Network,
-    in_service_gen_indices: &[usize],
-) -> Result<(), ScedError> {
-    for (local_idx, &network_gen_idx) in in_service_gen_indices.iter().enumerate() {
-        if network.generators[network_gen_idx].is_storage() && !schedule[local_idx] {
-            return Err(ScedError::InvalidInput(format!(
-                "{context} cannot turn storage generator {} off; storage units are continuously dispatchable in the dispatch model",
-                local_idx
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_commitment_options(
-    options: &IndexedCommitmentOptions,
-    expected_len: usize,
-) -> Result<(), ScedError> {
-    if let Some(initial_commitment) = options.initial_commitment.as_deref() {
-        validate_commitment_vector_length("initial_commitment", initial_commitment, expected_len)?;
-    }
-    validate_sparse_mask_length(
-        "initial_commitment",
-        options.initial_commitment_mask.as_deref(),
-        expected_len,
-    )?;
-    if let Some(initial_hours_on) = options.initial_hours_on.as_deref() {
-        validate_commitment_option_length("initial_hours_on", initial_hours_on, expected_len)?;
-    }
-    validate_sparse_mask_length(
-        "initial_hours_on",
-        options.initial_hours_on_mask.as_deref(),
-        expected_len,
-    )?;
-    if let Some(initial_offline_hours) = options.initial_offline_hours.as_deref() {
-        validate_commitment_option_length(
-            "initial_offline_hours",
-            initial_offline_hours,
-            expected_len,
-        )?;
-    }
-    validate_sparse_mask_length(
-        "initial_offline_hours",
-        options.initial_offline_hours_mask.as_deref(),
-        expected_len,
-    )?;
-    if let Some(initial_starts_24h) = options.initial_starts_24h.as_deref() {
-        validate_commitment_option_length("initial_starts_24h", initial_starts_24h, expected_len)?;
-    }
-    validate_sparse_mask_length(
-        "initial_starts_24h",
-        options.initial_starts_24h_mask.as_deref(),
-        expected_len,
-    )?;
-    if let Some(initial_starts_168h) = options.initial_starts_168h.as_deref() {
-        validate_commitment_option_length(
-            "initial_starts_168h",
-            initial_starts_168h,
-            expected_len,
-        )?;
-    }
-    validate_sparse_mask_length(
-        "initial_starts_168h",
-        options.initial_starts_168h_mask.as_deref(),
-        expected_len,
-    )?;
-    if let Some(initial_energy_mwh_24h) = options.initial_energy_mwh_24h.as_deref() {
-        validate_commitment_option_length(
-            "initial_energy_mwh_24h",
-            initial_energy_mwh_24h,
-            expected_len,
-        )?;
-    }
-    validate_sparse_mask_length(
-        "initial_energy_mwh_24h",
-        options.initial_energy_mwh_24h_mask.as_deref(),
-        expected_len,
-    )?;
-    Ok(())
-}
-
-fn validate_commitment_inputs(
-    network: &Network,
-    commitment: &CommitmentMode,
-    n_periods: usize,
-    in_service_gen_indices: &[usize],
-) -> Result<(), ScedError> {
-    let n_in_service_gens = in_service_gen_indices.len();
-    match commitment {
-        CommitmentMode::AllCommitted => Ok(()),
-        CommitmentMode::Fixed {
-            commitment,
-            per_period,
-        } => {
-            validate_commitment_vector_length(
-                "fixed commitment schedule",
-                commitment,
-                n_in_service_gens,
-            )?;
-            validate_storage_commitment_mask(
-                "fixed commitment schedule",
-                commitment,
-                network,
-                in_service_gen_indices,
-            )?;
-            if let Some(per_period) = per_period {
-                if per_period.len() != n_periods {
-                    return Err(ScedError::InvalidInput(format!(
-                        "fixed per_period commitment length {} does not match n_periods {}",
-                        per_period.len(),
-                        n_periods
-                    )));
-                }
-                for (period, schedule) in per_period.iter().enumerate() {
-                    validate_commitment_vector_length(
-                        &format!("fixed commitment schedule for period {}", period),
-                        schedule,
-                        n_in_service_gens,
-                    )?;
-                    validate_storage_commitment_mask(
-                        &format!("fixed commitment schedule for period {}", period),
-                        schedule,
-                        network,
-                        in_service_gen_indices,
-                    )?;
-                }
-            }
-            Ok(())
-        }
-        CommitmentMode::Optimize(options) => {
-            validate_commitment_options(options, n_in_service_gens)
-        }
-        CommitmentMode::Additional {
-            da_commitment,
-            options,
-        } => {
-            if da_commitment.len() != n_periods {
-                return Err(ScedError::InvalidInput(format!(
-                    "additional commitment schedule length {} does not match n_periods {}",
-                    da_commitment.len(),
-                    n_periods
-                )));
-            }
-            for (period, schedule) in da_commitment.iter().enumerate() {
-                validate_commitment_vector_length(
-                    &format!("additional commitment schedule for period {}", period),
-                    schedule,
-                    n_in_service_gens,
-                )?;
-            }
-            validate_commitment_options(options, n_in_service_gens)
-        }
-    }
-}
-
-fn validate_commitment_constraints(
-    problem_spec: &DispatchProblemSpec<'_>,
-    n_in_service_gens: usize,
-) -> Result<(), ScedError> {
-    for constraint in problem_spec.commitment_constraints {
-        if constraint.period_idx >= problem_spec.n_periods {
-            return Err(ScedError::InvalidInput(format!(
-                "commitment constraint {} references period {} outside n_periods {}",
-                constraint.name, constraint.period_idx, problem_spec.n_periods
-            )));
-        }
-        for term in &constraint.terms {
-            if term.gen_index >= n_in_service_gens {
-                return Err(ScedError::InvalidInput(format!(
-                    "commitment constraint {} references generator {} outside in-service generator count {}",
-                    constraint.name, term.gen_index, n_in_service_gens
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_startup_window_limits(
-    problem_spec: &DispatchProblemSpec<'_>,
-    n_in_service_gens: usize,
-) -> Result<(), ScedError> {
-    for limit in problem_spec.startup_window_limits {
-        if limit.gen_index >= n_in_service_gens {
-            return Err(ScedError::InvalidInput(format!(
-                "startup_window_limit references generator {} outside in-service generator count {}",
-                limit.gen_index, n_in_service_gens
-            )));
-        }
-        if limit.start_period_idx > limit.end_period_idx {
-            return Err(ScedError::InvalidInput(format!(
-                "startup_window_limit for generator {} has start_period_idx {} after end_period_idx {}",
-                limit.gen_index, limit.start_period_idx, limit.end_period_idx
-            )));
-        }
-        if limit.end_period_idx >= problem_spec.n_periods {
-            return Err(ScedError::InvalidInput(format!(
-                "startup_window_limit for generator {} references end period {} outside n_periods {}",
-                limit.gen_index, limit.end_period_idx, problem_spec.n_periods
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_peak_demand_charges(
-    problem_spec: &DispatchProblemSpec<'_>,
-    n_in_service_gens: usize,
-) -> Result<(), ScedError> {
-    for charge in problem_spec.peak_demand_charges {
-        if charge.gen_index >= n_in_service_gens {
-            return Err(ScedError::InvalidInput(format!(
-                "peak_demand_charge {:?} references generator {} outside in-service generator count {}",
-                charge.name, charge.gen_index, n_in_service_gens
-            )));
-        }
-        if charge.period_indices.is_empty() {
-            return Err(ScedError::InvalidInput(format!(
-                "peak_demand_charge {:?} has empty period_indices",
-                charge.name
-            )));
-        }
-        for &period in &charge.period_indices {
-            if period >= problem_spec.n_periods {
-                return Err(ScedError::InvalidInput(format!(
-                    "peak_demand_charge {:?} references period {} outside n_periods {}",
-                    charge.name, period, problem_spec.n_periods
-                )));
-            }
-        }
-        if !charge.charge_per_mw.is_finite() {
-            return Err(ScedError::InvalidInput(format!(
-                "peak_demand_charge {:?} has non-finite charge_per_mw {}",
-                charge.name, charge.charge_per_mw
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_energy_window_limits(
-    problem_spec: &DispatchProblemSpec<'_>,
-    n_in_service_gens: usize,
-) -> Result<(), ScedError> {
-    for limit in problem_spec.energy_window_limits {
-        if limit.gen_index >= n_in_service_gens {
-            return Err(ScedError::InvalidInput(format!(
-                "energy_window_limit references generator {} outside in-service generator count {}",
-                limit.gen_index, n_in_service_gens
-            )));
-        }
-        if limit.start_period_idx > limit.end_period_idx {
-            return Err(ScedError::InvalidInput(format!(
-                "energy_window_limit for generator {} has start_period_idx {} after end_period_idx {}",
-                limit.gen_index, limit.start_period_idx, limit.end_period_idx
-            )));
-        }
-        if limit.end_period_idx >= problem_spec.n_periods {
-            return Err(ScedError::InvalidInput(format!(
-                "energy_window_limit for generator {} references end period {} outside n_periods {}",
-                limit.gen_index, limit.end_period_idx, problem_spec.n_periods
-            )));
-        }
-        if limit.min_energy_mwh.is_none() && limit.max_energy_mwh.is_none() {
-            return Err(ScedError::InvalidInput(format!(
-                "energy_window_limit for generator {} must specify at least one bound",
-                limit.gen_index
-            )));
-        }
-        if let (Some(min_energy), Some(max_energy)) = (limit.min_energy_mwh, limit.max_energy_mwh)
-            && min_energy > max_energy + 1e-9
-        {
-            return Err(ScedError::InvalidInput(format!(
-                "energy_window_limit for generator {} has min_energy_mwh {} above max_energy_mwh {}",
-                limit.gen_index, min_energy, max_energy
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_storage_inputs(
-    network: &Network,
-    problem_spec: &DispatchProblemSpec<'_>,
-) -> Result<(), ScedError> {
-    for curve in problem_spec.ph_head_curves {
-        let Some(generator) = network.generators.get(curve.gen_index) else {
-            return Err(ScedError::InvalidInput(format!(
-                "ph_head_curves references unknown generator index {}",
-                curve.gen_index
-            )));
-        };
-        if !generator.is_storage() {
-            return Err(ScedError::InvalidInput(format!(
-                "ph_head_curves generator index {} is not a storage unit",
-                curve.gen_index
-            )));
-        }
-        if curve.breakpoints.len() < 2 {
-            return Err(ScedError::InvalidInput(format!(
-                "ph_head_curves for generator index {} requires at least two breakpoints",
-                curve.gen_index
-            )));
-        }
-        let mut prev_soc = None::<f64>;
-        let mut prev_slope = None::<f64>;
-        let mut prev_pmax = None::<f64>;
-        for (point_idx, &(soc_mwh, pmax_mw)) in curve.breakpoints.iter().enumerate() {
-            if !(soc_mwh.is_finite() && pmax_mw.is_finite()) {
-                return Err(ScedError::InvalidInput(format!(
-                    "ph_head_curves[gen_index={}].breakpoints[{point_idx}] must be finite",
-                    curve.gen_index
-                )));
-            }
-            if pmax_mw < 0.0 {
-                return Err(ScedError::InvalidInput(format!(
-                    "ph_head_curves[gen_index={}].breakpoints[{point_idx}] has negative pmax_mw {}",
-                    curve.gen_index, pmax_mw
-                )));
-            }
-            if let Some(prev_soc_val) = prev_soc {
-                if soc_mwh <= prev_soc_val {
-                    return Err(ScedError::InvalidInput(format!(
-                        "ph_head_curves for generator index {} must have strictly increasing soc_mwh breakpoints",
-                        curve.gen_index
-                    )));
-                }
-            }
-            if let Some(prev_pmax_val) = prev_pmax
-                && pmax_mw + 1e-9 < prev_pmax_val
-            {
-                return Err(ScedError::InvalidInput(format!(
-                    "ph_head_curves for generator index {} must be nondecreasing in pmax_mw",
-                    curve.gen_index
-                )));
-            }
-            if point_idx > 0 {
-                let (prev_soc_val, prev_pmax_val) = curve.breakpoints[point_idx - 1];
-                let slope = (pmax_mw - prev_pmax_val) / (soc_mwh - prev_soc_val);
-                if let Some(prev_slope_val) = prev_slope
-                    && slope > prev_slope_val + 1e-9
-                {
-                    return Err(ScedError::InvalidInput(format!(
-                        "ph_head_curves for generator index {} must be concave",
-                        curve.gen_index
-                    )));
-                }
-                prev_slope = Some(slope);
-            }
-            prev_soc = Some(soc_mwh);
-            prev_pmax = Some(pmax_mw);
-        }
-    }
-    for constraint in problem_spec.ph_mode_constraints {
-        let Some(generator) = network.generators.get(constraint.gen_index) else {
-            return Err(ScedError::InvalidInput(format!(
-                "ph_mode_constraints references unknown generator index {}",
-                constraint.gen_index
-            )));
-        };
-        if !generator.is_storage() {
-            return Err(ScedError::InvalidInput(format!(
-                "ph_mode_constraints generator index {} is not a storage unit",
-                constraint.gen_index
-            )));
-        }
-    }
-
-    if let Some(storage_self_schedules) = problem_spec.storage_self_schedules {
-        for (&gen_index, periods) in storage_self_schedules {
-            let Some(generator) = network.generators.get(gen_index) else {
-                return Err(ScedError::InvalidInput(format!(
-                    "storage_self_schedules references unknown generator index {}",
-                    gen_index
-                )));
-            };
-            if !generator.is_storage() {
-                return Err(ScedError::InvalidInput(format!(
-                    "storage_self_schedules generator index {} is not a storage unit",
-                    gen_index
-                )));
-            }
-            validate_exact_length(
-                &format!("storage_self_schedules[{gen_index}]"),
-                periods.len(),
-                problem_spec.n_periods,
-            )?;
-            for (period, &value_mw) in periods.iter().enumerate() {
-                if !value_mw.is_finite() {
-                    return Err(ScedError::InvalidInput(format!(
-                        "storage_self_schedules[{gen_index}][{period}] must be finite"
-                    )));
-                }
-            }
-        }
-    }
-
-    let reserve_product_ids: std::collections::HashSet<&str> = problem_spec
-        .reserve_products
-        .iter()
-        .map(|product| product.id.as_str())
-        .collect();
-    for (&gen_index, products) in problem_spec.storage_reserve_soc_impact {
-        let Some(generator) = network.generators.get(gen_index) else {
-            return Err(ScedError::InvalidInput(format!(
-                "storage_reserve_soc_impact references unknown generator index {}",
-                gen_index
-            )));
-        };
-        if !generator.is_storage() {
-            return Err(ScedError::InvalidInput(format!(
-                "storage_reserve_soc_impact generator index {} is not a storage unit",
-                gen_index
-            )));
-        }
-        for (product_id, periods) in products {
-            if !reserve_product_ids.contains(product_id.as_str()) {
-                return Err(ScedError::InvalidInput(format!(
-                    "storage_reserve_soc_impact for generator {} references unknown reserve product_id {}",
-                    gen_index, product_id
-                )));
-            }
-            validate_exact_length(
-                &format!("storage_reserve_soc_impact[{gen_index}][{product_id}]"),
-                periods.len(),
-                problem_spec.n_periods,
-            )?;
-            for (period, &impact) in periods.iter().enumerate() {
-                if !impact.is_finite() {
-                    return Err(ScedError::InvalidInput(format!(
-                        "storage_reserve_soc_impact[{gen_index}][{product_id}][{period}] must be finite"
-                    )));
-                }
-            }
-        }
-    }
-    Ok(())
-}
+use crate::validation::validate_dispatch_request_inputs;
 
 // ---------------------------------------------------------------------------
 // DC Sequential path
@@ -5224,6 +3759,9 @@ fn sced_security_cuts_enabled_from_env() -> bool {
 // ---------------------------------------------------------------------------
 // AC-SCED per-period helpers (sequential + parallel branches share these).
 // ---------------------------------------------------------------------------
+
+mod coupled_ac;
+mod load_ramps;
 
 /// Owned per-period context for the parallel AC-SCED branch.
 ///
@@ -5475,6 +4013,18 @@ fn ac_sced_thread_pool(concurrency: usize) -> Result<Arc<rayon::ThreadPool>, Sce
     Ok(Arc::clone(guard.entry(concurrency).or_insert(pool)))
 }
 
+fn ac_sced_failure_should_return_to_outer_loop(error: &ScedError) -> bool {
+    let msg = error.to_string().to_ascii_lowercase();
+    msg.contains("maximum_walltime_exceeded")
+        || msg.contains("maximum_cputime_exceeded")
+        || msg.contains("maximum_cpu")
+        || msg.contains("max_wall_time")
+        || msg.contains("wall-time guard")
+        || msg.contains("time limit")
+        || msg.contains("maximum iterations exceeded")
+        || msg.contains("maximum_iterations_exceeded")
+}
+
 fn run_ac_sced_periods_sequential(
     network: &Network,
     problem_spec: DispatchProblemSpec<'_>,
@@ -5483,21 +4033,30 @@ fn run_ac_sced_periods_sequential(
     security_cuts_enabled: bool,
     accumulator: &mut SequentialDispatchAccumulator,
 ) -> Result<(), ScedError> {
+    let ramps = load_ramps::Ramps::new(problem_spec);
+    let mut prior = ramps.initial();
     let mut prev_solution: Option<OpfSolution> = None;
     for t in 0..problem_spec.n_periods {
         let net_t = apply_profiles(network, &problem_spec, t);
         let period_spec = problem_spec.period(t);
         let period_context = accumulator.period_context(t, period_spec.next_fixed_commitment());
+        let limits = ramps.bounds(problem_spec, t, &prior, None)?;
         let artifacts = solve_ac_sced_one_period(
             t,
             &net_t,
-            problem_spec,
+            DispatchProblemSpec {
+                ac_load_bounds: &limits,
+                ..problem_spec
+            },
             ac_opf,
             ac_opf_runtime,
             period_context,
             prev_solution.as_ref(),
             security_cuts_enabled,
         )?;
+        let now = ramps.totals(t, &artifacts.period_solution.dr_results)?;
+        ramps.check(t, &prior, &now)?;
+        prior = now;
         let opf_solution = artifacts.opf_solution.clone();
         record_ac_sced_period_into_accumulator(accumulator, &net_t, artifacts);
         prev_solution = Some(opf_solution);
@@ -5545,6 +4104,13 @@ fn dispatch_ac_sequential(
     }
 
     if n_periods == 1 {
+        let ramps = load_ramps::Ramps::new(problem_spec);
+        let prior = ramps.initial();
+        let limits = ramps.bounds(problem_spec, 0, &prior, None)?;
+        let problem_spec = DispatchProblemSpec {
+            ac_load_bounds: &limits,
+            ..problem_spec
+        };
         let net = apply_profiles(network, &problem_spec, 0);
         let context = DispatchPeriodContext::initial(problem_spec.initial_state);
         // Opt-in LODF post-contingency cut loop for the AC SCED. Off by
@@ -5576,6 +4142,7 @@ fn dispatch_ac_sequential(
             )
         }
         .map_err(|error| ScedError::SolverError(format!("AC-SCED period 0: {error}")))?;
+        ramps.check(0, &prior, &ramps.totals(0, &sol.dr_results)?)?;
         let mut result = ac_sced_period_to_dispatch_result(&net, sol);
         result.ac_p_balance_penalty_per_mw =
             Some(ac_opf.bus_active_power_balance_slack_penalty_per_mw).filter(|&v| v > 0.0);
@@ -5697,6 +4264,7 @@ fn dispatch_ac_sequential(
                 Err(err) => failures.push((t, err)),
             }
         }
+        let mut used_sequential = false;
         if !failures.is_empty() {
             failures.sort_by_key(|(t, _)| *t);
             for (t, err) in &failures {
@@ -5711,6 +4279,22 @@ fn dispatch_ac_sequential(
                 .map(|(t, e)| format!("period {t}: {e}"))
                 .collect::<Vec<_>>()
                 .join("; ");
+            if failures
+                .iter()
+                .any(|(_, err)| ac_sced_failure_should_return_to_outer_loop(err))
+            {
+                tracing::warn!(
+                    failed_periods = failures.len(),
+                    n_periods,
+                    detail = %detail,
+                    "AC-SCED parallel hit bounded NLP failure; returning to outer SCUC-feedback loop"
+                );
+                return Err(ScedError::SolverError(format!(
+                    "AC-SCED bounded failure after parallel batch: \
+                     parallel {} of {n_periods} period(s) failed: {detail}",
+                    failures.len()
+                )));
+            }
             tracing::warn!(
                 failed_periods = failures.len(),
                 n_periods,
@@ -5758,10 +4342,6 @@ fn dispatch_ac_sequential(
                     retried_periods = failures.len(),
                     "AC-SCED partial hybrid retry recovered all failed periods"
                 );
-                for slot in artifacts_by_period.iter_mut().take(n_periods) {
-                    let (net_t, artifacts) = slot.take().expect("missing artifacts for period");
-                    record_ac_sced_period_into_accumulator(&mut accumulator, &net_t, artifacts);
-                }
             } else {
                 let partial_detail = partial_failures
                     .iter()
@@ -5793,12 +4373,29 @@ fn dispatch_ac_sequential(
                     ))
                 })?;
                 accumulator = retry_accumulator;
+                used_sequential = true;
             }
-        } else {
-            // Fold per-period artifacts into the accumulator in chronological
-            // order. Single-threaded — the accumulator's state mutation is
-            // for downstream sequential consumers (DC routing, ramp ledger),
-            // not for AC-SCED feedback.
+        }
+        if !used_sequential {
+            load_ramps::reconcile(
+                problem_spec,
+                &mut artifacts_by_period,
+                |t, net, original, limits| {
+                    solve_ac_sced_one_period(
+                        t,
+                        net,
+                        DispatchProblemSpec {
+                            ac_load_bounds: limits,
+                            ..problem_spec
+                        },
+                        ac_opf,
+                        ac_opf_runtime,
+                        owned_contexts[t].borrow(),
+                        Some(&original.opf_solution),
+                        security_cuts_enabled,
+                    )
+                },
+            )?;
             for slot in artifacts_by_period.iter_mut().take(n_periods) {
                 let (net_t, artifacts) = slot.take().expect("missing artifacts for period");
                 record_ac_sced_period_into_accumulator(&mut accumulator, &net_t, artifacts);
@@ -6419,6 +5016,7 @@ mod tests {
             energy_window_constraints_hard: normalized.input.energy_window_constraints_hard,
             energy_window_violation_per_puh: normalized.input.energy_window_violation_per_puh,
             allow_branch_switching: normalized.input.allow_branch_switching,
+            cleared_branch_states: normalized.input.cleared_branch_states.clone(),
             branch_switching_big_m_factor: normalized.input.branch_switching_big_m_factor,
             regulation_eligible: normalized.input.regulation_eligible.clone(),
             startup_window_limits: normalized.input.startup_window_limits.clone(),
@@ -6683,6 +5281,7 @@ mod tests {
                 penalty_per_puh: input.energy_window_violation_per_puh,
             },
             topology_control: crate::request::TopologyControlPolicy {
+                cleared_branch_states: input.cleared_branch_states.clone(),
                 mode: if input.allow_branch_switching {
                     crate::request::TopologyControlMode::Switchable
                 } else {
@@ -7536,6 +6135,7 @@ mod tests {
                         q_min_mvar: None,
                         q_max_mvar: None,
                     }],
+                    ..Default::default()
                 },
                 ..DispatchInput::default()
             },
@@ -8030,7 +6630,7 @@ mod tests {
     fn test_dispatch_reserve_balance_products_allow_cumulative_substitution() {
         use surge_network::market::{
             EnergyCoupling, PenaltyCurve, QualificationRule, ReserveDirection, ReserveOffer,
-            ReserveProduct, SystemReserveRequirement,
+            ReserveProduct, SystemReserveRequirement, ZonalReserveRequirement,
         };
 
         let mut net = one_bus_reserve_test_network();
@@ -8048,7 +6648,7 @@ mod tests {
             .push(ReserveOffer {
                 product_id: "reg_up".into(),
                 capacity_mw: 100.0,
-                cost_per_mwh: 0.0,
+                cost_per_mwh: 1.0,
             });
 
         let result = solve_dispatch(
@@ -8095,11 +6695,26 @@ mod tests {
                         per_period_mw: None,
                     },
                     SystemReserveRequirement {
+                        // The RHS includes both 50 MW of regulation and 50 MW of spin.
                         product_id: "syn".into(),
-                        requirement_mw: 50.0,
+                        requirement_mw: 100.0,
                         per_period_mw: None,
                     },
                 ],
+                generator_area: vec![1, 1],
+                zonal_reserve_requirements: [("reg_up", 20.), ("syn", 70.)]
+                    .into_iter()
+                    .map(|(id, mw)| ZonalReserveRequirement {
+                        zone_id: 1,
+                        product_id: id.into(),
+                        requirement_mw: mw,
+                        per_period_mw: None,
+                        shortfall_cost_per_unit: None,
+                        served_dispatchable_load_coefficient: None,
+                        largest_generator_dispatch_coefficient: None,
+                        participant_bus_numbers: None,
+                    })
+                    .collect(),
                 ..DispatchInput::default()
             }),
         )
@@ -8127,6 +6742,17 @@ mod tests {
         assert_eq!(syn.requirement_mw, 100.0);
         assert_eq!(syn.provided_mw, 100.0);
         assert_eq!(syn.shortfall_mw, 0.0);
+
+        // Only the awards are shared. Neither the system nor the zonal
+        // report should add the regulation requirement a second time.
+        let zonal = result.periods[0]
+            .reserve_results
+            .iter()
+            .find(|r| r.zone_id == Some(1) && r.product_id == "syn")
+            .expect("expected zonal spin result");
+        assert_eq!(zonal.requirement_mw, 70.);
+        assert_eq!(zonal.provided_mw, 100.);
+        assert_eq!(zonal.shortfall_mw, 0.);
     }
 
     #[test]
@@ -8187,6 +6813,7 @@ mod tests {
                                 cost_model: LoadCostModel::LinearCurtailment { cost_per_mw: 0.0 },
                             }),
                         ],
+                        ..Default::default()
                     },
                 )]),
                 reserve_products: vec![ReserveProduct {
@@ -8955,6 +7582,7 @@ mod tests {
                     q_min_mvar: Some(vec![-5.0, -10.0]),
                     q_max_mvar: Some(vec![15.0, 20.0]),
                 }],
+                ..Default::default()
             },
             ..DispatchInput::default()
         };
@@ -9764,6 +8392,439 @@ mod tests {
             mismatches.is_empty(),
             "expected clean SCUC objective ledger, got {mismatches:#?}"
         );
+    }
+
+    #[test]
+    fn joint_ac_clears_reserve_against_the_largest_realized_output() {
+        use surge_opf::ac::horizon::reserves::{Device, Market, Resource, Zone};
+        let mut net = one_bus_reserve_test_network();
+        net.generators[0].pmin = 0.;
+        net.generators[0].pmax = 80.;
+        net.generators[1].pmin = 0.;
+        let mut request = ac_period_by_period_request(DispatchInput {
+            n_periods: 2,
+            period_hours: vec![0.5, 1.0],
+            ..Default::default()
+        });
+        request.set_coupling(IntervalCoupling::TimeCoupled);
+        let devices = (0..2)
+            .map(|i| Device {
+                id: format!("g{i}"),
+                resource: Resource::Generator(i),
+                zones: vec![0],
+                limits: if i == 0 {
+                    [0., 0., 0.4, 0., 0.4, 0., 0., 0.]
+                } else {
+                    [0.; 8]
+                },
+                prices: vec![[0., 0., 400., 0., 500., 0., 0., 0.]; 2],
+                lower: vec![0.; 2],
+                upper: vec![net.generators[i].pmax / 100.; 2],
+            })
+            .collect();
+        let zone = Zone {
+            id: "zone".into(),
+            regulation: [0.; 2],
+            contingency: [0.5, 0.],
+            ramp: vec![[0.; 2]; 2],
+            penalties: [0., 0., 50000., 0., 0., 0.],
+        };
+        request
+            .runtime_mut()
+            .ac_opf
+            .get_or_insert_default()
+            .active_reserves = Some(std::sync::Arc::new(Market {
+            devices,
+            zones: vec![zone],
+        }));
+        let sol = solve_dispatch(&net, &request).unwrap();
+        // Energy-only uses all 80 MW on unit 0. A 50% largest-unit
+        // requirement makes Pg + 0.5 Pg = 80 the economic optimum.
+        for period in &sol.periods {
+            assert!(
+                (period.pg_mw[0] - 160. / 3.).abs() < 1e-3,
+                "{:?}",
+                period.pg_mw
+            );
+            assert!((period.reserve_awards["syn"][0] - 80. / 3.).abs() < 1e-3);
+        }
+        assert!(
+            (sol.summary.total_cost - 2560.).abs() < 0.1,
+            "{:?}",
+            sol.summary.total_cost
+        );
+    }
+
+    #[test]
+    fn joint_ac_high_peak_seed_reclears_ramp_and_paid_spin() {
+        check_peak_reserve_dispatch(400., 500., 3225.);
+    }
+
+    #[test]
+    fn joint_ac_high_peak_prices_shortfall_even_with_free_awards() {
+        check_peak_reserve_dispatch(0., 0., 2550.);
+    }
+
+    fn check_peak_reserve_dispatch(spin: f64, ramp: f64, expected_cost: f64) {
+        use surge_opf::ac::horizon::reserves::{Device, Market, Resource, Zone};
+        let mut net = one_bus_reserve_test_network();
+        net.generators[0].pmin = 0.;
+        net.generators[0].pmax = 160.;
+        net.generators[1].pmin = 0.;
+        let mut request = ac_period_by_period_request(DispatchInput {
+            n_periods: 2,
+            period_hours: vec![0.5, 1.0],
+            ..Default::default()
+        });
+        request.set_coupling(IntervalCoupling::TimeCoupled);
+        let devices = (0..2)
+            .map(|i| Device {
+                id: format!("g{i}"),
+                resource: Resource::Generator(i),
+                zones: vec![0],
+                limits: if i == 0 {
+                    [0., 0., 1.6, 0., 1.6, 0., 0., 0.]
+                } else {
+                    [0.; 8]
+                },
+                prices: vec![[0., 0., spin, 0., ramp, 0., 0., 0.]; 2],
+                lower: vec![0.; 2],
+                upper: vec![net.generators[i].pmax / 100.; 2],
+            })
+            .collect();
+        let zone = Zone {
+            id: "zone".into(),
+            regulation: [0.; 2],
+            contingency: [2., 0.],
+            ramp: vec![[0.1, 0.]; 2],
+            penalties: [0., 0., 50000., 0., 50000., 0.],
+        };
+        request
+            .runtime_mut()
+            .ac_opf
+            .get_or_insert_default()
+            .active_reserves = Some(std::sync::Arc::new(Market {
+            devices,
+            zones: vec![zone],
+        }));
+        let sol = solve_dispatch(&net, &request).unwrap();
+        // The preliminary spin model omits ramp. Full clearing must
+        // leave 10 MW for ramp and 2 Pg for spin, so 3 Pg + 10 = 160.
+        for period in &sol.periods {
+            assert!((period.pg_mw[0] - 50.).abs() < 1e-3, "{:?}", period.pg_mw);
+            assert!((period.reserve_awards["syn"][0] - 100.).abs() < 1e-3);
+            assert!((period.reserve_awards["ramp_up_on"][0] - 10.).abs() < 1e-3);
+        }
+        assert!(
+            (sol.summary.total_cost - expected_cost).abs() < 0.1,
+            "{}",
+            sol.summary.total_cost
+        );
+    }
+
+    #[test]
+    fn joint_ac_redispatches_when_free_reserves_exhaust_headroom() {
+        use surge_opf::ac::horizon::reserves::{Device, Market, Resource, Zone};
+        let mut net = one_bus_reserve_test_network();
+        net.generators[0].pmin = 0.;
+        net.generators[0].pmax = 80.;
+        net.generators[1].pmin = 0.;
+        let mut request = ac_period_by_period_request(DispatchInput {
+            n_periods: 2,
+            period_hours: vec![0.5, 1.0],
+            ..Default::default()
+        });
+        request.set_coupling(IntervalCoupling::TimeCoupled);
+        let devices = (0..2)
+            .map(|i| Device {
+                id: format!("g{i}"),
+                resource: Resource::Generator(i),
+                zones: vec![0],
+                limits: [if i == 0 { 0.4 } else { 0.05 }; 8],
+                prices: vec![[0.; 8]; 2],
+                lower: vec![0.; 2],
+                upper: vec![net.generators[i].pmax / 100.; 2],
+            })
+            .collect();
+        let zone = Zone {
+            id: "zone".into(),
+            regulation: [0.; 2],
+            contingency: [0.5, 0.],
+            ramp: vec![[0.1, 0.]; 2],
+            penalties: [0., 0., 50000., 0., 50000., 0.],
+        };
+        request
+            .runtime_mut()
+            .ac_opf
+            .get_or_insert_default()
+            .active_reserves = Some(std::sync::Arc::new(Market {
+            devices,
+            zones: vec![zone],
+        }));
+        let sol = solve_dispatch(&net, &request).unwrap();
+        // The second unit can contribute only 5 MW. The first unit
+        // must leave room for half the peak plus 10 MW of ramp less 5 MW.
+        for period in &sol.periods {
+            assert!((period.pg_mw[0] - 50.).abs() < 1e-3, "{:?}", period.pg_mw);
+            let r = &period.reserve_awards;
+            let mut sync = 0.;
+            for (i, expected) in [30., 5.].into_iter().enumerate() {
+                let spinning = r["reg_up"][i] + r["syn"][i];
+                sync += spinning;
+                assert!((spinning + r["ramp_up_on"][i] - expected).abs() < 1e-3);
+            }
+            assert!((sync - 25.).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn joint_ac_moves_out_of_merit_before_the_peak() {
+        use surge_network::market::{CostCurve, LoadProfile, LoadProfiles};
+        use surge_network::network::{Generator, RampingParams};
+        let mut net = one_bus_reserve_test_network();
+        net.generators.clear();
+        for (i, (cost, cap)) in [(10., 50.), (20., 80.), (100., 100.)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut g = Generator::new(1, 10., 1.);
+            g.id = (i + 1).to_string();
+            g.pmin = 0.;
+            g.pmax = cap;
+            g.cost = Some(CostCurve::Polynomial {
+                startup: 0.,
+                shutdown: 0.,
+                coeffs: vec![cost, 0.],
+            });
+            if i == 1 {
+                g.ramping = Some(RampingParams {
+                    ramp_up_curve: vec![(0., 10. / 60.)],
+                    ..Default::default()
+                });
+            }
+            net.generators.push(g);
+        }
+        let mut request = ac_period_by_period_request(DispatchInput {
+            n_periods: 2,
+            dt_hours: 1.,
+            load_profiles: LoadProfiles {
+                profiles: vec![LoadProfile {
+                    bus: 1,
+                    load_mw: vec![50., 100.],
+                }],
+                n_timesteps: 2,
+            },
+            ..Default::default()
+        });
+        request.set_coupling(IntervalCoupling::TimeCoupled);
+        request.runtime_mut().ac_sced_period_concurrency = Some(2);
+        let sol = solve_dispatch(&net, &request).unwrap();
+        // A greedy schedule costs $5,200. The middle unit must produce
+        // 40 MW in the first interval to avoid the $100/MWh peaker.
+        let a = &sol.periods[0].pg_mw;
+        let b = &sol.periods[1].pg_mw;
+        assert!(
+            (a[1] - 40.).abs() < 1e-3 && (b[1] - 50.).abs() < 1e-3,
+            "{a:?} {b:?}"
+        );
+        assert!(b[2].abs() < 1e-3);
+        assert!(
+            (sol.summary.total_cost - 2400.).abs() < 0.1,
+            "{}",
+            sol.summary.total_cost
+        );
+    }
+
+    #[test]
+    fn joint_ac_uses_cleared_topology_in_each_interval() {
+        let mut net = two_bus_loss_test_network();
+        let mut parallel = net.branches[0].clone();
+        parallel.circuit = "2".to_string();
+        net.branches.push(parallel);
+        let mut request = ac_period_by_period_request(DispatchInput {
+            n_periods: 2,
+            dt_hours: 1.,
+            ..Default::default()
+        });
+        request.set_coupling(IntervalCoupling::TimeCoupled);
+        let states = vec![vec![true, false], vec![true, true]];
+        request.network_mut().topology_control.cleared_branch_states = states.clone();
+        let sol = solve_dispatch(&net, &request).unwrap();
+        assert_eq!(sol.branch_commitment_state, states);
+        // Closing the parallel circuit reduces real losses at constant load.
+        assert!(sol.periods[0].pg_mw[0] > sol.periods[1].pg_mw[0] + 0.01);
+    }
+
+    #[test]
+    fn joint_ac_respects_initial_ramp_at_a_forced_endpoint() {
+        use surge_network::network::RampingParams;
+        let mut net = one_bus_reserve_test_network();
+        net.generators[0].ramping = Some(RampingParams {
+            ramp_up_curve: vec![(0., 10. / 60.)],
+            ..Default::default()
+        });
+        net.generators[1].pmin = 0.;
+        let mut request = ac_period_by_period_request(DispatchInput {
+            n_periods: 2,
+            period_hours: vec![0.5, 1.0],
+            initial_state: IndexedDispatchInitialState {
+                prev_dispatch_mw: Some(vec![45., 35.]),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        request.set_coupling(IntervalCoupling::TimeCoupled);
+        let sol = solve_dispatch(&net, &request).unwrap();
+        // The first interval can reach exactly pmin. The second has
+        // twice as much time to increase the cheaper generator's output.
+        for (p, expected) in sol.periods.iter().zip([50., 60.]) {
+            assert!((p.pg_mw[0] - expected).abs() < 1e-3, "{:?}", p.pg_mw);
+        }
+    }
+
+    #[test]
+    fn joint_ac_anticipates_a_consumer_bid_across_blocks_and_floor_changes() {
+        use surge_network::market::{
+            DispatchableLoad, DlOfferSchedule, DlPeriodParams, LoadCostModel, LoadProfile,
+            LoadProfiles,
+        };
+        let mut net = one_bus_reserve_test_network();
+        net.generators[1].in_service = false;
+        let mut loads = vec![];
+        let mut schedules = HashMap::new();
+        for i in 0..2 {
+            let mut d = DispatchableLoad::curtailable(1, 15., 0., 0., 0., net.base_mva);
+            d.ramp_group = Some("shared".into());
+            d.initial_p_pu = Some(0.);
+            d.ramp_up_pu_per_hr = Some(0.2);
+            loads.push(d);
+            let bid = |price| {
+                Some(DlPeriodParams {
+                    p_sched_pu: 0.15,
+                    p_max_pu: 0.15,
+                    q_sched_pu: None,
+                    q_min_pu: None,
+                    q_max_pu: None,
+                    pq_linear_equality: None,
+                    pq_linear_upper: None,
+                    pq_linear_lower: None,
+                    cost_model: LoadCostModel::LinearCurtailment { cost_per_mw: price },
+                })
+            };
+            schedules.insert(
+                i,
+                DlOfferSchedule {
+                    periods: vec![bid(0.), bid(100.)],
+                    ramp_fixed_p_pu: if i == 0 { vec![0., 0.05] } else { vec![] },
+                },
+            );
+        }
+        let mut req = ac_period_by_period_request(DispatchInput {
+            n_periods: 2,
+            dt_hours: 1.,
+            load_profiles: LoadProfiles {
+                profiles: vec![LoadProfile {
+                    bus: 1,
+                    load_mw: vec![80., 85.],
+                }],
+                n_timesteps: 2,
+            },
+            dispatchable_loads: loads,
+            dl_offer_schedules: schedules,
+            ..Default::default()
+        });
+        req.set_coupling(IntervalCoupling::TimeCoupled);
+        let sol = solve_dispatch(&net, &req).unwrap();
+        // The expensive second bid buys all 30 MW, plus 5 MW fixed.
+        // To reach 35 MW at +20 MW/h the consumer buys 15 MW early.
+        for (period, expected) in sol.periods.iter().zip([15., 30.]) {
+            let served = period
+                .dr_results
+                .loads
+                .iter()
+                .map(|d| d.p_served_pu)
+                .sum::<f64>()
+                * net.base_mva;
+            assert!((served - expected).abs() < 1e-3, "served {served} MW");
+        }
+
+        // A single free offer covers both blocks. Regulation includes the
+        // fixed 5 MW in period two, but that floor supplies no headroom.
+        use surge_opf::ac::horizon::reserves::{Device, Market, Resource, Zone};
+        let market = Market {
+            devices: vec![Device {
+                id: "shared".into(),
+                resource: Resource::Demand {
+                    blocks: vec![0, 1],
+                    fixed: vec![0., 0.05],
+                },
+                zones: vec![0],
+                limits: [0.15; 8],
+                prices: vec![[0.; 8]; 2],
+                lower: vec![0., 0.05],
+                upper: vec![0.3, 0.35],
+            }],
+            zones: vec![Zone {
+                id: "load".into(),
+                regulation: [0.1, 0.],
+                contingency: [0.; 2],
+                ramp: vec![[0.1, 0.]; 2],
+                penalties: [50000.; 6],
+            }],
+        };
+        req.runtime_mut()
+            .ac_opf
+            .get_or_insert_default()
+            .active_reserves = Some(std::sync::Arc::new(market));
+        let sol = solve_dispatch(&net, &req).unwrap();
+        for (period, expected) in sol.periods.iter().zip([1.5, 3.5]) {
+            let a = &period.dr_reserve_awards;
+            assert!((a["reg_up"].iter().sum::<f64>() - expected).abs() < 1e-3);
+            assert!((a["ramp_up_on"].iter().sum::<f64>() - 10.).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn joint_ac_prices_a_bid_kink_and_applies_derating_once() {
+        use surge_network::market::{CostCurve, GeneratorDerateProfile, GeneratorDerateProfiles};
+        let mut net = one_bus_reserve_test_network();
+        let g = &mut net.generators[0];
+        g.id = "stepped".into();
+        g.pmin = 0.;
+        g.pmax = 100.;
+        g.cost = Some(CostCurve::PiecewiseLinear {
+            startup: 0.,
+            shutdown: 0.,
+            points: vec![(0., 0.), (40., 400.), (100., 3400.)],
+        });
+        let g = &mut net.generators[1];
+        g.id = "flat".into();
+        g.pmin = 0.;
+        g.pmax = 100.;
+        g.cost = Some(CostCurve::Polynomial {
+            startup: 0.,
+            shutdown: 0.,
+            coeffs: vec![30., 0.],
+        });
+        let mut req = ac_period_by_period_request(DispatchInput {
+            n_periods: 2,
+            dt_hours: 1.,
+            gen_derate_profiles: GeneratorDerateProfiles {
+                profiles: vec![GeneratorDerateProfile {
+                    generator_id: "stepped".into(),
+                    derate_factors: vec![1., 0.3],
+                }],
+                n_timesteps: 2,
+            },
+            ..DispatchInput::default()
+        });
+        req.set_coupling(IntervalCoupling::TimeCoupled);
+        let sol = solve_dispatch(&net, &req).unwrap();
+        for (p, expected) in sol.periods.iter().zip([40., 30.]) {
+            assert!((p.pg_mw[0] - expected).abs() < 1e-3, "{:?}", p.pg_mw);
+            assert!((p.lmp[0] - 30.).abs() < 1e-3, "{:?}", p.lmp);
+        }
+        assert!((sol.summary.total_cost - 3400.).abs() < 0.1);
     }
 
     #[test]

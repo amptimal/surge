@@ -257,6 +257,10 @@ pub(crate) fn apply_per_gen_q_limits(
     q_sharing: QSharingMode,
 ) -> Result<u32, AcPfError> {
     let base = network.base_mva;
+    // In incremental mode we only switch the single worst violating bus, so
+    // snapshot pre-Phase-1 states to revert non-selected candidate buses and
+    // avoid leaving them permanently fixed on subsequent outer passes.
+    let pre_phase1_gen_states = incremental.then(|| gen_states.to_vec());
 
     // Phase 1: distribute Q and fix violating generators at all buses.
     for (&bus_idx, gen_indices) in bus_gen_map {
@@ -387,9 +391,20 @@ pub(crate) fn apply_per_gen_q_limits(
         candidates.push((bus_idx, violation));
     }
 
-    // In incremental mode, sort by violation descending and take only the worst.
+    // In incremental mode, sort by violation descending and take only the worst,
+    // restoring Phase-1 generator fixes on non-selected candidate buses so they
+    // are re-evaluated freshly on the next outer pass.
     if incremental && candidates.len() > 1 {
         candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some(ref original_states) = pre_phase1_gen_states {
+            for &(dropped_bus, _) in &candidates[1..] {
+                if let Some(gen_indices) = bus_gen_map.get(&dropped_bus) {
+                    for &gi in gen_indices {
+                        gen_states[gi] = original_states[gi].clone();
+                    }
+                }
+            }
+        }
         candidates.truncate(1);
     }
 

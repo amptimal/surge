@@ -35,12 +35,45 @@ def read_tamu_activsg_time_series(
 ) -> ActivsgTimeSeries: ...
 
 
+def dumps_request(
+    request: Mapping[str, Any] | str,
+    *,
+    indent: int | None = None,
+    sort_keys: bool = True,
+) -> str: ...
+
+
+def loads_request(payload: str | bytes | bytearray) -> dict[str, Any]: ...
+
+
+def save_request(
+    request: Mapping[str, Any] | str,
+    path: str | PathLike[str],
+    *,
+    indent: int | None = None,
+    sort_keys: bool = True,
+) -> None: ...
+
+
+def load_request(path: str | PathLike[str]) -> dict[str, Any]: ...
+
+
 def solve_dispatch(
     network: Network,
     request: Mapping[str, Any] | str | None = None,
     *,
     lp_solver: str | None = None,
+    nlp_solver: str | None = None,
 ) -> DispatchResult: ...
 
 
-__all__ = ["ActivsgTimeSeries", "DispatchResult", "read_tamu_activsg_time_series", "solve_dispatch"]
+__all__ = [
+    "ActivsgTimeSeries",
+    "DispatchResult",
+    "dumps_request",
+    "load_request",
+    "loads_request",
+    "read_tamu_activsg_time_series",
+    "save_request",
+    "solve_dispatch",
+]

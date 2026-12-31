@@ -101,6 +101,7 @@ pub(crate) struct DispatchOptions {
     /// When `true`, AC branch on/off binaries are decision variables.
     /// Defaults to `false`.
     pub allow_branch_switching: bool,
+    pub cleared_branch_states: Vec<Vec<bool>>,
     /// Big-M factor for switchable-branch flow definition rows.
     /// Defaults to `10.0`.
     pub branch_switching_big_m_factor: f64,
@@ -191,6 +192,7 @@ impl Default for DispatchOptions {
             energy_window_violation_per_puh: 0.0,
             energy_window_constraints_hard: false,
             allow_branch_switching: false,
+            cleared_branch_states: Vec::new(),
             branch_switching_big_m_factor: 10.0,
             regulation_eligible: None,
             startup_window_limits: Vec::new(),

@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 
 use surge_network::Network;
-use surge_network::market::ZonalReserveRequirement;
 
 use crate::common::spec::DispatchProblemSpec;
 
@@ -175,16 +174,54 @@ pub(crate) fn zonal_participant_bus_matches(
     }
 }
 
-pub(crate) fn zonal_requirement_matches_bus(
-    network: &Network,
-    spec: &DispatchProblemSpec<'_>,
-    requirement: &ZonalReserveRequirement,
-    bus_number: u32,
-) -> bool {
-    zonal_participant_bus_matches(
-        requirement.zone_id,
-        requirement.participant_bus_numbers.as_deref(),
-        bus_number,
-        study_area_for_bus(network, spec, bus_number),
-    )
+/// Membership for repeated checks against a single zonal requirement.
+/// Explicit participant lists (including an empty list) override study areas.
+pub(crate) struct ZoneMembership {
+    zone_id: usize,
+    participants: Option<HashSet<u32>>,
+}
+
+impl ZoneMembership {
+    pub(crate) fn new(zone_id: usize, buses: Option<&[u32]>) -> Self {
+        Self {
+            zone_id,
+            participants: buses.map(|ids| ids.iter().copied().collect()),
+        }
+    }
+
+    pub(crate) fn matches(&self, bus: u32, area: impl FnOnce() -> Option<usize>) -> bool {
+        match &self.participants {
+            Some(set) => set.contains(&bus),
+            None => area().unwrap_or(0) == self.zone_id,
+        }
+    }
+}
+
+#[cfg(test)]
+mod membership_tests {
+    use super::{ZoneMembership, zonal_participant_bus_matches};
+
+    #[test]
+    fn indexed_membership_agrees_with_direct_lookup() {
+        let ids = [1009, 8, 8, 77];
+        for list in [None, Some(&[][..]), Some(&ids[..])] {
+            for zone in [0, 1, 42] {
+                let membership = ZoneMembership::new(zone, list);
+                for area in [None, Some(0), Some(42)] {
+                    for bus in [0, 8, 77, 1009, 2000] {
+                        assert_eq!(
+                            membership.matches(bus, || {
+                                assert!(
+                                    list.is_none(),
+                                    "explicit participants need no area lookup"
+                                );
+                                area
+                            }),
+                            zonal_participant_bus_matches(zone, list, bus, area)
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

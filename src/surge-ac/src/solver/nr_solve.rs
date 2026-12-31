@@ -1392,6 +1392,9 @@ fn solve_ac_pf_kernel_multi_island(
             let island_bus_set: HashSet<usize> = island_buses.iter().copied().collect();
             let mut island_contrib_iter = sub_sol.gen_slack_contribution_mw.iter().copied();
             for (gen_idx, generator) in network.generators.iter().enumerate() {
+                if !generator.in_service {
+                    continue;
+                }
                 let Some(&bus_idx) = bus_map.get(&generator.bus) else {
                     continue;
                 };

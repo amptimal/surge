@@ -59,7 +59,10 @@ pub fn aggregate_consumer_profiles_by_bus(
 pub fn build_generator_dispatch_bounds_profiles(
     profiles: Vec<GeneratorDispatchBoundsProfile>,
 ) -> GeneratorDispatchBoundsProfiles {
-    GeneratorDispatchBoundsProfiles { profiles }
+    GeneratorDispatchBoundsProfiles {
+        profiles,
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]

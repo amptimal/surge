@@ -612,53 +612,101 @@ impl TransferStudy {
 }
 
 #[pyfunction]
-pub fn prepare_transfer_study(network: &Network) -> PyResult<TransferStudy> {
-    let study = surge_transfer::TransferStudy::new(network.inner.as_ref()).map_err(to_pyerr)?;
+pub fn prepare_transfer_study(py: Python<'_>, network: &Network) -> PyResult<TransferStudy> {
+    let net = std::sync::Arc::clone(&network.inner);
+    let study = py.detach(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            surge_transfer::TransferStudy::new(net.as_ref())
+        }))
+        .map_err(|panic| {
+            crate::exceptions::SurgeError::new_err(format!(
+                "prepare_transfer_study panicked: {}",
+                crate::exceptions::extract_panic_msg(panic)
+            ))
+        })
+        .and_then(|res| res.map_err(to_pyerr))
+    })?;
     Ok(TransferStudy { study })
 }
 
 #[pyfunction]
 #[pyo3(signature = (network, path, options=None))]
 pub fn compute_nerc_atc(
+    py: Python<'_>,
     network: &Network,
     path: &TransferPath,
     options: Option<&AtcOptions>,
 ) -> PyResult<NercAtcResult> {
+    let net = std::sync::Arc::clone(&network.inner);
     let request = surge_transfer::NercAtcRequest {
         path: path.inner.clone(),
         options: atc_options_or_default(options),
     };
-    let inner =
-        surge_transfer::compute_nerc_atc(network.inner.as_ref(), &request).map_err(to_pyerr)?;
+    let inner = py.detach(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            surge_transfer::compute_nerc_atc(net.as_ref(), &request)
+        }))
+        .map_err(|panic| {
+            crate::exceptions::SurgeError::new_err(format!(
+                "compute_nerc_atc panicked: {}",
+                crate::exceptions::extract_panic_msg(panic)
+            ))
+        })
+        .and_then(|res| res.map_err(to_pyerr))
+    })?;
     Ok(NercAtcResult { inner })
 }
 
 #[pyfunction]
 #[pyo3(signature = (network, path, v_min=0.95, v_max=1.05))]
 pub fn compute_ac_atc(
+    py: Python<'_>,
     network: &Network,
     path: &TransferPath,
     v_min: f64,
     v_max: f64,
 ) -> PyResult<AcAtcResult> {
+    let net = std::sync::Arc::clone(&network.inner);
     let request = surge_transfer::AcAtcRequest::new(path.inner.clone(), v_min, v_max);
-    let inner =
-        surge_transfer::compute_ac_atc(network.inner.as_ref(), &request).map_err(to_pyerr)?;
+    let inner = py.detach(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            surge_transfer::compute_ac_atc(net.as_ref(), &request)
+        }))
+        .map_err(|panic| {
+            crate::exceptions::SurgeError::new_err(format!(
+                "compute_ac_atc panicked: {}",
+                crate::exceptions::extract_panic_msg(panic)
+            ))
+        })
+        .and_then(|res| res.map_err(to_pyerr))
+    })?;
     Ok(AcAtcResult { inner })
 }
 
 #[pyfunction]
 pub fn compute_afc(
+    py: Python<'_>,
     network: &Network,
     path: &TransferPath,
     flowgates: Vec<PyRef<'_, Flowgate>>,
 ) -> PyResult<Vec<AfcResult>> {
+    let net = std::sync::Arc::clone(&network.inner);
     let request = surge_transfer::AfcRequest {
         path: path.inner.clone(),
         flowgates: clone_flowgates(&flowgates),
     };
-    let results =
-        surge_transfer::compute_afc(network.inner.as_ref(), &request).map_err(to_pyerr)?;
+    let results = py.detach(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            surge_transfer::compute_afc(net.as_ref(), &request)
+        }))
+        .map_err(|panic| {
+            crate::exceptions::SurgeError::new_err(format!(
+                "compute_afc panicked: {}",
+                crate::exceptions::extract_panic_msg(panic)
+            ))
+        })
+        .and_then(|res| res.map_err(to_pyerr))
+    })?;
     Ok(results
         .into_iter()
         .map(|result| AfcResult {
@@ -673,17 +721,29 @@ pub fn compute_afc(
 #[pyfunction]
 #[pyo3(signature = (network, paths, weights=None, max_transfer_mw=None))]
 pub fn compute_multi_transfer(
+    py: Python<'_>,
     network: &Network,
     paths: Vec<PyRef<'_, TransferPath>>,
     weights: Option<Vec<f64>>,
     max_transfer_mw: Option<Vec<f64>>,
 ) -> PyResult<MultiTransferResult> {
+    let net = std::sync::Arc::clone(&network.inner);
     let request = surge_transfer::MultiTransferRequest {
         paths: clone_paths(&paths),
         weights,
         max_transfer_mw,
     };
-    let inner = surge_transfer::compute_multi_transfer(network.inner.as_ref(), &request)
-        .map_err(to_pyerr)?;
+    let inner = py.detach(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            surge_transfer::compute_multi_transfer(net.as_ref(), &request)
+        }))
+        .map_err(|panic| {
+            crate::exceptions::SurgeError::new_err(format!(
+                "compute_multi_transfer panicked: {}",
+                crate::exceptions::extract_panic_msg(panic)
+            ))
+        })
+        .and_then(|res| res.map_err(to_pyerr))
+    })?;
     Ok(MultiTransferResult { inner })
 }

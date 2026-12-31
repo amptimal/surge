@@ -339,3 +339,81 @@
   color: var(--purple);
   border-color: var(--purple);
 }
+
+/* ─── MOBILE (≤860px) ─────────────────────────────────────────────────
+   Drop the viewport-locked tab-pane height so the page scrolls
+   naturally; let the tab bar scroll horizontally; bump chart heights. */
+@media (max-width: 860px) {
+  .tab-bar {
+    padding: 0.5rem 0.5rem 0;
+    gap: 0.2rem;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    flex-wrap: nowrap;
+  }
+  .tab-bar::-webkit-scrollbar { display: none; }
+  .tab-btn {
+    flex-shrink: 0;
+    padding: 0.55rem 0.7rem;
+    font-size: 0.75rem;
+  }
+  .tab-pane {
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+    gap: 0.7rem;
+    padding: 0.7rem 0.7rem 1.2rem;
+  }
+  .tab-pane[data-tab="dispatch"] #chart-dispatch {
+    flex: 0 0 auto;
+    min-height: 340px;
+  }
+  .chart-area {
+    min-height: 320px;
+    padding: 0.5rem 0.55rem;
+  }
+  .chart-strip {
+    min-height: 80px;
+    flex: 0 0 80px;
+  }
+  .editable-chart {
+    min-height: 260px;
+    height: auto;
+  }
+  .pl-breakdown {
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    padding: 0.6rem 0.7rem;
+  }
+  .as-row {
+    grid-template-columns: auto 1fr 80px;
+    font-size: 0.78rem;
+    gap: 0.45rem;
+  }
+  .as-row input[type="number"] {
+    min-height: 36px;
+    font-size: 0.8rem;
+  }
+  .tier-row { font-size: 0.78rem; padding: 0.6rem; }
+  .tier-row input[type="text"],
+  .tier-row input[type="number"] {
+    min-height: 36px;
+    font-size: 0.8rem;
+    padding: 5px 8px;
+  }
+  .tier-remove {
+    font-size: 1.1rem;
+    padding: 0 0.5rem;
+    min-height: 36px;
+    min-width: 32px;
+  }
+  .cf-grid {
+    grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
+  }
+  .cf-cell input { min-height: 34px; font-size: 0.78rem; }
+}
+
+@media (max-width: 480px) {
+  .chart-area { min-height: 280px; }
+  .editable-chart { min-height: 240px; }
+}

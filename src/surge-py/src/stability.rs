@@ -730,28 +730,33 @@ impl OpaCascadeResult {
 #[pyfunction]
 #[pyo3(name = "analyze_cascade", signature = (network, initiating_branch, options=None))]
 pub fn simulate_cascade_py(
+    py: Python<'_>,
     network: &Network,
     initiating_branch: usize,
     options: Option<&CascadeOptions>,
 ) -> PyResult<CascadeResult> {
-    catch_panic("analyze_cascade", || {
-        let net = (*network.inner).clone();
-        net.validate().map_err(to_pyerr)?;
+    let net = std::sync::Arc::clone(&network.inner);
+    let opts = options.map(|o| o.inner.clone()).unwrap_or_default();
+    py.detach(|| {
+        catch_panic("analyze_cascade", || {
+            net.validate().map_err(to_pyerr)?;
 
-        let n_br = net.n_branches();
-        if initiating_branch >= n_br {
-            return Err(PyValueError::new_err(format!(
-                "initiating_branch={initiating_branch} out of range (network has {n_br} branches)"
-            )));
-        }
+            let n_br = net.n_branches();
+            if initiating_branch >= n_br {
+                return Err(PyValueError::new_err(format!(
+                    "initiating_branch={initiating_branch} out of range (network has {n_br} branches)"
+                )));
+            }
 
-        let opts = options.map(|o| o.inner.clone()).unwrap_or_default();
+            let result = surge_contingency::advanced::cascade::simulate_cascade(
+                &net,
+                initiating_branch,
+                &opts,
+            )
+            .map_err(to_pyerr)?;
 
-        let result =
-            surge_contingency::advanced::cascade::simulate_cascade(&net, initiating_branch, &opts)
-                .map_err(to_pyerr)?;
-
-        Ok(CascadeResult { inner: result })
+            Ok(CascadeResult { inner: result })
+        })
     })
 }
 
@@ -774,24 +779,26 @@ pub fn simulate_cascade_py(
 #[pyfunction]
 #[pyo3(signature = (network, options=None, top_n=10))]
 pub fn analyze_cascade_screening(
+    py: Python<'_>,
     network: &Network,
     options: Option<&CascadeOptions>,
     top_n: usize,
 ) -> PyResult<Vec<CascadeResult>> {
-    catch_panic("analyze_cascade_screening", || {
-        let net = (*network.inner).clone();
-        net.validate().map_err(to_pyerr)?;
+    let net = std::sync::Arc::clone(&network.inner);
+    let opts = options.map(|o| o.inner.clone()).unwrap_or_default();
+    py.detach(|| {
+        catch_panic("analyze_cascade_screening", || {
+            net.validate().map_err(to_pyerr)?;
 
-        let opts = options.map(|o| o.inner.clone()).unwrap_or_default();
+            let results = surge_contingency::advanced::cascade::analyze_cascade(&net, &opts)
+                .map_err(to_pyerr)?;
 
-        let results =
-            surge_contingency::advanced::cascade::analyze_cascade(&net, &opts).map_err(to_pyerr)?;
-
-        Ok(results
-            .into_iter()
-            .take(top_n)
-            .map(|r| CascadeResult { inner: r })
-            .collect())
+            Ok(results
+                .into_iter()
+                .take(top_n)
+                .map(|r| CascadeResult { inner: r })
+                .collect())
+        })
     })
 }
 
@@ -815,23 +822,25 @@ pub fn analyze_cascade_screening(
 #[pyfunction]
 #[pyo3(name = "analyze_opa_cascade", signature = (network, initial_outages, options=None))]
 pub fn analyze_opa_cascade_py(
+    py: Python<'_>,
     network: &Network,
     initial_outages: Vec<usize>,
     options: Option<&OpaOptions>,
 ) -> PyResult<OpaCascadeResult> {
-    catch_panic("analyze_opa_cascade", || {
-        let net = (*network.inner).clone();
-        net.validate().map_err(to_pyerr)?;
+    let net = std::sync::Arc::clone(&network.inner);
+    let opts = options.map(|o| o.inner.clone()).unwrap_or_default();
+    py.detach(|| {
+        catch_panic("analyze_opa_cascade", || {
+            net.validate().map_err(to_pyerr)?;
 
-        let opts = options.map(|o| o.inner.clone()).unwrap_or_default();
+            let result = surge_contingency::advanced::opa_cascade::analyze_opa_cascade(
+                &net,
+                &initial_outages,
+                &opts,
+            )
+            .map_err(to_pyerr)?;
 
-        let result = surge_contingency::advanced::opa_cascade::analyze_opa_cascade(
-            &net,
-            &initial_outages,
-            &opts,
-        )
-        .map_err(to_pyerr)?;
-
-        Ok(OpaCascadeResult { inner: result })
+            Ok(OpaCascadeResult { inner: result })
+        })
     })
 }

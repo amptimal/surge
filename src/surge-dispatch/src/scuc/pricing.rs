@@ -18,6 +18,7 @@ use crate::common::dc::{
     solve_sparse_problem, tighten_nomograms,
 };
 use crate::common::reserves::{ReserveLpLayout, ReserveResults};
+use crate::common::setup::ResolvedMonitoredElement;
 use crate::common::spec::DispatchProblemSpec;
 use crate::error::ScedError;
 
@@ -124,7 +125,7 @@ fn effective_startup_output_cap_pu(
     }
 }
 
-fn fixed_commitment_trajectory_offset_pu(
+pub(crate) fn fixed_commitment_trajectory_offset_pu(
     generator: &surge_network::network::Generator,
     spec: &DispatchProblemSpec<'_>,
     hour: usize,
@@ -687,6 +688,22 @@ pub(super) struct PricingSummaryInput<'a> {
     pub n_dl: usize,
     pub vars_per_hour: usize,
     pub base: f64,
+    /// Per-period marginal loss factors (`[t][bus_idx]`). Empty when
+    /// the upstream pricing pass didn't compute them — the system-row
+    /// LMP synthesizer treats missing entries as zero, which is the
+    /// correct behaviour under `scuc_loss_treatment="scalar_feedback"`
+    /// (losses aggregated into the sys-balance RHS, not allocated per
+    /// bus). Populated when the penalty-factors treatment ran.
+    pub dloss_dp: &'a [Vec<f64>],
+    /// Resolved flowgate / interface monitored elements for the system-row
+    /// LMP synthesizer to walk back to underlying branch PTDF rows. The
+    /// LP layout puts plain branch flow rows first (`n_branch_flow` of
+    /// them, indexed by `constrained_branches`), then `fg_rows.len()`
+    /// flowgate rows, then `iface_rows.len()` interface rows; each
+    /// flowgate / interface row is a weighted sum of monitored branch
+    /// flows, and the term list captures the per-branch coefficients.
+    pub resolved_flowgates: &'a [ResolvedMonitoredElement],
+    pub resolved_interfaces: &'a [ResolvedMonitoredElement],
 }
 
 pub(super) struct PricingRunInput<'a> {
@@ -960,15 +977,13 @@ pub(super) fn run_pricing(input: PricingRunInput<'_>) -> Result<PricingRunState<
     let n_flow_pricing = primary_state.problem.n_branch_flow
         + primary_state.problem.n_fg_rows
         + network_plan.iface_rows.len();
-    let dloss_dp_out: Vec<Vec<f64>>;
-    if spec.scuc_disable_bus_power_balance {
+    let dloss_dp_out: Vec<Vec<f64>> = if spec.scuc_disable_bus_power_balance {
         // Per-bus balance is disabled, so loss-factor refinement
         // (which rewrites per-bus pg coefficients and bus-balance
-        // RHS) is not applicable. Solve the pricing LP once with the
-        // system-level expected loss already baked into the RHS by
-        // `build_system_power_balance_row`.
-        lp_sol = crate::common::dc::solve_sparse_problem(solver, &lp_prob, spec.tolerance, None)?;
-        dloss_dp_out = vec![vec![0.0_f64; n_bus]; n_hours];
+        // RHS) is not applicable. `lp_sol` already holds the solved
+        // (and nomogram-tightened) pricing LP with expected losses
+        // baked into the system-balance RHS.
+        vec![vec![0.0_f64; n_bus]; n_hours]
     } else {
         let pricing_prep = crate::scuc::losses::build_loss_factor_prep(
             &lp_prob,
@@ -998,8 +1013,8 @@ pub(super) fn run_pricing(input: PricingRunInput<'_>) -> Result<PricingRunState<
             &pricing_prep,
             None,
         )?;
-        dloss_dp_out = loss_result.dloss_dp;
-    }
+        loss_result.dloss_dp
+    };
 
     if let Some(path) = std::env::var_os("SURGE_DEBUG_DUMP_SCUC_PRICING_DUALS") {
         let path = Path::new(&path);
@@ -1139,6 +1154,9 @@ pub(super) fn run_pricing(input: PricingRunInput<'_>) -> Result<PricingRunState<
         n_dl: active_inputs.dl_list.len(),
         vars_per_hour: layout_plan.vars_per_hour,
         base,
+        dloss_dp: &dloss_dp_out,
+        resolved_flowgates: &setup.resolved_flowgates,
+        resolved_interfaces: &setup.resolved_interfaces,
     });
     preserve_primary_reserve_clearing(
         &mut summary.hourly_reserve_results,
@@ -1151,6 +1169,274 @@ pub(super) fn run_pricing(input: PricingRunInput<'_>) -> Result<PricingRunState<
         lp_sol: Some(lp_sol),
         summary,
     })
+}
+
+/// Synthesize per-bus LMPs in `scuc_disable_bus_power_balance=true` mode.
+///
+/// In this mode the SCUC LP carries a single `sys_balance` row per period
+/// instead of `n_bus` per-bus KCL rows, so the LP duals don't directly
+/// expose locational prices. We reconstruct them from the standard ISO
+/// decomposition:
+///
+/// ```text
+///     LMP[i] = λ_sys · (1 + dloss_dp[i]) + Σ_k (μ_k · SF_{k,i})
+/// ```
+///
+/// where:
+/// * **λ_sys** is the single `sys_balance` row dual, after dividing by
+///   `base_mva` (so it lands in $/MWh).
+/// * **μ_k** are the binding flow-row duals (also $/MWh after the
+///   `base_mva` divide). The flow-row block holds, in order,
+///   `n_branch_flow` per-branch thermal rows then `n_fg_rows` flowgate
+///   rows then `n_iface_rows` interface rows. All three families
+///   contribute. Plain branch rows: `SF_k = PTDF_branch[k, :]`.
+///   Flowgate / interface rows: each is a weighted sum
+///   `Σ_term theta_coeff_term · (θ_from − θ_to)` of monitored branches,
+///   so the effective shift factor at bus i is
+///   `Σ_term (theta_coeff_term / b_dc_term) · PTDF_branch[term_branch, i]`
+///   — algebraic simplification: `theta_coeff = coeff · b_dc` so the
+///   `b_dc` cancels and we end up with the bare user-supplied
+///   coefficient times the underlying branch's PTDF row.
+/// * **SF_{k,i}** is the shift factor (PTDF) of constraint k w.r.t. an
+///   injection at bus i. Standard `surge_dc::compute_ptdf` returns
+///   exactly this matrix for monitored branches, indexed
+///   `(branch_idx, bus_idx)` over all buses in `network.buses` order.
+/// * **dloss_dp[i]** is the marginal loss factor at bus i. Empty under
+///   `scuc_loss_treatment="scalar_feedback"` (losses aggregated into the
+///   sys-balance RHS — a system-level adjustment that's already in
+///   λ_sys); populated under the penalty-factors treatment so the LMP
+///   carries a per-bus loss component. Missing entries treated as zero.
+///
+/// Sign convention: surge's LP backends already negate raw solver duals
+/// into the standard Lagrange form `d(obj_pu)/d(rhs_pu)`. Dividing by
+/// base_mva then converts both balance and flow row duals to $/MWh.
+/// PTDF rows give `∂flow_pu/∂P_inj_pu` (dimensionless and unit-invariant
+/// under base scaling), so the formula above stays in $/MWh throughout
+/// without further scaling.
+///
+/// Returns one `Vec<f64>` per period, length `n_bus`. With no binding
+/// flow rows and zero dloss_dp every bus collapses to λ_sys — exactly
+/// the lossless copperplate answer. Earlier code returned
+/// `[λ_sys, 0, 0, …]` here because it was reading n_bus duals starting
+/// at the single sys_balance row, spilling 72 reads into neighbouring
+/// row families (cap_logic / pwl) whose duals happened to be zero.
+#[allow(clippy::too_many_arguments)]
+fn synthesize_system_row_lmps(
+    network: &Network,
+    constrained_branches: &[usize],
+    fg_rows: &[usize],
+    iface_rows: &[usize],
+    resolved_flowgates: &[ResolvedMonitoredElement],
+    resolved_interfaces: &[ResolvedMonitoredElement],
+    row_dual: &[f64],
+    hour_row_bases: &[usize],
+    n_branch_flow: usize,
+    n_fg_rows: usize,
+    n_flow: usize,
+    n_bus: usize,
+    n_hours: usize,
+    dloss_dp: &[Vec<f64>],
+    base: f64,
+) -> Vec<Vec<f64>> {
+    use std::collections::BTreeSet;
+    use surge_dc::{PtdfRequest, compute_ptdf};
+
+    // PTDF set: union of constrained-branch indices plus every branch
+    // referenced by a flowgate or interface monitored term. SCUC SW0
+    // holds topology constant across the horizon so a single compute
+    // serves every period; SW1 mutates topology between periods, but
+    // the SCUC pricing LP post-fixes the binary in-service decisions
+    // before we read duals, so the network passed in here is already
+    // the post-commitment network and a single PTDF still applies. If a
+    // future caller drives this with distinct topologies per period
+    // they'll need to hoist this into the per-period loop — flagged
+    // here for discoverability.
+    let mut ptdf_branch_set: BTreeSet<usize> = constrained_branches.iter().copied().collect();
+    for fg in resolved_flowgates.iter().chain(resolved_interfaces.iter()) {
+        for term in &fg.terms {
+            ptdf_branch_set.insert(term.branch_idx);
+        }
+    }
+    let ptdf = if ptdf_branch_set.is_empty() {
+        None
+    } else {
+        let monitored: Vec<usize> = ptdf_branch_set.iter().copied().collect();
+        match compute_ptdf(network, &PtdfRequest::for_branches(&monitored)) {
+            Ok(rows) => Some(rows),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    n_monitored = monitored.len(),
+                    "system-row LMP synthesis: PTDF compute failed; LMPs will skip the \
+                     congestion component (energy + loss only)"
+                );
+                None
+            }
+        }
+    };
+
+    // Helper: add `weight · PTDF[branch_idx, :]` to `lmp` in place.
+    let accumulate = |lmp: &mut [f64],
+                      max_contrib: &mut f64,
+                      weight: f64,
+                      branch_idx: usize,
+                      ptdf: &surge_dc::PtdfRows| {
+        let Some(ptdf_row) = ptdf.row(branch_idx) else {
+            return;
+        };
+        for (i, slot) in lmp.iter_mut().enumerate() {
+            let contrib = weight * ptdf_row.get(i).copied().unwrap_or(0.0);
+            if contrib.abs() > *max_contrib {
+                *max_contrib = contrib.abs();
+            }
+            *slot += contrib;
+        }
+    };
+
+    let mut lmp_out = Vec::with_capacity(n_hours);
+    for (t, &row_base) in hour_row_bases.iter().enumerate() {
+        // Single balance row sits at `row_base + n_flow` in this mode
+        // (after the `n_flow` block of branch / flowgate / interface
+        // rows). Refer to `scuc::problem::count_rows` for the layout
+        // contract.
+        let lambda_sys = row_dual.get(row_base + n_flow).copied().unwrap_or(0.0) / base;
+
+        // Energy + loss components — uniform per island modulo the
+        // per-bus loss factor. ``dloss_dp[t]`` is empty under
+        // scalar_feedback (pricing.rs zeros it when
+        // scuc_disable_bus_power_balance=true), in which case every bus
+        // starts at lambda_sys.
+        let dloss_t = dloss_dp.get(t).map(|v| v.as_slice()).unwrap_or(&[]);
+        let mut lmp: Vec<f64> = (0..n_bus)
+            .map(|i| {
+                let dloss_i = dloss_t.get(i).copied().unwrap_or(0.0);
+                lambda_sys * (1.0 + dloss_i)
+            })
+            .collect();
+
+        let mut binding_branch = 0usize;
+        let mut binding_fg = 0usize;
+        let mut binding_iface = 0usize;
+        let mut max_contrib = 0.0_f64;
+        if let Some(ptdf) = ptdf.as_ref() {
+            // (a) Plain per-branch flow rows.
+            for k in 0..n_branch_flow {
+                let mu_k = row_dual.get(row_base + k).copied().unwrap_or(0.0) / base;
+                if mu_k.abs() < 1e-12 {
+                    continue;
+                }
+                binding_branch += 1;
+                let branch_idx = constrained_branches.get(k).copied().unwrap_or(usize::MAX);
+                accumulate(&mut lmp, &mut max_contrib, mu_k, branch_idx, ptdf);
+            }
+            // (b) Flowgate rows. Each row is a weighted sum of branch
+            // flows; the LMP contribution at bus i is
+            // `μ_fg · Σ_term coeff_term · PTDF_branch[term, i]`. The
+            // bare coefficient is recovered as `theta_coeff / b_dc` —
+            // see the function-level docstring for the algebra.
+            let fg_row_base = row_base + n_branch_flow;
+            for (fg_local_idx, &fg_idx) in fg_rows.iter().enumerate().take(n_fg_rows) {
+                let mu_fg = row_dual
+                    .get(fg_row_base + fg_local_idx)
+                    .copied()
+                    .unwrap_or(0.0)
+                    / base;
+                if mu_fg.abs() < 1e-12 {
+                    continue;
+                }
+                let Some(resolved) = resolved_flowgates.get(fg_idx) else {
+                    continue;
+                };
+                binding_fg += 1;
+                for term in &resolved.terms {
+                    let b_dc = network
+                        .branches
+                        .get(term.branch_idx)
+                        .map(|br| br.b_dc())
+                        .unwrap_or(0.0);
+                    if b_dc.abs() < 1e-15 {
+                        continue;
+                    }
+                    let coeff = term.theta_coeff / b_dc;
+                    accumulate(
+                        &mut lmp,
+                        &mut max_contrib,
+                        mu_fg * coeff,
+                        term.branch_idx,
+                        ptdf,
+                    );
+                }
+            }
+            // (c) Interface rows — same shape as flowgates, indexed via
+            // `iface_rows` so filtered/inactive interfaces never read past
+            // the interface block into the `sys_balance` row.
+            let iface_row_base = row_base + n_branch_flow + n_fg_rows;
+            let max_iface_rows = n_flow.saturating_sub(n_branch_flow + n_fg_rows);
+            for (iface_local_idx, &iface_idx) in iface_rows.iter().enumerate().take(max_iface_rows)
+            {
+                let mu_if = row_dual
+                    .get(iface_row_base + iface_local_idx)
+                    .copied()
+                    .unwrap_or(0.0)
+                    / base;
+                if mu_if.abs() < 1e-12 {
+                    continue;
+                }
+                let Some(resolved) = resolved_interfaces.get(iface_idx) else {
+                    continue;
+                };
+                binding_iface += 1;
+                for term in &resolved.terms {
+                    let b_dc = network
+                        .branches
+                        .get(term.branch_idx)
+                        .map(|br| br.b_dc())
+                        .unwrap_or(0.0);
+                    if b_dc.abs() < 1e-15 {
+                        continue;
+                    }
+                    let coeff = term.theta_coeff / b_dc;
+                    accumulate(
+                        &mut lmp,
+                        &mut max_contrib,
+                        mu_if * coeff,
+                        term.branch_idx,
+                        ptdf,
+                    );
+                }
+            }
+        }
+        // Diagnostic dump: enable with `SURGE_DEBUG_SYSROW_LMP=1` to
+        // see per-period λ_sys, binding-row counts, and resulting LMP
+        // spread on the system-row pricing path. Useful when triaging
+        // "why are LMPs flat across buses?" — branch=0 fg=0 iface=0 on
+        // a hour means no congestion was binding (correct uniform
+        // answer), while non-zero binding counts show locational
+        // structure flowing into the LMPs.
+        if std::env::var_os("SURGE_DEBUG_SYSROW_LMP").is_some() {
+            if t == 0 {
+                eprintln!(
+                    "sysrow_lmp config: n_branch_flow={n_branch_flow} n_fg_rows={n_fg_rows} \
+                     n_flow={n_flow} resolved_fg={} resolved_iface={} ptdf_buses={}",
+                    resolved_flowgates.len(),
+                    resolved_interfaces.len(),
+                    ptdf.as_ref().map(|p| p.n_cols()).unwrap_or(0),
+                );
+            }
+            eprintln!(
+                "sysrow_lmp t={t} lambda_sys={lambda_sys:.4} \
+                 binding={{branch={binding_branch}, fg={binding_fg}, iface={binding_iface}}} \
+                 max|contrib|={max_contrib:.4} \
+                 lmp_min={:.4} lmp_max={:.4}",
+                lmp.iter().cloned().fold(f64::INFINITY, f64::min),
+                lmp.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+            );
+        }
+
+        lmp_out.push(lmp);
+    }
+
+    lmp_out
 }
 
 pub(super) fn extract_pricing_summary(input: PricingSummaryInput<'_>) -> PricingSummary {
@@ -1173,23 +1459,53 @@ pub(super) fn extract_pricing_summary(input: PricingSummaryInput<'_>) -> Pricing
 
     let mut lmp_out = Vec::with_capacity(input.n_hours);
     if pricing_converged {
-        for &row_base in input.hour_row_bases {
-            let balance_base = row_base + input.n_flow;
-            // Sign convention: match the documented standard in
-            // `LpResult.row_dual` ("LMP extraction: lmp[i] =
-            // row_dual[balance_row_i] / base_mva"). Surge's LP backends
-            // already negate the raw solver dual into the standard
-            // Lagrange convention, so the bus balance row dual is
-            // already in the form `d(obj)/d(rhs in pu)`. Dividing by
-            // base converts to $/MWh. An additional negation here is
-            // incorrect — it produced negative LMPs even when committed
-            // generators were dispatched at pmax (where LMP must
-            // exceed the marginal cost of the upper cost block, which
-            // is positive).
-            let lmp: Vec<f64> = (0..input.n_bus)
-                .map(|i| input.lp_sol.row_dual[balance_base + i] / input.base)
-                .collect();
-            lmp_out.push(lmp);
+        if input.spec.scuc_disable_bus_power_balance {
+            // System-row mode: the LP carries a single sys_balance row
+            // per hour instead of `n_bus` per-bus KCL rows, so we
+            // synthesize per-bus LMPs from λ_sys + Σ_k μ_k · PTDF_{k,i}
+            // + λ_sys · dloss_dp_i (the standard ISO decomposition).
+            // ``input.dloss_dp`` is empty here — the system-row pricing
+            // path zeros it before calling us, so the loss contribution
+            // collapses to zero and is recovered locationally only when
+            // the penalty-factors loss treatment runs upstream and
+            // populates a non-empty dloss_dp slice. See
+            // ``synthesize_system_row_lmps`` for sign + indexing details.
+            lmp_out = synthesize_system_row_lmps(
+                input.network,
+                input.constrained_branches,
+                input.fg_rows,
+                input.iface_rows,
+                input.resolved_flowgates,
+                input.resolved_interfaces,
+                &input.lp_sol.row_dual,
+                input.hour_row_bases,
+                input.n_branch_flow,
+                input.n_fg_rows,
+                input.n_flow,
+                input.n_bus,
+                input.n_hours,
+                input.dloss_dp,
+                input.base,
+            );
+        } else {
+            for &row_base in input.hour_row_bases {
+                let balance_base = row_base + input.n_flow;
+                // Sign convention: match the documented standard in
+                // `LpResult.row_dual` ("LMP extraction: lmp[i] =
+                // row_dual[balance_row_i] / base_mva"). Surge's LP backends
+                // already negate the raw solver dual into the standard
+                // Lagrange convention, so the bus balance row dual is
+                // already in the form `d(obj)/d(rhs in pu)`. Dividing by
+                // base converts to $/MWh. An additional negation here is
+                // incorrect — it produced negative LMPs even when committed
+                // generators were dispatched at pmax (where LMP must
+                // exceed the marginal cost of the upper cost block, which
+                // is positive).
+                let lmp: Vec<f64> = (0..input.n_bus)
+                    .map(|i| input.lp_sol.row_dual[balance_base + i] / input.base)
+                    .collect();
+                lmp_out.push(lmp);
+            }
         }
     } else {
         tracing::warn!(
@@ -1276,14 +1592,16 @@ pub(super) fn extract_pricing_summary(input: PricingSummaryInput<'_>) -> Pricing
 
 #[cfg(test)]
 mod tests {
-    use super::{cap_logic_row_span, fixed_commitment_trajectory_offset_pu};
+    use super::{
+        cap_logic_row_span, fixed_commitment_trajectory_offset_pu, synthesize_system_row_lmps,
+    };
     use crate::dispatch::{
         CommitmentMode, Horizon, IndexedCommitmentOptions, IndexedDispatchInitialState,
     };
     use crate::legacy::DispatchOptions;
     use surge_network::Network;
     use surge_network::market::CostCurve;
-    use surge_network::network::{Bus, BusType, CommitmentParams, Generator, Load};
+    use surge_network::network::{Branch, Bus, BusType, CommitmentParams, Generator, Load};
 
     #[test]
     fn cap_logic_row_span_finds_full_hour_block_before_reserve_rows() {
@@ -1382,5 +1700,263 @@ mod tests {
             (offset - 0.8125).abs() < 1e-9,
             "future startup trajectory should contribute 81.25 MW / 0.8125 pu, got {offset:.9}",
         );
+    }
+
+    // ----------------------------------------------------------------
+    // System-row LMP synthesizer — covers the canonical GO C3 pricing
+    // path (`scuc_disable_bus_power_balance=true`) where the LP carries
+    // a single sys_balance row per period and per-bus LMPs have to be
+    // synthesized from λ_sys + Σ μ_k · PTDF_{k,i} + λ_sys · dloss_dp[i].
+    // ----------------------------------------------------------------
+
+    /// 3-bus radial network with no monitored thermal constraints. With
+    /// no congestion and no per-bus loss factors, every bus must price
+    /// at λ_sys exactly — this is the regression test for the bug where
+    /// the old extractor returned `[λ_sys, 0, 0]` (only bus 0 priced).
+    #[test]
+    fn system_row_lmps_lossless_copperplate_uniform() {
+        let mut net = Network::new("sysrow-copperplate");
+        net.base_mva = 100.0;
+        net.buses.extend([
+            Bus::new(1, BusType::Slack, 230.0),
+            Bus::new(2, BusType::PQ, 230.0),
+            Bus::new(3, BusType::PQ, 230.0),
+        ]);
+        net.generators.push(Generator::new(1, 100.0, 1.0));
+        net.loads.push(Load::new(2, 60.0, 0.0));
+        net.loads.push(Load::new(3, 40.0, 0.0));
+        net.branches.push(Branch::new_line(1, 2, 0.02, 0.10, 0.0));
+        net.branches.push(Branch::new_line(2, 3, 0.03, 0.12, 0.0));
+
+        let n_bus = 3;
+        let n_branch_flow = 0;
+        let n_flow = 0; // no flowgate / interface rows either
+        let hour_row_bases = vec![0usize];
+        let n_hours = 1;
+        // Single sys_balance row at row_base + n_flow == 0. Dual in
+        // p.u.: 4000.0 → λ_sys = 4000 / 100 = $40/MWh.
+        let row_dual = vec![4000.0_f64];
+        let dloss_dp: Vec<Vec<f64>> = Vec::new();
+        let constrained: Vec<usize> = Vec::new();
+
+        let lmps = synthesize_system_row_lmps(
+            &net,
+            &constrained,
+            &[],
+            &[],
+            &[],
+            &[],
+            &row_dual,
+            &hour_row_bases,
+            n_branch_flow,
+            0,
+            n_flow,
+            n_bus,
+            n_hours,
+            &dloss_dp,
+            net.base_mva,
+        );
+
+        assert_eq!(lmps.len(), 1);
+        assert_eq!(lmps[0].len(), n_bus);
+        for (i, &lmp) in lmps[0].iter().enumerate() {
+            assert!(
+                (lmp - 40.0).abs() < 1e-9,
+                "bus {i} LMP under lossless copperplate must equal lambda_sys (40.0), got {lmp}"
+            );
+        }
+    }
+
+    /// Same 3-bus setup but with a non-zero `dloss_dp` for one bus —
+    /// asserts the synthesizer applies the per-bus loss factor as
+    /// `λ_sys · (1 + dloss_dp[i])`.
+    #[test]
+    fn system_row_lmps_loss_component_scales_with_dloss_dp() {
+        let mut net = Network::new("sysrow-loss");
+        net.base_mva = 100.0;
+        net.buses.extend([
+            Bus::new(1, BusType::Slack, 230.0),
+            Bus::new(2, BusType::PQ, 230.0),
+            Bus::new(3, BusType::PQ, 230.0),
+        ]);
+        net.branches.push(Branch::new_line(1, 2, 0.02, 0.10, 0.0));
+        net.branches.push(Branch::new_line(2, 3, 0.03, 0.12, 0.0));
+
+        let row_dual = vec![5000.0_f64]; // λ_sys = $50/MWh
+        let dloss_dp = vec![vec![0.0_f64, 0.05, -0.02]];
+
+        let lmps = synthesize_system_row_lmps(
+            &net,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &row_dual,
+            &[0],
+            0,
+            0,
+            0,
+            3,
+            1,
+            &dloss_dp,
+            net.base_mva,
+        );
+
+        let expected = [50.0, 50.0 * 1.05, 50.0 * 0.98];
+        for (i, (&got, &exp)) in lmps[0].iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() < 1e-9,
+                "bus {i}: expected {exp}, got {got}"
+            );
+        }
+    }
+
+    /// 3-bus network with one binding monitored branch row. Asserts the
+    /// congestion contribution at every bus is `μ_k · PTDF[branch_k, i]`
+    /// computed from the same `compute_ptdf` surge exposes elsewhere.
+    /// Independent reference value: derive PTDF separately and check the
+    /// formula bus-by-bus.
+    #[test]
+    fn system_row_lmps_congestion_matches_ptdf_times_dual() {
+        use surge_dc::{PtdfRequest, compute_ptdf};
+
+        let mut net = Network::new("sysrow-congestion");
+        net.base_mva = 100.0;
+        net.buses.extend([
+            Bus::new(1, BusType::Slack, 230.0),
+            Bus::new(2, BusType::PQ, 230.0),
+            Bus::new(3, BusType::PQ, 230.0),
+        ]);
+        // PTDF compute requires a regulating generator on the slack
+        // bus; loads aren't required (PTDF is purely topological).
+        net.generators.push(Generator::new(1, 100.0, 1.0));
+        net.branches.push(Branch::new_line(1, 2, 0.0, 0.10, 0.0));
+        net.branches.push(Branch::new_line(2, 3, 0.0, 0.12, 0.0));
+        net.branches.push(Branch::new_line(1, 3, 0.0, 0.15, 0.0));
+
+        // One constrained branch (index 0 — line 1↔2). LP layout:
+        //   row 0: flow_0 (this branch's thermal constraint)
+        //   row 1: sys_balance
+        let constrained = vec![0usize];
+        let n_branch_flow = 1;
+        let n_flow = 1;
+        // μ_0 (raw dual on the flow row, p.u.) = 800.0 → $8/MWh shadow.
+        // λ_sys = 4500 / 100 = $45/MWh.
+        let row_dual = vec![800.0_f64, 4500.0_f64];
+
+        let lmps = synthesize_system_row_lmps(
+            &net,
+            &constrained,
+            &[],
+            &[],
+            &[],
+            &[],
+            &row_dual,
+            &[0],
+            n_branch_flow,
+            0,
+            n_flow,
+            3,
+            1,
+            &Vec::<Vec<f64>>::new(),
+            net.base_mva,
+        );
+
+        // Independent PTDF reference for branch 0.
+        let ptdf = compute_ptdf(&net, &PtdfRequest::for_branches(&constrained))
+            .expect("PTDF for sysrow-congestion");
+        let ptdf_row = ptdf.row(0).expect("PTDF row for branch 0");
+        let lambda_sys = 45.0;
+        let mu_0 = 8.0;
+
+        for (i, &got) in lmps[0].iter().enumerate() {
+            let expected = lambda_sys + mu_0 * ptdf_row[i];
+            assert!(
+                (got - expected).abs() < 1e-9,
+                "bus {i}: expected lambda_sys + mu * PTDF = {expected}, got {got}"
+            );
+        }
+
+        // Non-binding row would mean μ ≈ 0 and the congestion sum
+        // collapses — sanity check that flipping μ_0 to ~0 reverts to
+        // the lossless copperplate uniform answer.
+        let row_dual_unbinding = vec![1e-15_f64, 4500.0_f64];
+        let lmps2 = synthesize_system_row_lmps(
+            &net,
+            &constrained,
+            &[],
+            &[],
+            &[],
+            &[],
+            &row_dual_unbinding,
+            &[0],
+            n_branch_flow,
+            0,
+            n_flow,
+            3,
+            1,
+            &Vec::<Vec<f64>>::new(),
+            net.base_mva,
+        );
+        for (i, &got) in lmps2[0].iter().enumerate() {
+            assert!(
+                (got - lambda_sys).abs() < 1e-9,
+                "bus {i}: with non-binding flow row, LMP must collapse to lambda_sys; got {got}"
+            );
+        }
+    }
+
+    #[test]
+    fn system_row_lmps_filtered_interface_does_not_read_sys_balance() {
+        use crate::common::setup::{MonitoredBranchTerm, ResolvedMonitoredElement};
+
+        let mut net = Network::new("sysrow-filtered-iface");
+        net.base_mva = 100.0;
+        net.buses.extend([
+            Bus::new(1, BusType::Slack, 230.0),
+            Bus::new(2, BusType::PQ, 230.0),
+            Bus::new(3, BusType::PQ, 230.0),
+        ]);
+        net.generators.push(Generator::new(1, 100.0, 1.0));
+        net.branches.push(Branch::new_line(1, 2, 0.0, 0.10, 0.0));
+        net.branches.push(Branch::new_line(2, 3, 0.0, 0.12, 0.0));
+        net.branches.push(Branch::new_line(1, 3, 0.0, 0.15, 0.0));
+
+        // Suppose 1 resolved interface existed in setup, but was filtered out
+        // (iface_rows is empty, n_flow == 0), so row 0 is sys_balance.
+        let resolved_ifaces = vec![ResolvedMonitoredElement {
+            terms: vec![MonitoredBranchTerm {
+                branch_idx: 0,
+                from_bus_idx: 0,
+                to_bus_idx: 1,
+                theta_coeff: net.branches[0].b_dc(),
+            }],
+            shift_offset: 0.0,
+        }];
+        let row_dual = vec![4000.0_f64]; // row 0 is sys_balance -> $40/MWh
+        let lmps = synthesize_system_row_lmps(
+            &net,
+            &[],
+            &[],
+            &[],
+            &[],
+            &resolved_ifaces,
+            &row_dual,
+            &[0],
+            0,
+            0,
+            0,
+            3,
+            1,
+            &[],
+            net.base_mva,
+        );
+        for (i, &got) in lmps[0].iter().enumerate() {
+            assert!(
+                (got - 40.0).abs() < 1e-9,
+                "bus {i}: filtered interface must not read sys_balance dual; got {got}"
+            );
+        }
     }
 }

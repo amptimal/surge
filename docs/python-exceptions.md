@@ -10,6 +10,7 @@ SurgeError
   ConvergenceError
   InfeasibleError
   NetworkError
+  UnsupportedFeatureError
   TopologyError
     MissingTopologyError
     StaleTopologyError

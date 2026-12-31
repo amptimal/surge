@@ -108,6 +108,7 @@ pub(crate) fn solve_ac_preventive_with_context(
         }
         let context = AcOpfRunContext {
             runtime: AcOpfRuntime {
+                lp_solver: context.runtime.lp_solver.clone(),
                 nlp_solver: context.runtime.nlp_solver.clone(),
                 warm_start: last_opf.as_ref().map(WarmStart::from_opf),
                 use_dc_opf_warm_start: None,
@@ -154,6 +155,10 @@ pub(crate) fn solve_ac_preventive_with_context(
 
         remaining_violations.clear();
         failed_contingencies.clear();
+        // Deduplicate cuts within each outer iteration while allowing
+        // re-linearization of nonlinear AC constraints at updated operating
+        // points on subsequent iterations.
+        cut_keys.clear();
         let mut new_cuts_added = false;
 
         for ctg in &contingencies {
@@ -306,16 +311,27 @@ pub(crate) fn solve_ac_preventive_with_context(
                     let tol = options.violation_tolerance_pu * base_mva;
                     let violated = (fwd_limit > 0.0 && flow_mw > fwd_limit + tol)
                         || (rev_limit > 0.0 && flow_mw < -rev_limit - tol);
-                    if violated
-                        && let Some(br_idx) = fg.monitored.first().and_then(|member| {
-                            ctg_net
-                                .branches
-                                .iter()
-                                .position(|br| br.in_service && member.branch.matches_branch(br))
-                        })
-                    {
-                        let limit = if flow_mw >= 0.0 { fwd_limit } else { rev_limit };
-                        thermal_viols.push((br_idx, flow_mw.abs(), limit, flow_mw.abs() / limit));
+                    if violated {
+                        if fg.monitored.len() == 1
+                            && (fg.monitored[0].coefficient.abs() - 1.0).abs() < 1e-9
+                            && let Some(br_idx) = ctg_net.branches.iter().position(|br| {
+                                br.in_service && fg.monitored[0].branch.matches_branch(br)
+                            })
+                        {
+                            let limit = if flow_mw >= 0.0 { fwd_limit } else { rev_limit };
+                            thermal_viols.push((
+                                br_idx,
+                                flow_mw.abs(),
+                                limit,
+                                flow_mw.abs() / limit,
+                            ));
+                        } else {
+                            debug!(
+                                flowgate = %fg.name,
+                                members = fg.monitored.len(),
+                                "AC-SCOPF: skipping single-branch Benders cut for multi-branch flowgate"
+                            );
+                        }
                     }
                 }
 
@@ -341,16 +357,27 @@ pub(crate) fn solve_ac_preventive_with_context(
                         && flow_mw > fwd_limit + options.violation_tolerance_pu * base_mva)
                         || (rev_limit > 0.0
                             && flow_mw < -rev_limit - options.violation_tolerance_pu * base_mva);
-                    if violated
-                        && let Some(br_idx) = iface.members.first().and_then(|member| {
-                            ctg_net
-                                .branches
-                                .iter()
-                                .position(|br| br.in_service && member.branch.matches_branch(br))
-                        })
-                    {
-                        let limit = if flow_mw >= 0.0 { fwd_limit } else { rev_limit };
-                        thermal_viols.push((br_idx, flow_mw.abs(), limit, flow_mw.abs() / limit));
+                    if violated {
+                        if iface.members.len() == 1
+                            && (iface.members[0].coefficient.abs() - 1.0).abs() < 1e-9
+                            && let Some(br_idx) = ctg_net.branches.iter().position(|br| {
+                                br.in_service && iface.members[0].branch.matches_branch(br)
+                            })
+                        {
+                            let limit = if flow_mw >= 0.0 { fwd_limit } else { rev_limit };
+                            thermal_viols.push((
+                                br_idx,
+                                flow_mw.abs(),
+                                limit,
+                                flow_mw.abs() / limit,
+                            ));
+                        } else {
+                            debug!(
+                                interface = %iface.name,
+                                members = iface.members.len(),
+                                "AC-SCOPF: skipping single-branch Benders cut for multi-branch interface"
+                            );
+                        }
                     }
                 }
             }

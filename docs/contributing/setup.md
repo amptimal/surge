@@ -6,7 +6,7 @@ instructions, start with [../quickstart.md](../quickstart.md) and
 
 ## Required Tools
 
-- Rust stable 1.87+
+- Rust stable 1.88+
 - Git
 - C/C++ compiler (`gcc`, `clang`, or MSVC)
 - SuiteSparse / KLU development libraries
@@ -23,7 +23,7 @@ Optional but useful:
 
 ```bash
 sudo apt install build-essential pkg-config libclang-dev \
-    libsuitesparse-dev coinor-libipopt-dev libopenblas-dev libhighs-dev
+    libsuitesparse-dev coinor-libipopt-dev libopenblas-dev
 ```
 
 ### Fedora
@@ -35,7 +35,7 @@ sudo dnf install pkgconf clang-devel suitesparse-devel coin-or-Ipopt-devel
 ### macOS (Homebrew)
 
 ```bash
-brew install pkg-config suite-sparse ipopt highs
+brew install pkg-config suite-sparse ipopt
 ```
 
 For runtime solver discovery on macOS, set `IPOPT_LIB_DIR` in your shell

@@ -130,6 +130,7 @@ pub enum WindingConnection {
 
 /// OPF tap/phase optimization parameters for a branch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "BranchOpfControlWire")]
 pub struct BranchOpfControl {
     /// Tap-ratio control mode for AC-OPF (default: `Fixed`).
     #[serde(default)]
@@ -151,23 +152,70 @@ pub struct BranchOpfControl {
     #[serde(default)]
     pub phase_mode: PhaseMode,
     /// Minimum phase shift (radians) when `phase_mode = Continuous`. Typical: -30 deg.
-    #[serde(
-        default = "BranchOpfControl::default_phase_min_rad",
-        alias = "phase_min_deg"
-    )]
+    #[serde(default = "BranchOpfControl::default_phase_min_rad")]
     pub phase_min_rad: f64,
     /// Maximum phase shift (radians) when `phase_mode = Continuous`. Typical: 30 deg.
-    #[serde(
-        default = "BranchOpfControl::default_phase_max_rad",
-        alias = "phase_max_deg"
-    )]
+    #[serde(default = "BranchOpfControl::default_phase_max_rad")]
     pub phase_max_rad: f64,
     /// Discrete phase-shift step size (radians). Used for post-solve rounding.
     ///
     /// When `> 0`, the continuous NLP phase solution is rounded to the nearest
     /// discrete step. `0.0` = continuous (no rounding).
-    #[serde(default, alias = "phase_step_deg")]
+    #[serde(default)]
     pub phase_step_rad: f64,
+}
+
+/// Wire-format helper for [`BranchOpfControl`] that converts legacy
+/// `phase_*_deg` fields from degrees to radians instead of silently
+/// treating degree values as radians.
+#[derive(Deserialize)]
+struct BranchOpfControlWire {
+    #[serde(default)]
+    tap_mode: TapMode,
+    #[serde(default = "BranchOpfControl::default_tap_min")]
+    tap_min: f64,
+    #[serde(default = "BranchOpfControl::default_tap_max")]
+    tap_max: f64,
+    #[serde(default)]
+    tap_step: f64,
+    #[serde(default)]
+    phase_mode: PhaseMode,
+    #[serde(default)]
+    phase_min_rad: Option<f64>,
+    #[serde(default)]
+    phase_min_deg: Option<f64>,
+    #[serde(default)]
+    phase_max_rad: Option<f64>,
+    #[serde(default)]
+    phase_max_deg: Option<f64>,
+    #[serde(default)]
+    phase_step_rad: Option<f64>,
+    #[serde(default)]
+    phase_step_deg: Option<f64>,
+}
+
+impl From<BranchOpfControlWire> for BranchOpfControl {
+    fn from(w: BranchOpfControlWire) -> Self {
+        Self {
+            tap_mode: w.tap_mode,
+            tap_min: w.tap_min,
+            tap_max: w.tap_max,
+            tap_step: w.tap_step,
+            phase_mode: w.phase_mode,
+            phase_min_rad: w
+                .phase_min_rad
+                .or_else(|| w.phase_min_deg.map(f64::to_radians))
+                .unwrap_or_else(BranchOpfControl::default_phase_min_rad),
+            phase_max_rad: w
+                .phase_max_rad
+                .or_else(|| w.phase_max_deg.map(f64::to_radians))
+                .unwrap_or_else(BranchOpfControl::default_phase_max_rad),
+            phase_step_rad: w
+                .phase_step_rad
+                .or_else(|| w.phase_step_deg.map(f64::to_radians))
+                .unwrap_or(0.0),
+        }
+    }
 }
 
 impl BranchOpfControl {
@@ -485,7 +533,6 @@ pub struct Branch {
     /// Transformer phase shift angle in **radians** (0.0 for lines).
     ///
     /// IO parsers convert from degrees at the boundary.
-    #[serde(alias = "phase_shift_deg")]
     pub phase_shift_rad: f64,
     /// Transformer magnetizing conductance (pu on system base).
     ///

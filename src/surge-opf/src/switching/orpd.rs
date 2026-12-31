@@ -1674,6 +1674,7 @@ fn build_orpd_model<'a>(
     let nlp_options = NlpOptions {
         tolerance: options.tol,
         max_iterations: effective_max_iter,
+        time_limit_secs: NlpOptions::default().time_limit_secs,
         print_level: options.print_level,
         hessian_mode: if options.exact_hessian {
             HessianMode::Exact

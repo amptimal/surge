@@ -10,7 +10,7 @@
 //!
 //! Uses sparse KLU factorization for O(n log n) performance at any scale.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use faer::Mat;
@@ -63,15 +63,24 @@ pub struct PreparedDcStudy<'a> {
     singleton_bus_indices: Vec<usize>,
 }
 
+/// Default byte cap for `LodfColumnBuilder`'s cached `B'^{-1}` columns (256 MiB).
+/// Prevents unbounded O(N²) memory growth when streaming LODF columns on
+/// very large networks (e.g. 82k-bus grids) while keeping small/medium grids
+/// fully cached.
+const LODF_COLUMN_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
 /// Lazily computes LODF columns from a prepared DC model.
 ///
 /// This caches the solved reduced-bus basis columns needed to evaluate outage
-/// columns, so repeated `compute_column()` calls avoid recomputing the same
-/// endpoint solves. Use this for large-system workflows that need to process
-/// one outage column at a time without materializing a dense all-pairs matrix.
+/// columns up to a bounded memory budget, so repeated `compute_column()` calls
+/// avoid recomputing the same endpoint solves without risking O(N²) OOM on
+/// very large networks.
 pub struct LodfColumnBuilder<'model, 'network> {
     model: &'model mut PreparedDcStudy<'network>,
     reduced_bus_columns_by_kernel: Vec<Vec<Option<Vec<f64>>>>,
+    cache_fifo: VecDeque<(usize, usize)>,
+    cached_bytes: usize,
+    max_cache_bytes: usize,
 }
 
 /// Lazily computes N-2 LODF columns for a fixed monitored/outage universe.
@@ -97,6 +106,9 @@ impl<'model, 'network> LodfColumnBuilder<'model, 'network> {
         Self {
             model,
             reduced_bus_columns_by_kernel,
+            cache_fifo: VecDeque::new(),
+            cached_bytes: 0,
+            max_cache_bytes: LODF_COLUMN_CACHE_MAX_BYTES,
         }
     }
 
@@ -114,8 +126,9 @@ impl<'model, 'network> LodfColumnBuilder<'model, 'network> {
         let kernel_idx = self.model.branch_kernel_index(outage_branch_idx)?;
         let b_k = branch_k.b_dc;
 
-        let from_column = self.ensure_reduced_bus_column(kernel_idx, from_k)?;
-        let to_column = self.ensure_reduced_bus_column(kernel_idx, to_k)?;
+        let from_column = self.ensure_reduced_bus_column(kernel_idx, from_k, None)?;
+        let pinned_from = from_column.map(|c| (kernel_idx, c));
+        let to_column = self.ensure_reduced_bus_column(kernel_idx, to_k, pinned_from)?;
 
         let ptdf_k_from = b_k
             * (self.b_inverse_element(kernel_idx, from_column, from_k)
@@ -184,8 +197,9 @@ impl<'model, 'network> LodfColumnBuilder<'model, 'network> {
         &mut self,
         kernel_idx: usize,
         full_bus_idx: usize,
+        pinned: Option<(usize, usize)>,
     ) -> Result<Option<usize>, DcError> {
-        let kernel = &self.model.kernels[kernel_idx];
+        let dim = self.model.kernels[kernel_idx].bprime.dim;
         let Some(reduced_idx) = self.model.kernels[kernel_idx]
             .bprime
             .full_to_reduced
@@ -197,12 +211,33 @@ impl<'model, 'network> LodfColumnBuilder<'model, 'network> {
         };
 
         if self.reduced_bus_columns_by_kernel[kernel_idx][reduced_idx].is_none() {
-            let mut rhs = vec![0.0f64; kernel.bprime.dim];
+            let col_bytes = dim.saturating_mul(std::mem::size_of::<f64>());
+            let mut skipped = 0usize;
+            while self.cached_bytes.saturating_add(col_bytes) > self.max_cache_bytes
+                && skipped < self.cache_fifo.len()
+            {
+                let Some((ev_k, ev_c)) = self.cache_fifo.pop_front() else {
+                    break;
+                };
+                if pinned == Some((ev_k, ev_c)) {
+                    self.cache_fifo.push_back((ev_k, ev_c));
+                    skipped += 1;
+                    continue;
+                }
+                if let Some(evicted) = self.reduced_bus_columns_by_kernel[ev_k][ev_c].take() {
+                    let freed = evicted.len().saturating_mul(std::mem::size_of::<f64>());
+                    self.cached_bytes = self.cached_bytes.saturating_sub(freed);
+                }
+            }
+
+            let mut rhs = vec![0.0f64; dim];
             rhs[reduced_idx] = 1.0;
             if self.model.kernels[kernel_idx].klu.solve(&mut rhs).is_err() {
                 return Err(DcError::SingularMatrix);
             }
             self.reduced_bus_columns_by_kernel[kernel_idx][reduced_idx] = Some(rhs);
+            self.cache_fifo.push_back((kernel_idx, reduced_idx));
+            self.cached_bytes = self.cached_bytes.saturating_add(col_bytes);
         }
 
         Ok(Some(reduced_idx))
@@ -709,8 +744,10 @@ impl<'a> PreparedDcStudy<'a> {
                 continue;
             };
 
-            let flow_pu =
-                branch_meta.b_dc * (theta[branch_meta.from_full] - theta[branch_meta.to_full]);
+            let flow_pu = branch_meta.b_dc
+                * (theta[branch_meta.from_full]
+                    - theta[branch_meta.to_full]
+                    - branch.phase_shift_rad);
             let weight = 2.0 * branch.r * flow_pu * branch_meta.b_dc;
             if weight.abs() < 1e-20 {
                 continue;
@@ -1543,10 +1580,10 @@ fn solve_prepared(
     } else {
         let mut p = prepared.p_inj_base.to_vec();
         for &(bus_number, p_mw) in &opts.external_p_injections_mw {
-            if let Some(&full_idx) = prepared.bus_map.get(&bus_number) {
-                if let Some(ri) = prepared.bprime.full_to_reduced[full_idx] {
-                    p[ri] += p_mw / network.base_mva;
-                }
+            if let Some(&full_idx) = prepared.bus_map.get(&bus_number)
+                && let Some(ri) = prepared.bprime.full_to_reduced[full_idx]
+            {
+                p[ri] += p_mw / network.base_mva;
             }
         }
         p

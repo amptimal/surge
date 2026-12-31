@@ -302,19 +302,24 @@ fn solve_ots_dc(
             CostCurve::Polynomial { coeffs, .. } => match coeffs.len() {
                 0 => {}
                 1 => {
-                    col_cost[pg_off + j] = coeffs[0] * base;
-                }
-                2 => {
-                    col_cost[pg_off + j] = coeffs[1] * base;
+                    // Constant-only polynomial [c0]
                     c0_total += coeffs[0];
                 }
-                _ => {
-                    // coeffs = [c2, c1, c0, ...]
-                    col_cost[pg_off + j] = coeffs[1] * base;
+                2 => {
+                    // Linear polynomial [c1, c0] (highest-degree first)
+                    col_cost[pg_off + j] = coeffs[0] * base;
+                    c0_total += coeffs[1];
+                }
+                n => {
+                    // Quadratic (or higher) polynomial [..., c2, c1, c0]
+                    let c2 = coeffs[n - 3];
+                    let c1 = coeffs[n - 2];
+                    let c0 = coeffs[n - 1];
+                    col_cost[pg_off + j] = c1 * base;
                     // c2 * Pg_mw² = c2 * base² * Pg_pu²
                     // HiGHS QP objective is 0.5*x'Qx, so Q diagonal = 2*c2*base²
-                    q_diag[j] = 2.0 * coeffs[0] * base * base;
-                    c0_total += coeffs[2];
+                    q_diag[j] = 2.0 * c2 * base * base;
+                    c0_total += c0;
                 }
             },
             CostCurve::PiecewiseLinear { points, .. } => {
@@ -387,15 +392,25 @@ fn solve_ots_dc(
     // Optional max-switches constraint (one extra row if options.max_switches_open is Some):
     //  Σ (1 - z_k) ≤ max_switches_open   ⟺   Σ z_k ≥ n_sw - max_switches_open
 
+    let nonsw_constrained: Vec<usize> = nonsw_indices
+        .iter()
+        .copied()
+        .filter(|&l| {
+            let br = &network.branches[l];
+            br.rating_a_mva > 0.0 && br.b_dc().abs() >= 1e-20
+        })
+        .collect();
+    let n_nonsw_th = nonsw_constrained.len();
     let has_max_sw = options.max_switches_open.is_some();
-    let n_row_base = n_bus + 4 * n_sw;
+    let n_row_base = n_bus + 4 * n_sw + n_nonsw_th;
     let n_row = n_row_base + if has_max_sw { 1 } else { 0 };
 
     let row_pb = 0_usize; // power balance rows: [0, n_bus)
     let row_bm_up = n_bus; // Big-M upper: [n_bus, n_bus+n_sw)
     let row_bm_lo = n_bus + n_sw; // Big-M lower: [n_bus+n_sw, n_bus+2*n_sw)
-    let row_th_up = n_bus + 2 * n_sw; // thermal upper
-    let row_th_lo = n_bus + 3 * n_sw; // thermal lower
+    let row_th_up = n_bus + 2 * n_sw; // thermal upper (switchable)
+    let row_th_lo = n_bus + 3 * n_sw; // thermal lower (switchable)
+    let row_nonsw_th = n_bus + 4 * n_sw; // thermal range (non-switchable)
     let row_maxsw = n_row_base; // optional max-switches row
 
     // --- Row bounds ---
@@ -678,6 +693,32 @@ fn solve_ots_dc(
     }
 
     // ------------------------------------------------------------------
+    // Non-switchable branch thermal limits:
+    //   -rate_a_pu <= b*(θ_f - θ_t) - b*shift_rad <= +rate_a_pu
+    // ------------------------------------------------------------------
+    for (k, &l) in nonsw_constrained.iter().enumerate() {
+        let br = &network.branches[l];
+        let b = br.b_dc();
+        let from = bus_map[&br.from_bus];
+        let to = bus_map[&br.to_bus];
+        let rate_pu = (br.rating_a_mva / base).min(1e6);
+        let shift_offset = b * br.phase_shift_rad;
+        let row = row_nonsw_th + k;
+        triplets.push(Triplet {
+            row,
+            col: theta_off + from,
+            val: b,
+        });
+        triplets.push(Triplet {
+            row,
+            col: theta_off + to,
+            val: -b,
+        });
+        row_lower[row] = -rate_pu + shift_offset;
+        row_upper[row] = rate_pu + shift_offset;
+    }
+
+    // ------------------------------------------------------------------
     // Optional max-switches constraint: Σ z_k ≥ n_sw - max_open
     // ------------------------------------------------------------------
     if has_max_sw {
@@ -752,6 +793,7 @@ fn solve_ots_dc(
         primal_start: None,
         algorithm: crate::backends::LpAlgorithm::Auto,
         print_level: 0,
+        structure_hints: None,
     };
     let result = lp_solver
         .solve(&problem, &lp_opts)

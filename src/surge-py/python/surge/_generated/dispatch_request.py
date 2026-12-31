@@ -574,7 +574,7 @@ SecurityEmbedding = Literal['explicit_contingencies', 'iterative_screening']
 
 
 # Method for ranking contingency pairs when pre-seeding iter 0 of iterative-screening SCUC.
-SecurityPreseedMethod = Literal['none', 'max_lodf_topology']
+SecurityPreseedMethod = Literal['none', 'max_lodf_topology', 'economic_dispatch_proxy']
 
 
 class SecurityPolicy(TypedDict, total=False):
@@ -587,6 +587,7 @@ class SecurityPolicy(TypedDict, total=False):
     hvdc_contingencies: list[HvdcLinkRef]
     preseed_count_per_period: int
     preseed_method: SecurityPreseedMethod
+    base_preseed_count_per_period: int
     cut_strategy: SecurityCutStrategy
     max_active_cuts: Union[int, None]
     cut_retire_after_rounds: Union[int, None]
@@ -607,6 +608,7 @@ TopologyControlMode = Literal['fixed', 'switchable']
 
 class TopologyControlPolicy(TypedDict, total=False):
     """Topology-control modeling policy."""
+    cleared_branch_states: list[list[bool]]
     mode: TopologyControlMode
     branch_switching_big_m_factor: float
 
@@ -659,6 +661,7 @@ must-take schedules.
 class GeneratorDispatchBoundsProfiles(TypedDict, total=False):
     """Collection of absolute generator dispatch bounds."""
     profiles: list[GeneratorDispatchBoundsProfile]
+    scuc_injection_limits_mw: dict[str, float]
 
 
 class HvdcDerateProfile(TypedDict):

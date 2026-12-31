@@ -32,7 +32,11 @@ PAB_NC = (
 
 @pytest.fixture(scope="module")
 def pab_case_network():
-    if not PAB_NC.exists():
+    try:
+        available = PAB_NC.exists()
+    except OSError as exc:
+        pytest.skip(f"PyPSA test case not accessible at {PAB_NC}: {exc}")
+    if not available:
         pytest.skip(f"PyPSA test case not available at {PAB_NC}")
     return pypsa_nc.load(str(PAB_NC))
 

@@ -254,21 +254,20 @@ pub fn apply_corrective_actions(
 
         let violations_before = current_violations.len();
 
-        if !scheme.modifications.is_empty() {
-            if let Err(err) = apply_contingency_modifications(&mut post_net, &scheme.modifications)
-            {
-                warn!(
-                    scheme = %scheme.name,
-                    error = %err,
-                    "RAS modifications failed; stopping corrective evaluation"
-                );
-                return CorrectiveActionResult {
-                    corrective_actions_applied: applied,
-                    violations_after_correction: current_violations,
-                    correctable: false,
-                    scheme_outcomes,
-                };
-            }
+        if !scheme.modifications.is_empty()
+            && let Err(err) = apply_contingency_modifications(&mut post_net, &scheme.modifications)
+        {
+            warn!(
+                scheme = %scheme.name,
+                error = %err,
+                "RAS modifications failed; stopping corrective evaluation"
+            );
+            return CorrectiveActionResult {
+                corrective_actions_applied: applied,
+                violations_after_correction: current_violations,
+                correctable: false,
+                scheme_outcomes,
+            };
         }
 
         let mut scheme_actions = Vec::new();

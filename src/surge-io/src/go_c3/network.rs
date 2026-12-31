@@ -138,10 +138,10 @@ fn convert_buses(
             .iter()
             .position(|b| b.bus_type == BusType::PV)
             .or(Some(0));
-        if let Some(i) = idx {
-            if let Some(b) = net.buses.get_mut(i) {
-                b.bus_type = BusType::Slack;
-            }
+        if let Some(i) = idx
+            && let Some(b) = net.buses.get_mut(i)
+        {
+            b.bus_type = BusType::Slack;
         }
     }
 
@@ -193,6 +193,15 @@ fn convert_devices(
                 let mut generator =
                     Generator::new(bus_number, p_mw, dev.vm_setpoint.unwrap_or(1.0));
                 generator.id = gen_id.clone();
+                // Energy and startup bids arrive in the period offer schedules.
+                // The shutdown fee belongs to the unit and applies once per stop.
+                if dev.shutdown_cost != 0.0 {
+                    generator.cost = Some(surge_network::market::CostCurve::Polynomial {
+                        startup: 0.0,
+                        shutdown: dev.shutdown_cost,
+                        coeffs: vec![0.0],
+                    });
+                }
                 // Match Python's `network.add_generator(..., machine_id="1")`
                 // call. Downstream code keys on `(bus, machine_id)` so
                 // leaving this as `None` silently breaks lookups.
@@ -616,4 +625,34 @@ fn resolve_bus(uid: &str, element_uid: &str, ctx: &GoC3Context) -> Result<u32, E
             element_uid, uid
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use surge_network::market::CostCurve;
+
+    #[test]
+    fn producer_shutdown_fee_is_per_stop() {
+        let problem: GoC3Problem = serde_json::from_value(serde_json::json!({
+            "network": {
+                "general": {"base_norm_mva": 100.0},
+                "bus": [{"uid": "b"}],
+                "simple_dispatchable_device": [
+                    {"uid": "g", "bus": "b", "device_type": "producer", "shutdown_cost": 123.0}
+                ]
+            },
+            "time_series_input": {"general": {"time_periods": 1, "interval_duration": [0.25]}},
+            "reliability": {}
+        }))
+        .unwrap();
+        let (network, _) = to_network(&problem).unwrap();
+        assert!(matches!(
+            network.generators[0].cost,
+            Some(CostCurve::Polynomial {
+                shutdown: 123.0,
+                ..
+            })
+        ));
+    }
 }

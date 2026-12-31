@@ -303,18 +303,8 @@ fn apply_generator_enrichments(network: &mut Network, problem: &GoC3Problem) -> 
         generator.ramping.get_or_insert_with(RampingParams::default);
         generator.market.get_or_insert_with(MarketParams::default);
 
-        // Skip richer commitment metadata for zero-MW producers — Python
-        // adapter.py classifies these as "producer_static" and leaves
-        // commitment/ramp/startup fields at their Default values.
-        let is_zero_mw = device_ts_by_uid
-            .get(generator.id.as_str())
-            .map(|ts| {
-                ts.p_ub.iter().all(|v| v.abs() <= 1e-9) && ts.p_lb.iter().all(|v| v.abs() <= 1e-9)
-            })
-            .unwrap_or(false);
-        if is_zero_mw {
-            continue;
-        }
+        // A zero active-power envelope does not remove minimum run
+        // times or startup restrictions from a producer's status.
         apply_commitment_for_generator(generator, device, base_mva);
     }
 
@@ -361,7 +351,7 @@ fn apply_commitment_for_generator(generator: &mut Generator, device: &GoC3Device
     }
 
     // Startup cost tiers → market.energy_offer.submitted.startup_tiers.
-    let tiers = collect_startup_tiers(device);
+    let tiers = device.startup_tiers();
     if !tiers.is_empty() {
         let market = generator.market.get_or_insert_with(MarketParams::default);
         match &mut market.energy_offer {
@@ -381,36 +371,54 @@ fn apply_commitment_for_generator(generator: &mut Generator, device: &GoC3Device
     }
 }
 
-fn collect_startup_tiers(device: &GoC3Device) -> Vec<StartupTier> {
-    // GO C3 `startup_states` is [[cost_adjustment, max_offline_hours], ...]
-    // with no sync_time. The Python adapter turns this into a list of
-    // (max_offline_hours, startup_cost + cost_adjustment, 0.0) tuples sorted
-    // ascending by max_offline_hours. Mirrors adapter.py::_startup_tiers.
-    if device.startup_states.is_empty() {
-        return Vec::new();
+impl GoC3Device {
+    /// Each start pays the fixed charge plus the cheapest eligible optional
+    /// adjustment. An empty state list still incurs the full fixed charge.
+    pub fn startup_tiers(&self) -> Vec<StartupTier> {
+        startup_tiers(self.startup_cost, &self.startup_states)
     }
-    let mut tiers: Vec<StartupTier> = device
-        .startup_states
+}
+
+fn startup_tiers(base: f64, states: &[Vec<f64>]) -> Vec<StartupTier> {
+    let mut tiers: Vec<_> = states
         .iter()
-        .filter_map(|pair| {
-            if pair.len() < 2 {
-                return None;
-            }
-            let cost_adjustment = pair[0];
-            let max_offline_hours = pair[1];
-            Some(StartupTier {
-                max_offline_hours,
-                cost: device.startup_cost + cost_adjustment,
-                sync_time_min: 0.0,
-            })
+        .filter(|pair| pair.len() >= 2)
+        .map(|pair| StartupTier {
+            max_offline_hours: pair[1],
+            cost: base + pair[0].min(0.),
+            sync_time_min: 0.,
         })
         .collect();
-    tiers.sort_by(|a, b| {
-        a.max_offline_hours
-            .partial_cmp(&b.max_offline_hours)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    tiers.sort_by(|a, b| a.max_offline_hours.total_cmp(&b.max_offline_hours));
+    let mut best = base;
+    for tier in tiers.iter_mut().rev() {
+        best = best.min(tier.cost);
+        tier.cost = best;
+    }
+    // The dispatch layer extends the last tier indefinitely. Never extend
+    // a discount beyond the last eligible offline duration.
+    if tiers.last().map_or(base != 0., |t| t.cost < base) {
+        tiers.push(StartupTier {
+            max_offline_hours: f64::MAX,
+            cost: base,
+            sync_time_min: 0.,
+        });
+    }
     tiers
+}
+
+#[test]
+fn startup_cost_survives_empty_and_expired_states() {
+    let flat = startup_tiers(500., &[]);
+    assert_eq!(flat.len(), 1);
+    assert_eq!(flat[0].cost, 500.);
+    assert!(startup_tiers(0., &[]).is_empty());
+    let tiers = startup_tiers(500., &[vec![-100., 8.], vec![-20., 2.], vec![30., 5.]]);
+    assert_eq!(
+        tiers.iter().map(|t| t.cost).collect::<Vec<_>>(),
+        vec![400., 400., 400., 500.]
+    );
+    assert!(tiers.last().unwrap().max_offline_hours > 8.);
 }
 
 #[cfg(test)]
@@ -435,6 +443,34 @@ mod tests {
             ),
         ];
         candidates.into_iter().flatten().find(|path| path.exists())
+    }
+
+    #[test]
+    fn zero_mw_does_not_remove_minimum_up_and_down_time() {
+        let Some(path) = canonical_73bus_d2_911() else {
+            return;
+        };
+        let mut problem = go_c3::load_problem(&path).unwrap();
+        let ts = problem
+            .time_series_input
+            .simple_dispatchable_device
+            .iter_mut()
+            .find(|ts| ts.uid == "sd_051")
+            .unwrap();
+        ts.p_lb.fill(0.);
+        ts.p_ub.fill(0.);
+        let (mut network, mut context) = go_c3::to_network(&problem).unwrap();
+        go_c3::enrich_network(&mut network, &mut context, &problem, &GoC3Policy::default())
+            .unwrap();
+        let unit = network
+            .generators
+            .iter()
+            .find(|g| g.id == "sd_051")
+            .unwrap();
+        assert_eq!(unit.pmax, 0.);
+        let commitment = unit.commitment.as_ref().unwrap();
+        assert_eq!(commitment.min_up_time_hr, Some(2.2));
+        assert_eq!(commitment.min_down_time_hr, Some(2.2));
     }
 
     #[test]

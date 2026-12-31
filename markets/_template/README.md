@@ -80,8 +80,7 @@ For SCUC → pricing or SCUC → AC SCED, use
 :func:`surge.solve_dispatch` call. Each stage is a
 :class:`WorkflowStage` that receives a :class:`WorkflowContext` and
 returns a :class:`WorkflowStageResult`. See
-[`markets/rto/workflow.py`](../rto/workflow.py) for a minimal
-two-stage setup.
+[`markets/go_c3/solve.py`](../go_c3/solve.py) for a multi-stage setup.
 
 ## Native inputs worth knowing
 
