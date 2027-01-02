@@ -53,7 +53,8 @@ for(const file of ['Live','SW1']){
   for(const c of universe){
    const result=records.find(r=>r.id===c.id);
    const local=c.ranks.find(r=>r.team===localTeam);
-   if(c.ok!==(result.cls==='pass')||(c.ok&&(local.z!==result.z||local.seconds!==result.elapsed)))
+   const eligible=result.scored && result.feas===1 && Number.isFinite(result.z) && Number.isFinite(result.elapsed) && result.elapsed>0;
+   if(c.ok!==eligible||!!local!==eligible||c.imbalance!==(eligible&&result.phys===0)||(c.ok&&(local.z!==result.z||local.seconds!==result.elapsed)))
     throw Error('Case disagrees with results '+c.id);
   }
   for(let mask=0;mask<8;mask++){

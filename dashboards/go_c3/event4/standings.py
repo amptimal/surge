@@ -211,9 +211,16 @@ def build(data, read, output=None):
         meta = {"track": track, "buses": r["bus"], "division": r["div"]}
         z, seconds = number(r["z"]), number(r["elapsed"])
         eligible = (
-            r["cls"] == "pass"
-            and r["scored"]
-            and r["phys"] == r["feas"] == 1
+            r["scored"]
+            and r["feas"] == 1
+            and (
+                (r["cls"] == "pass" and r["phys"] == 1)
+                or (
+                    r["cls"] == "issue"
+                    and r["status"] == "Scored · imbalance"
+                    and r["phys"] == 0
+                )
+            )
             and z is not None
             and seconds is not None
             and seconds > 0
@@ -224,7 +231,13 @@ def build(data, read, output=None):
         board = ranked(entries)
         ours = next((row for row in board if row["team"] == OURS), {})
         groups[(r["bus"], r["div"], track)].append(
-            {"id": cid, "sc": r["sc"], "ok": eligible, "ranks": board}
+            {
+                "id": cid,
+                "sc": r["sc"],
+                "ok": eligible,
+                "imbalance": eligible and r["phys"] == 0,
+                "ranks": board,
+            }
         )
         cases.append(
             dict(
@@ -232,6 +245,8 @@ def build(data, read, output=None):
                 scenario=r["sc"],
                 case_id=cid,
                 status=r["status"],
+                surge_feas=r["feas"],
+                surge_phys_feas=r["phys"],
                 surge_z=z if r["scored"] else None,
                 surge_elapsed_s=seconds if eligible else None,
                 z_rank=ours.get("zr"),
@@ -271,7 +286,7 @@ def build(data, read, output=None):
         export(
             output,
             "Case-leaders.csv",
-            "track buses division scenario case_id status surge_z z_rank best_z best_teams surge_elapsed_s time_rank fastest_s fastest_teams",
+            "track buses division scenario case_id status surge_feas surge_phys_feas surge_z z_rank best_z best_teams surge_elapsed_s time_rank fastest_s fastest_teams",
             cases,
         )
     return payload

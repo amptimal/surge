@@ -142,10 +142,12 @@ reserve sums. There is no bus-count or horizon-length admission table.
 `event4.event4_policy` runs full commitment and joint AC dispatch. It
 requests a 1% MIP gap, with at most two security screening rounds.
 Check security convergence separately.
-For 73-bus inputs, pass the result of `has_parallel_charging` on the input
-AC lines. SW1 tries opening one parallel circuit. SW0 keeps the topology
-fixed and prices Q imbalance with nearby reactive support. Always report
-both evaluator feasibility flags.
+Pass the loaded problem to detect online parallel circuits with nominal
+charging above their individual ratings. Drivers without a loaded problem
+can pass the result of `has_parallel_charging` explicitly. Detection is
+independent of network size, endpoint order and device names. SW1 tries
+opening one parallel circuit. SW0 keeps the topology fixed and prices Q
+imbalance with reactive support. Always report both evaluator feasibility flags.
 
 Call `event4.case_environment(limit_s)` immediately before each child launch.
 Its monotonic cutoff, measured on the supervisor clock, limits optional joint AC refinement once a

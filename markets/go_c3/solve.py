@@ -121,6 +121,7 @@ class _GoC3Outcome:
     exported: dict | None
     step_timings: dict[str, float]
     error: str | None
+    charging_retry: dict[str, Any] | None = None
 
 
 def _extract_scuc_mip_stats(workflow_result: dict | None) -> dict | None:
@@ -418,6 +419,31 @@ def _run_pass(
         )
 
 
+def _solve_with_charging_support(*, policy: GoC3Policy, **kwargs: Any) -> _GoC3Outcome:
+    """Release the optional floor once if the constrained stages fail."""
+    start = time.perf_counter()
+    first = _run_pass(policy=policy, **kwargs)
+    if not policy.economic_charging_support or not first.error or not first.workflow_result:
+        return first
+    stage = first.workflow_result.get("error") or {}
+    if stage.get("stage_id") not in {"scuc", "sced"}:
+        return first
+    # Never retry an export. Charge the first attempt to the same budget.
+    elapsed = time.perf_counter() - start
+    remaining = policy.commitment_time_limit_secs
+    if remaining is not None:
+        remaining -= elapsed
+        if remaining <= 0:
+            return first
+    retry = replace(policy, economic_charging_support=False, commitment_time_limit_secs=remaining)
+    info = {"error": first.error, "elapsed_secs": elapsed, "policy": retry.to_dict()}
+    del first
+    logger.warning("Retrying without the optional charging floor")
+    result = _run_pass(policy=retry, **kwargs)
+    result.charging_retry = info
+    return result
+
+
 def solve(
     problem: GoC3Problem,
     workdir: Path,
@@ -457,7 +483,7 @@ def solve(
     policy = _effective_policy_for_problem(problem, policy or GoC3Policy())
 
     def build() -> _GoC3Outcome:
-        return _run_pass(
+        return _solve_with_charging_support(
             problem=problem,
             policy=policy,
             go_c3_native=go_c3_native,
@@ -493,6 +519,8 @@ def solve(
             "scuc_model_diagnostic": _extract_scuc_model_diagnostic(wr),
             "ac_opf_stats": _extract_ac_opf_stats(wr),
         }
+        if outcome.charging_retry:
+            extras["charging_retry"] = outcome.charging_retry
         if ac_feedback is not None:
             extras["ac_feedback"] = str(ac_feedback)
         if wr is not None:

@@ -181,7 +181,14 @@ pub fn build_canonical_workflow(
     } else {
         HashSet::new()
     };
-    if let Some(hops) = policy.charging_support_hops {
+    if policy.economic_charging_support {
+        reactive_floor_ids.extend(super::charging::select(
+            problem,
+            context,
+            &ac_network,
+            periods,
+        ));
+    } else if let Some(hops) = policy.charging_support_hops {
         // The DC commitment sees no line charging. An optional recovery
         // floor keeps nearby absorbers available to the AC stage, without
         // changing their active dispatch bounds or required run times.

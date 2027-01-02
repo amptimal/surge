@@ -91,6 +91,34 @@ def test_event4_limits_and_parallel_circuit_detection(tmp_path):
         event4_policy(track="SCUC", buses=617, case_limit_secs=600)
 
 
+@pytest.mark.parametrize("buses", [3, 73, 617, 23643])
+@pytest.mark.parametrize("track", ["SW0", "SW1"])
+def test_charging_detection_uses_live_circuits_at_any_network_size(buses, track):
+    from types import SimpleNamespace
+
+    from benchmarks.go_c3.event4 import event4_policy
+
+    line = dict(fr_bus="left", to_bus="right", b=2, mva_ub_nom=1, initial_status={"on_status": 1})
+    parallel = dict(line, fr_bus="right", to_bus="left")
+    problem = SimpleNamespace(
+        network={"ac_line": [line, parallel], "simple_dispatchable_device": []}
+    )
+    args = dict(track=track, buses=buses, case_limit_secs=1000, problem=problem)
+    selected = event4_policy(**args)
+    assert selected.parallel_charging_relief == (track == "SW1")
+    assert selected.ac_sced_price_q_imbalance == (track == "SW0")
+    assert selected.economic_charging_support == (track == "SW0")
+    assert selected.allow_branch_switching == (track == "SW1")
+    disabled = event4_policy(**args, parallel_charging=False)
+    assert not disabled.parallel_charging_relief and not disabled.ac_sced_price_q_imbalance
+    for change in (
+        dict(to_bus="elsewhere"), dict(initial_status={"on_status": 0}),
+        dict(mva_ub_nom=0), dict(b=1),
+    ):
+        problem.network["ac_line"][1] = dict(parallel, **change)
+        assert event4_policy(**args) == disabled
+
+
 def test_event4_idle_sleep_guard_releases_after_failure(tmp_path, monkeypatch):
     from unittest.mock import Mock
 

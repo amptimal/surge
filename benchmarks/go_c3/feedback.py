@@ -21,7 +21,6 @@ from .event4 import (
     case_environment,
     case_timeout_secs,
     event4_policy,
-    has_parallel_charging,
     process_memory_mib,
 )
 from .paths import default_cache_root
@@ -43,8 +42,6 @@ def _solve(
         track=track,
         buses=buses,
         case_limit_secs=seconds,
-        parallel_charging=buses == 73
-        and has_parallel_charging(scenario.network["ac_line"]),
     )
     (folder / "requested-policy.json").write_text(
         json.dumps(policy.to_dict(), indent=2)

@@ -467,6 +467,9 @@ fn parse_policy(policy: Option<&Bound<'_, PyDict>>) -> PyResult<GoC3Policy> {
     {
         out.scuc_reserve_penalty_multiplier = value.extract::<f64>()?;
     }
+    if let Some(value) = policy.get_item("economic_charging_support")? {
+        out.economic_charging_support = value.extract::<bool>()?;
+    }
     if let Some(value) = policy.get_item("charging_support_hops")? {
         out.charging_support_hops = value.extract::<Option<usize>>()?;
     }

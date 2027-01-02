@@ -204,7 +204,7 @@ def event4_policy(
     track: str,
     buses: int,
     case_limit_secs: int,
-    parallel_charging: bool = False,
+    parallel_charging: bool | None = None,
     problem: GoC3Problem | None = None,
 ) -> GoC3Policy:
     """Build a full Xepa and Surge-IPM run with bounded DC security screening."""
@@ -214,8 +214,11 @@ def event4_policy(
         raise ValueError("expected SW0 or SW1")
     case_limit_secs = case_timeout_secs(case_limit_secs)
     switching = track == "SW1"
-    # The charging interventions were validated on the 73-bus network.
-    relief = buses == 73 and parallel_charging
+    # Use actual online circuits. Keep the explicit flag for drivers that
+    # already scanned the input or need to disable this recovery option.
+    if parallel_charging is None and problem is not None:
+        parallel_charging = has_parallel_charging(problem.network["ac_line"])
+    relief = bool(parallel_charging)
     # Event 4 uses the measured screening budget from case_environment.
     # The generic recovery policy would assume every MIP takes its full
     # limit and suppress the second screen even for fast commitments.
@@ -238,5 +241,5 @@ def event4_policy(
         run_pricing=False,
         parallel_charging_relief=relief and switching,
         ac_sced_price_q_imbalance=relief and not switching,
-        charging_support_hops=2 if relief and not switching else None,
+        economic_charging_support=relief and not switching,
     )

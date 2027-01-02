@@ -92,6 +92,16 @@ def check():
             a = ref[(run["mode"], cid)].copy()
             result = details[cid]
             assert result["status"] == run["status"]
+            eligible = (
+                run["status"] in ("Passed", "Scored · imbalance")
+                and run["scored"]
+                and run["feas"] == 1
+                and run["elapsed"] is not None
+                and run["elapsed"] > 0
+                and math.isfinite(run["elapsed"])
+                and math.isfinite(run["z"])
+            )
+            assert c["imbalance"] == (eligible and run["phys"] == 0)
             for mask in range(8):
                 key = (
                     run["mode"] if mask & 1 else "All",
@@ -99,7 +109,7 @@ def check():
                     run["div"] if mask & 4 else "All",
                 )
                 finished[key] += 1
-                if run["status"] == "Passed":
+                if eligible:
                     all_samples[key].append(a)
             z = max(pair[0] for pair in a.values())
             t = min(pair[1] for pair in a.values())
@@ -110,8 +120,10 @@ def check():
             assert set(result["fastest_teams"].split(" / ")) == {
                 team for team, v in a.items() if v[1] == t
             }
-            if run["status"] == "Passed":
-                assert c["ok"] and run["feas"] == run["phys"] == 1
+            if eligible:
+                assert c["ok"] and run["phys"] == int(run["status"] == "Passed")
+                assert float(result["surge_feas"]) == 1
+                assert float(result["surge_phys_feas"]) == run["phys"]
                 a["Surge / Xepa"] = (run["z"], run["elapsed"])
                 assert math.isclose(float(result["surge_z"]), run["z"], rel_tol=1e-13)
                 assert math.isclose(

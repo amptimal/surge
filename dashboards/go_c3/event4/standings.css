@@ -77,6 +77,7 @@ button.lb-line{padding-block:6px}
 .lb-caption b{font-size:18px;letter-spacing:-.35px}
 .lb-caption span:not(.tag){font-size:12px;color:var(--muted)}
 .lb-caption strong{color:var(--ink)}
+.lb-caption strong.lb-imbalance,.lb-id strong.lb-imbalance{color:#934507}
 .lb-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding:0 18px 16px}
 .lb-stat{padding:14px;border-radius:9px;background:#f6f8fb;border:1px solid #e1e7ef}
 .lb-stat>span{display:block;color:#4b627c;font-size:12px;font-weight:580}

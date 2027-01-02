@@ -274,7 +274,7 @@ jobs:
   public-macos-aarch64:
     name: Public macOS aarch64 (Python ${{ matrix.python-version }})
     if: github.event_name == 'push' || ((inputs.artifact_profile == 'all' || inputs.artifact_profile == 'public') && (inputs.platforms == 'all' || inputs.platforms == 'macos-aarch64'))
-    runs-on: macos-14
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:

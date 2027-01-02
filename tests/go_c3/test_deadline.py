@@ -180,3 +180,28 @@ time.sleep(4)
         feedback._run(
             [sys.executable, "-c", worker], tmp_path, env, time.monotonic() + 2
         )
+
+
+@pytest.mark.parametrize("stage", ["scuc", "sced"])
+def test_charging_retry_releases_floor_before_export(stage):
+    from markets.go_c3.solve import _solve_with_charging_support
+
+    native = Mock()
+    export = Mock()
+    native.solve_workflow.side_effect = [
+        {"error": {"stage_id": stage, "role": "dispatch", "error": "failed"}, "stages": []},
+        {"error": None, "stages": [{"solution": {}}]},
+    ]
+    result = _solve_with_charging_support(
+        problem=Mock(),
+        policy=GoC3Policy(economic_charging_support=True, commitment_time_limit_secs=240),
+        go_c3_native=native,
+        on_export=export,
+    )
+    assert not result.error
+    assert result.charging_retry["elapsed_secs"] >= 0
+    first, retry = (call.args[1] for call in native.build_workflow.call_args_list)
+    assert first["economic_charging_support"] and not retry["economic_charging_support"]
+    assert 0 < retry["commitment_time_limit_secs"] <= 240
+    export.assert_called_once()
+    native.export.assert_called_once()

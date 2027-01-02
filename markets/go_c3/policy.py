@@ -195,6 +195,8 @@ class GoC3Policy:
     ac_sced_price_q_imbalance: bool = False
     # Commit nearby units able to absorb reactive power from line charging.
     charging_support_hops: int | None = None
+    # Screen absorbers by minimum output and online cost in each AC island.
+    economic_charging_support: bool = False
     ac_sced_strategy: str = "hybrid_retry"
     run_pricing: bool = False
     capture_model_diagnostics: bool = False
@@ -354,6 +356,7 @@ class GoC3Policy:
                 "strategy": self.ac_sced_strategy,
                 "price_q_imbalance": self.ac_sced_price_q_imbalance,
                 "charging_support_hops": self.charging_support_hops,
+                "economic_charging_support": self.economic_charging_support,
                 "parallelism": self.ac_sced_period_concurrency,
                 "reactive_support_pin_factor": self.reactive_support_pin_factor,
                 "reactive_support_pin_periods": self.reactive_support_pin_periods,

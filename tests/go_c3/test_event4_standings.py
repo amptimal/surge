@@ -120,3 +120,33 @@ def test_all_rollups_weight_scenarios_and_recompute_time_cutoff():
         for r in results
         if r["track"] == "SW0" and r["team"] == "fast"
     )
+
+
+def test_penalized_competition_score_counts_but_keeps_physical_warning(tmp_path):
+    import csv
+
+    base = dict(
+        mode="SW0", bus=73, div="D2", run="Full rerun", cls="issue",
+        status="Scored · imbalance", elapsed=10, scored=True, z=-20, phys=0, feas=1,
+    )
+    variants = [
+        {},
+        dict(cls="pass", status="Passed", phys=1, elapsed=4, z=50),
+        dict(status="AC failed"),
+        dict(feas=0),
+        dict(phys=None),
+        dict(scored=False),
+        dict(elapsed=0),
+        dict(z=float("nan")),
+    ]
+    runs = [dict(base, **change, id=str(i), sc=i) for i, change in enumerate(variants)]
+    (group,) = build(runs, lambda path: [], lambda name, data: (tmp_path / name).write_text(data))
+    assert group["matched"] == 2
+    assert [c["id"] for c in group["cases"] if c["imbalance"]] == ["0"]
+    (ours,) = group["ranks"]
+    assert (ours["z"], ours["seconds"]) == (30, 7)
+    with (tmp_path / "Case-leaders.csv").open() as f:
+        first = next(csv.DictReader(f))
+    assert first["status"] == "Scored · imbalance"
+    assert (first["surge_feas"], first["surge_phys_feas"]) == ("1", "0")
+    assert first["z_rank"] == first["time_rank"] == "1"

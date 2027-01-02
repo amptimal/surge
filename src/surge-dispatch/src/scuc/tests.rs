@@ -180,6 +180,71 @@ fn scuc_injection_limit_dispatches_other_generation_without_derating() {
 }
 
 #[test]
+fn offline_start_requires_enough_elapsed_ramp_time() {
+    // After three quarter hours the slow generator can produce 79.875 MW.
+    // Footroom penalties cannot turn that into a valid 104 MW startup.
+    let mut net = single_gen_scuc_test_network();
+    net.loads[0].active_power_demand_mw = 120.;
+    net.generators[0].pmax = 150.;
+    let mut slow = net.generators[0].clone();
+    slow.id = "slow".into();
+    slow.machine_id = Some("2".into());
+    slow.pmin = 104.;
+    slow.commitment
+        .get_or_insert_default()
+        .startup_ramp_mw_per_min = Some(106.5 / 60.);
+    slow.ramping.get_or_insert_default().ramp_up_curve = vec![(0., 100.)];
+    net.generators.push(slow);
+    let mut opts = DispatchOptions {
+        n_periods: 4,
+        dt_hours: 0.25,
+        offline_commitment_trajectories: true,
+        ramp_constraints_hard: true,
+        enforce_shutdown_deloading: true,
+        commitment: CommitmentMode::Optimize(IndexedCommitmentOptions {
+            initial_commitment: Some(vec![true, false]),
+            initial_offline_hours: Some(vec![0., 12.]),
+            ..Default::default()
+        }),
+        initial_state: IndexedDispatchInitialState {
+            prev_dispatch_mw: Some(vec![120., 0.]),
+            ..Default::default()
+        },
+        ..base_scuc_options()
+    };
+    opts.commitment_constraints
+        .push(IndexedCommitmentConstraint {
+            name: "online".into(),
+            period_idx: 3,
+            terms: vec![IndexedCommitmentTerm {
+                gen_index: 1,
+                coeff: 1.,
+            }],
+            lower_bound: 1.,
+            penalty_cost: None,
+        });
+    let sol = solve_scuc(&net, &opts).unwrap();
+    for (t, mw) in [24.125, 50.75, 77.375].iter().enumerate() {
+        assert!(!commitment_schedule(&sol)[t][1]);
+        assert!((sol.periods[t].pg_mw[1] - mw).abs() < 1e-5);
+    }
+    assert!(startup_schedule(&sol)[3][1]);
+    opts.commitment_constraints[0].period_idx = 2;
+    assert!(solve_scuc(&net, &opts).is_err());
+
+    // A longer third interval reaches the minimum one interval earlier.
+    let mut spec = DispatchProblemSpec::from_options(&opts);
+    spec.clock = crate::common::spec::DispatchClock::new(
+        0.25,
+        &[0.25, 0.25, 0.5, 0.25],
+        &[0., 0.25, 0.5, 1., 1.25],
+    );
+    let sol = super::solve::solve_scuc_with_problem_spec(&net, spec).unwrap();
+    assert!(startup_schedule(&sol)[2][1]);
+    assert!((sol.periods[1].pg_mw[1] - 50.75).abs() < 1e-5);
+}
+
+#[test]
 fn test_scuc_offline_trajectory_cannot_buy_unreported_output() {
     // GO-C3: after three 15-minute online intervals, at least 80.02 MW
     // remain. A 72.5 MW shutdown step cannot turn this zero-minimum unit

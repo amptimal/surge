@@ -477,6 +477,22 @@ fn dl_rebound_idx(base: usize, rb_idx: usize, t: usize, n_hours: usize) -> usize
     base + rb_idx * n_hours + t
 }
 
+// Before the first commitment only startup ramps are available. A soft
+// footroom row can otherwise let SCUC commit below minimum output, leaving
+// no physical trajectory for the fixed-commitment AC solve. Stop at the
+// first reachable minimum: later online intervals can use the normal ramp.
+fn first_reachable_start(
+    initial_mw: f64,
+    base_mva: f64,
+    periods: impl Iterator<Item = (f64, f64)>,
+) -> usize {
+    periods
+        .take_while(|&(available_mw, minimum_mw)| {
+            initial_mw + available_mw + 1e-9 * base_mva < minimum_mw
+        })
+        .count()
+}
+
 pub(super) fn build_variable_bounds(input: ScucBoundsInput<'_>) -> ScucBoundsState {
     use std::ops::{Index, IndexMut, RangeFrom};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -547,6 +563,37 @@ pub(super) fn build_variable_bounds(input: ScucBoundsInput<'_>) -> ScucBoundsSta
     let has_foz = !input.foz_groups.is_empty();
     let has_ph_mode = !input.ph_mode_infos.is_empty();
     let pb_penalty = input.spec.power_balance_penalty;
+
+    let startup_prefix: Vec<_> = input
+        .gen_indices
+        .iter()
+        .enumerate()
+        .map(|(j, &gi)| {
+            let g = &input.network.generators[gi];
+            if g.is_storage() || input.spec.initial_commitment_at(j) != Some(false) {
+                return 0;
+            }
+            if input.spec.offline_commitment_trajectories {
+                first_reachable_start(
+                    input.spec.prev_dispatch_mw_at(j).unwrap_or(0.0),
+                    input.base,
+                    (0..input.n_hours).map(|t| {
+                        (
+                            g.startup_ramp_mw_per_period(input.spec.period_end_hours(t)),
+                            input.hourly_networks[t].generators[gi].pmin,
+                        )
+                    }),
+                )
+            } else {
+                usize::from(
+                    input.spec.enforce_shutdown_deloading
+                        && g.startup_ramp_mw_per_period(input.spec.period_hours(0))
+                            + 1e-9 * input.base
+                            < g.pmin,
+                )
+            }
+        })
+        .collect();
 
     // Parallelize the per-period bounds loop with rayon using disjoint
     // per-hour slices (`[t*vars_per_hour, (t+1)*vars_per_hour)`). Temporarily
@@ -629,24 +676,11 @@ pub(super) fn build_variable_bounds(input: ScucBoundsInput<'_>) -> ScucBoundsSta
 
             let startup_cap_pu =
                 g_base.startup_ramp_mw_per_period(input.spec.period_hours(t)) / input.base;
-            // Only the first in-horizon interval can be truly
-            // startup-infeasible on this basis. For later intervals,
-            // startup trajectories can inject positive pre-startup
-            // power in earlier periods, so a unit can still transition
-            // on even when this interval's standalone ramp volume is
-            // below pmin.
-            let startup_infeasible_at_horizon_start = t == 0
-                && matches!(input.spec.initial_commitment_at(j), Some(false))
-                && input.spec.enforce_shutdown_deloading
-                && !g_base.is_storage()
-                && startup_cap_pu + 1e-9 < (g_base.pmin / input.base);
+            let before_first_start = t < startup_prefix[j];
             let u_idx = input.layout.commitment_col(t, j);
             let initial_commitment = input.spec.initial_commitment_at(j);
-            let forbid_period_zero_commitment = t == 0
-                && matches!(initial_commitment, Some(false))
-                && startup_infeasible_at_horizon_start;
             col_lower[u_idx] = 0.0;
-            col_upper[u_idx] = if enforce_forced_offline || forbid_period_zero_commitment {
+            col_upper[u_idx] = if enforce_forced_offline || before_first_start {
                 0.0
             } else {
                 1.0
@@ -659,7 +693,7 @@ pub(super) fn build_variable_bounds(input: ScucBoundsInput<'_>) -> ScucBoundsSta
             col_lower[v_idx] = 0.0;
             let forbid_period_zero_startup = t == 0 && matches!(initial_commitment, Some(true));
             col_upper[v_idx] = if enforce_forced_offline
-                || startup_infeasible_at_horizon_start
+                || before_first_start
                 || forbid_period_zero_startup
             {
                 0.0
@@ -702,7 +736,7 @@ pub(super) fn build_variable_bounds(input: ScucBoundsInput<'_>) -> ScucBoundsSta
                     startup_cap_pu,
                     g_base.pmin / input.base,
                     enforce_forced_offline,
-                    forbid_period_zero_commitment,
+                    before_first_start,
                     preserve_additional_commitment_prefix,
                     col_lower[u_idx],
                     col_upper[u_idx],
