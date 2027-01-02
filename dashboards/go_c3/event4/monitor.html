@@ -28,7 +28,7 @@ h1,h2,p{margin:0}h1{font-size:25px;letter-spacing:-.8px;line-height:1.24}h2{font
 <div class="panel"><nav id="nav"></nav><div class="filters">
 <select class="select" aria-label="Track" id="track"><option value="All">All tracks</option><option value="SW0">SW0 · Fixed</option><option value="SW1">SW1 · Switching</option></select>
 <select class="select" aria-label="Division" id="division" hidden><option value="all">All divisions</option><option>D1</option><option>D2</option><option>D3</option></select>
-<select class="select" aria-label="Status" id="status"><option value="all">All statuses</option><option value="active">Running</option><option value="pass">Passed</option><option value="issue">Needs attention</option><option value="wait">Queued</option></select>
+<select class="select" aria-label="Status" id="status"><option value="all">All statuses</option><option value="active">Running</option><option value="pass">Passed</option><option value="imbalance">Scored with imbalance</option><option value="failed">Unscored issues</option><option value="issue">Needs attention</option><option value="wait">Queued</option></select>
 <select class="select" id="bus" aria-label="Network size"></select>
 <button class="reset" id="clear" hidden>Reset</button><span class="count" id="count"></span>
 <div class="search" id="searchBox"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6.6" cy="6.6" r="5.2"/><path d="m10.4 10.4 4 4"/></svg><input id="query" type="search" placeholder="Find scenario" aria-label="Find scenario"></div></div>
@@ -151,7 +151,7 @@ function paint(){
  if(standings){renderBoard(track,bus);return}
  $('clear').hidden=!((filtered&&track!=='All')||bus!=='all'||status!=='all'||q.length||sort);
  let list=({results:()=>records,pair:pairs,history:historyRows,attempts:()=>D.rows})[mode]();
- items=list.filter(r=>(!filtered||track==='All'||track===r.mode)&&(mode==='history'||status==='all'||r.cls===status)&&(bus==='all'||r.bus==bus)&&q.every(t=>(r.key+' '+(r.id||'')+' '+(r.team||'')+' '+(r.status||'')+' '+(r.diagnostic||'')+' '+(r.run||'')).toLowerCase().includes(t)));
+ items=list.filter(r=>(!filtered||track==='All'||track===r.mode)&&(mode==='history'||status==='all'||r.cls===status||status==='imbalance'&&r.cls==='issue'&&r.scored||status==='failed'&&r.cls==='issue'&&!r.scored)&&(bus==='all'||r.bus==bus)&&q.every(t=>(r.key+' '+(r.id||'')+' '+(r.team||'')+' '+(r.status||'')+' '+(r.diagnostic||'')+' '+(r.run||'')).toLowerCase().includes(t)));
  const order={active:0,pass:1,issue:2,wait:3};
  const compare=(a,b)=>String(a).localeCompare(String(b),'en',{numeric:true});
  if(sort)items.sort((a,b)=>{let x=a[sort],y=b[sort];if(x==null||x==='')return y==null||y===''?0:1;if(y==null||y==='')return -1;return dir*(val(x)&&val(y)?+x-y:compare(x,y))});
@@ -168,7 +168,7 @@ function paint(){
  if(mode==='attempts')note='Full SW0 and SW1 runs with time-coupled AC dispatch.';
  if(mode==='history')note='Historical settings and timing boundaries differ. Expand a row for the source and limits. <a href="Gurobi-comparison.csv">Download comparison ↗</a>';
  if(track==='SCUC'&&mode==='results')note='Commitment timing only. A pass requires converged security screening. No leaderboard scores.';
- if(mode==='results'&&track!=='SCUC')note='<b>600s per case</b> &nbsp; · &nbsp; <b>Score vs winner</b> &nbsp; · &nbsp; <b>Time vs YongOptimization</b> &nbsp; · &nbsp; '+(note||'Awaiting evaluator scores')+(issues.some(x=>x.status==='deadline')?' &nbsp; · &nbsp; <b>'+issues.filter(x=>x.status==='deadline').length+'</b> case deadlines':'');
+ if(mode==='results'&&track!=='SCUC')note='<b>1000s solve limit · 240s per MILP</b> &nbsp; · &nbsp; <b>Score vs winner</b> &nbsp; · &nbsp; <b>Time vs YongOptimization</b> &nbsp; · &nbsp; '+(note||'Awaiting evaluator scores')+(issues.some(x=>x.status==='deadline')?' &nbsp; · &nbsp; <b>'+issues.filter(x=>x.status==='deadline').length+'</b> case deadlines':'');
  $('note').innerHTML=note;
  let header=cols.map(([k,label,cl])=>'<span class="'+(cl||'')+'">'+(k==='bState'?label:'<button data-sort="'+k+'">'+label+(sort===k?(dir===1?' ↑':' ↓'):'')+'</button>')+'</span>').join('');
  let body=items.slice(from,from+limit).map((r,j)=>{

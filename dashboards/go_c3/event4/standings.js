@@ -122,10 +122,14 @@ function referenceValue(rivals,asTime,byCase){
  return '<b>'+primary+'</b><small title="'+esc(title)+'">'+esc(name)+'</small>'+
   '<small class="lb-other" title="'+esc(title)+'">'+label+' '+secondary+'</small>';
 }
+function imbalanceNote(sample){
+ const n=sample.filter(c=>c.imbalance).length;
+ return n?' · <strong class="lb-imbalance">'+n+' with imbalance</strong>':'';
+}
 function leaderboardLine(r){
  const g=r.group,sc=r.one;
  const title=groupLabel(g)+(sc?' <em>/</em> '+sc.sc:'');
- const status=sc?esc(r.ref.status):g.matched===g.passed?g.passed+' / '+g.cases.length+' passed':g.matched+' ranked · '+g.passed+'/'+g.cases.length+' passed';
+ const status=sc?esc(r.ref.status):(g.matched===g.passed?'':g.matched+' ranked · ')+g.passed+'/'+g.cases.length+' eligible'+imbalanceNote(g.sample);
  const ident='<span class="lb-id"><b>'+title+'</b><small>'+status+'</small></span>';
  const cell=(label,content,style='')=>'<span class="'+style+'" data-label="'+label+'">'+content+'</span>';
  const noRank=r.one?'—':'Unranked';
@@ -183,7 +187,7 @@ function peerPanel(peers){
  const title=['Rival','Shared','Surge Z','Rival Z','Our gap','Our mean','Their mean','Speedup'];
  return '<div class="lb-pairs"><button data-lb="peers" aria-expanded="'+boardPeers+'">'+
   (boardPeers?'− Hide':'+ Compare')+' all '+peers.length+' rivals on shared cases</button>'+
-  (boardPeers?'<p>Each row uses the cases both teams passed. A negative Z gap means Surge scored lower. Speedup divides their mean time by ours.</p>'+
+  (boardPeers?'<p>Each row uses the cases where both teams scored. A negative Z gap means Surge scored lower. Speedup divides their mean time by ours.</p>'+
   line(title,'lb-key')+peers.map(x=>line([esc(x.team),x.n,compactZ.format(x.ourZ),compactZ.format(x.z),pct(x.gap),sec(x.ourTime),sec(x.seconds),num(x.ratio,2)+'×'].map((v,i)=>'<small>'+title[i]+'</small>'+v),'')).join(''):'')+'</div>';
 }
 function scopeComparison(r,lookup){
@@ -194,11 +198,11 @@ function scopeComparison(r,lookup){
  const winners=g.sample.map(c=>lookup.get(c.id)?.lead);
  const total=winners.length&&winners.every(val)?sumOf(winners,x=>+x):null;
  const gap=relativeZ(r.z,total);
- const size=g.passed+' passed out of '+g.cases.length+' finished';
- const info=boardCoverage===100?'Teams must cover every passed case.':'Teams qualify on coverage of passed cases. Scores and times use their intersection.';
- const title='<div class="lb-caption"><b>'+groupLabel(g)+'</b><span>'+size+' · <strong>'+g.matched+' ranked cases</strong> · '+r.rows.length+' teams</span></div>';
+ const size=g.passed+' eligible out of '+g.cases.length+' finished';
+ const info=boardCoverage===100?'Teams must cover every eligible case.':'Teams qualify on coverage of eligible cases. Scores and times use their intersection.';
+ const title='<div class="lb-caption"><b>'+groupLabel(g)+'</b><span>'+size+' · <strong>'+g.matched+' ranked cases</strong>'+imbalanceNote(g.sample)+' · '+r.rows.length+' teams</span></div>';
  const meta='<div class="lb-explain">'+info+' Speed ranks include Surge and rivals within 10% of the highest rival total Z.</div>';
- if(!r.ours)return title+'<p class="lb-explain">'+(g.passed?'No cases shared by the selected field. Increase rival coverage.':'No verified passes in this selection.')+'</p>'+(peers.length?peerPanel(peers):'');
+ if(!r.ours)return title+'<p class="lb-explain">'+(g.passed?'No cases shared by the selected field. Increase rival coverage.':'No eligible scores in this selection.')+'</p>'+(peers.length?peerPanel(peers):'');
  const card=(label,main,detail,cls='')=>'<div class="lb-stat '+cls+'"><span>'+label+'</span><b>'+main+'</b><small>'+detail+'</small></div>';
  const rank=(pos,n)=>n>1?'#'+pos+' of '+n:'Only entry';
  const zRank=rank(r.ours.zr,r.rows.length),tRank=rank(r.ours.tr,r.timed.length);
@@ -232,11 +236,11 @@ function renderBoard(track,bus){
  const scope=active||whole;
  const current=one?[one]:scope.cases;
  const passed=one?Number(one.ok):scope.passed;
- $('count').textContent=passed+' passed / '+current.length+' finished';
+ $('count').textContent=passed+' eligible / '+current.length+' finished';
  $('clear').hidden=track==='All'&&bus==='all'&&division==='all'&&!boardSort&&!boardFocus&&boardView==='whole'&&boardCoverage===100;
  $('pager').hidden=true;
  $('note').innerHTML='';
- $('foot').innerHTML='Verified full reruns replace original attempts. Total Z sums raw objectives. Case winners use the published first-place entry per case. Mean time weights each case equally and includes export. Hardware differs. &nbsp; <a href="Leaderboard-rollups.csv">All groupings CSV</a> · <a href="Network-leaderboard.csv">Network ranks CSV</a> · <a href="Case-leaders.csv">Case leaders CSV</a> · <a href="Method.md">Method</a>';
+ $('foot').innerHTML='Rankings include evaluator-feasible results with elapsed time, including penalized scores. Physical imbalances remain flagged in Results. Total Z sums raw objectives. Case winners use the published first-place entry per case. Mean time weights each case equally and includes export. Hardware differs. &nbsp; <a href="Leaderboard-rollups.csv">All groupings CSV</a> · <a href="Network-leaderboard.csv">Network ranks CSV</a> · <a href="Case-leaders.csv">Case leaders CSV</a> · <a href="Method.md">Method</a>';
  let header=boardControls();
  if(!cases.length){$('rows').innerHTML=header+'<div class="empty">No finished cases match these filters.</div>';tick();return}
  if(active||one){
@@ -246,7 +250,7 @@ function renderBoard(track,bus){
    header+='<b>'+groupLabel(one.group)+' <em>/</em> Scenario '+one.sc+'</b>'+
     (focus.rows.length>5?'<button class="lb-all" data-lb="expand">'+(boardAll?'Top 5 + Surge':'All '+focus.rows.length+' teams')+'</button>':'')+'</div>';
    header+='<div class="lb-explain">'+esc(focus.ref.status)+(focus.ref.check?.display==='passed'?' · Verified rerun':'')+' · '+
-    (focus.ours?'Surge/Xepa ranked on both measures.':'Surge/Xepa excluded from rankings.'+(val(focus.z)?' Penalized Z '+num(focus.z,2)+'.':''))+
+    (focus.ours?(one.imbalance?'Evaluator accepted the penalized score. Physical balance failed.':'Surge/Xepa ranked on both measures.'):'Surge/Xepa excluded from rankings.'+(val(focus.z)?' Penalized Z '+num(focus.z,2)+'.':''))+
     ' <button data-lb="run" data-id="'+one.id+'">Run details ↗</button></div>';
    if(focus.rows.length)header+='<div class="lb-panels">'+teamPanel(focus,false)+teamPanel(focus,true)+'</div>';
    $('rows').innerHTML=header;tick();return;

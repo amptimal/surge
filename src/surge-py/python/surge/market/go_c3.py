@@ -131,6 +131,8 @@ class MarketPolicy:
     ac_sced_price_q_imbalance: bool = False
     # Commit nearby units able to absorb reactive power from line charging.
     charging_support_hops: int | None = None
+    # Screen absorbers by minimum output and online cost in each AC island.
+    economic_charging_support: bool = False
     # Pre-seed iter 0 of the SCUC iterative-screening security loop
     # with this many top-ranked (contingency, monitored) cuts per
     # period. GO C3 maps this to a dispatch-aware proxy screen

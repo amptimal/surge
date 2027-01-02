@@ -18,6 +18,7 @@
 
 mod ac_feedback;
 mod bus_profiles;
+mod charging;
 mod commitment;
 mod dispatchable_loads;
 mod export;

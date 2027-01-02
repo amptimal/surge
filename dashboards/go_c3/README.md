@@ -106,7 +106,10 @@ The monitor applies verified full reruns from the matching audit snapshot
 to Results and Leaderboard. All attempts retains the original data.
 
 The default comparison includes only rivals with feasible entries on every
-case Surge/Xepa passed in that group. Lower **Rival coverage** to compare
+case eligible for Surge/Xepa in that group. Both sides need a feasible
+competition score and positive elapsed time. Scored physical imbalances
+count with their penalties and remain flagged in Results and the case CSV.
+Lower **Rival coverage** to compare
 more teams on their common subset. Every rank uses the same cases within
 its comparison. Total Z adds raw objectives. Mean elapsed time weights each
 case equally. Rivals within 10% of the highest rival total Z qualify for

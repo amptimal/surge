@@ -326,6 +326,9 @@ pub struct GoC3Policy {
     /// Optional graph radius for a reactive-absorption commitment floor.
     #[serde(default)]
     pub charging_support_hops: Option<usize>,
+    /// Select absorption support by island, minimum output and online cost.
+    #[serde(default)]
+    pub economic_charging_support: bool,
 
     /// Per-period AC SCED concurrency.
     ///
@@ -558,6 +561,7 @@ impl Default for GoC3Policy {
             parallel_charging_relief: false,
             ac_sced_price_q_imbalance: false,
             charging_support_hops: None,
+            economic_charging_support: false,
             ac_sced_period_concurrency: None,
             commitment_mip_rel_gap: None,
             commitment_time_limit_secs: None,

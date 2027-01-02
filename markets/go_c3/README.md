@@ -129,12 +129,25 @@ input line charging before selecting a recovery option.
   that can absorb reactive power within two network edges of heavily
   charging lines. Dispatch retains the original power limits. This
   heuristic can increase generation cost or restrict feasibility.
+* `economic_charging_support=True` selects a commitment floor from the
+  available generators in each affected AC island. The estimate subtracts
+  shunt absorption and mandatory generation support from nominal charging.
+  Local candidates within two branches of high-charging parallel circuits
+  must meet the island median for absorption per minimum MW or have a
+  competitive online cost per MVAr. More distant candidates must exceed
+  the median efficiency. Selection stops when the charging estimate is
+  covered and respects the minimum demand headroom over the horizon.
+  This option takes precedence over `charging_support_hops`. The Python
+  market driver retries a failed commitment or dispatch without this floor
+  when the commitment budget allows. The retry is recorded in
+  `extras.charging_retry`. AC dispatch and the evaluator determine the
+  actual imbalance.
 * `price_q_imbalance=True` uses the input Q mismatch price and keeps
   active power balance exact. This is a scoring fallback. The evaluator
   can report `feas=1` and `phys_feas=0`. Keep these results separate
   from physically balanced exports.
 
-All three options are off by default. On macOS large joint KKT systems
+These options are off by default. On macOS large joint KKT systems
 use AMD ordering with MUMPS to avoid a crash in the PORD ordering path.
 
 ## What this market declares

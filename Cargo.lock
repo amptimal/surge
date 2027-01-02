@@ -2445,6 +2445,7 @@ dependencies = [
  "surge-io",
  "surge-network",
  "surge-opf",
+ "surge-topology",
  "thiserror 2.0.18",
  "tracing",
 ]
